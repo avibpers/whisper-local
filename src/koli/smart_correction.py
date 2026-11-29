@@ -21,8 +21,11 @@ logger = logging.getLogger(__name__)
 # ── Limits ───────────────────────────────────────────────────────────────────
 
 # A long dictation gets more time, about a second per 350 characters, never more than
-# MAX_WAIT_S: "update the car there" sat in a 700-character one the AI skipped (2026-11-08).
-LONG_CHARS = 400            # up to this, the setting's time (1 s)
+# MAX_WAIT_S and never less than the setting: "update the car there" sat in a
+# 700-character one the AI skipped (2026-11-08). A Hebrew letter counts twice: the
+# model writes back about twice the tokens for it (115 Hebrew characters were 54
+# tokens on 2026-11-29, and the 1 s setting ran out on them).
+LONG_CHARS = 400            # up to this, the setting's time
 CHARS_PER_SECOND = 350
 MAX_WAIT_S = 3.0
 MAX_CHARS = 1200            # longer ones wouldn't finish in MAX_WAIT_S: not sent
@@ -33,7 +36,7 @@ MAX_CHANGE = 0.3            # of the words, for fixing misheard words
 MAX_GRAMMAR_CHANGE = 0.35   # grammar touches more words; beyond this it was inventing
 TRANSLATE_TIMEOUT = 4       # a translation can't be skipped for length, so long ones may wait this
 SCORE_WAIT = 0.3            # how long a finished correction waits for its score
-SCORE_TIMEOUT = 1           # the score's own limit on a local model
+SCORE_TIMEOUT = 1           # the score's least limit on a local model; the setting's when longer
 
 # An online model (Codex, Gemini, OpenRouter, OpenAI...) answers in 1-2 s and up to 9 s
 # on a cold connection (Codex, 2026-11-10); with 1 s every dictation ran out of time.
@@ -363,14 +366,15 @@ class Warmer:
         self.warm(spec)
 
 
-# The wait for a dictation this long. On a local model None keeps the setting's (short
-# ones); an online model always gets its own, longer one.
-def time_limit(text: str, online: bool = False) -> Optional[float]:
+# The wait for a dictation this long. On a local model None keeps the setting's
+# (`wait`, short ones); an online model always gets its own, longer one.
+def time_limit(text: str, online: bool = False, wait: float = 1.0) -> Optional[float]:
     if online:
         return min(ONLINE_MAX_WAIT_S, ONLINE_WAIT_S + len(text or '') / ONLINE_CHARS_PER_SECOND)
-    if len(text or '') <= LONG_CHARS:
+    weight = len(text or '') + len(_HEBREW.findall(text or ''))
+    if weight <= LONG_CHARS:
         return None
-    return min(MAX_WAIT_S, len(text) / CHARS_PER_SECOND)
+    return max(wait, min(MAX_WAIT_S, weight / CHARS_PER_SECOND))
 
 
 # ── The sense score ──────────────────────────────────────────────────────────
@@ -413,10 +417,12 @@ def _say_score(score: Optional[int], show: Callable[[str], None]):
 
 # ── One dictation ────────────────────────────────────────────────────────────
 
-# The score for this dictation: a local model keeps its 1 s, an online one gets the correction's limit.
-def _start_score(text, language, before, spec, complete, options, private: bool, limit: Optional[float]) -> _Score:
+# The score for this dictation: a local model gets the setting's time (`wait`), an online
+# one the correction's limit.
+def _start_score(text, language, before, spec, complete, options, private: bool, limit: Optional[float],
+                 wait: float = SCORE_TIMEOUT) -> _Score:
     if private:
-        return _Score(text, language, before, spec, complete, options, private)
+        return _Score(text, language, before, spec, complete, options, private, timeout=max(SCORE_TIMEOUT, wait))
     return _Score(text, language, before, spec, complete, options, private, timeout=limit, wait=ONLINE_SCORE_WAIT)
 
 
@@ -435,7 +441,7 @@ def _ready(spec: str, warmer: Optional[Warmer], what: str, show: Callable[[str],
 # Returns what the AI did, without ever waiting longer than the setting allows.
 def correct(text: str, spec: str, complete: Callable, kind_of: Callable, warmer: Optional[Warmer], language: str = '',
             terms: Optional[list] = None, app: str = '', title: str = '', before: Optional[list] = None,
-            show: Callable[[str], None] = lambda message: None, grammar: bool = False) -> Outcome:
+            show: Callable[[str], None] = lambda message: None, grammar: bool = False, wait: float = 1.0) -> Outcome:
     if not text or not spec:
         return Outcome()
     private = kind_of(spec) == 'local'
@@ -443,7 +449,7 @@ def correct(text: str, spec: str, complete: Callable, kind_of: Callable, warmer:
     if len(text) > max_chars:
         show(f"AI correction not used: {len(text)} characters is over the {max_chars} limit")
         return Outcome()
-    limit = time_limit(text, online=not private)
+    limit = time_limit(text, online=not private, wait=wait)
     if not _ready(spec, warmer, 'correction', show):
         return Outcome()
     options = OLLAMA_OPTIONS if warmer is not None else None
@@ -452,7 +458,7 @@ def correct(text: str, spec: str, complete: Callable, kind_of: Callable, warmer:
     outcome = Outcome(kind='grammar' if grammar else 'correct', before=text)
     sent = messages(text, language, terms, app, title, before, private, instruction)
     show(f"AI correction, what {spec} gets besides its instruction:\n{describe(sent, instruction)}")
-    score = _start_score(text, language, before, spec, complete, options, private, limit)
+    score = _start_score(text, language, before, spec, complete, options, private, limit, wait)
     result = complete('polish', sent, json=True, fallbacks=not private, options=options, timeout=limit)
     if result.error:
         logger.info(f"Correction skipped: {result.error}")
