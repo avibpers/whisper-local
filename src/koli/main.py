@@ -15,6 +15,12 @@ import os as _os
 # Number graphics cards the way nvidia-smi does (by PCI bus), so the card the
 # user picks in Settings is the card CUDA uses. Must be set before CUDA starts.
 _os.environ.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
+# Koli picks its own card (Settings › Graphics card, numbered as nvidia-smi
+# lists them). A CUDA_VISIBLE_DEVICES left in Windows' environment by another
+# tool hides the other cards from CUDA, so picking card 1 failed with "invalid
+# device ordinal" while the menu still listed it (2026-11-29: the variable
+# named only the RTX 5090). Koli and the processes it starts see every card.
+_os.environ.pop('CUDA_VISIBLE_DEVICES', None)
 
 from .utils import setup_nvidia_dll_path, setup_portaudio_path
 # PortAudio DLLs ship inside the package on Windows; this prepends the right
