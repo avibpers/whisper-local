@@ -153,6 +153,22 @@ class CorrectTests(unittest.TestCase):
         self.assertAlmostEqual(sc.time_limit('x' * 700), 2.0)
         self.assertEqual(sc.time_limit('x' * 1150), 3.0)
 
+    # 2026-11-29: 115 Hebrew characters were 54 tokens to write back; a letter counts twice.
+    def test_hebrew_counts_twice(self):
+        self.assertIsNone(sc.time_limit('א' * 200), 'short Hebrew keeps the setting')
+        self.assertAlmostEqual(sc.time_limit('א' * 350), 2.0)
+        self.assertIsNone(sc.time_limit('x' * 350), 'the same length in English keeps the setting')
+
+    def test_a_long_one_never_gets_less_than_the_setting(self):
+        self.assertEqual(sc.time_limit('x' * 500, wait=2.0), 2.0)
+        self.assertEqual(sc.time_limit('x' * 1150, wait=2.0), 3.0)
+
+    def test_the_local_score_gets_the_setting_s_time(self):
+        llm = FakeLlm()
+        sc.correct('check the roll', MODEL, llm, self.local, ready_warmer(), wait=2.0)
+        score = next(c for c in llm.calls if c[0] == 'polish_score')
+        self.assertEqual(score[2]['timeout'], 2.0)
+
     def test_a_long_one_running_out_of_time_keeps_the_model(self):
         warmer = ready_warmer()
         sc.correct('word ' * 120, MODEL, FakeLlm(text='', error='No answer within 2 seconds'), self.local, warmer)

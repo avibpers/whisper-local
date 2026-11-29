@@ -2528,7 +2528,8 @@ class StateManager:
         code = (getattr(self.whisper_engine, 'last_info', None) or {}).get('language') or ''
         outcome = smart_correction.correct(
             text, spec, llm.complete, llm.kind_of, self._correction_warmer(spec), language=language_name(code) if code else '',
-            terms=self._correction_terms(code), show=self._show_correction, grammar=grammar, **self._correction_window())
+            terms=self._correction_terms(code), show=self._show_correction, grammar=grammar, wait=llm.timeout_for('polish'),
+            **self._correction_window())
         self._ai_outcome = outcome
         return outcome.text
 

@@ -270,6 +270,11 @@ def model_for(feature: str) -> str:
     return models[0] if models else ''
 
 
+# How long `feature` may take: the same number complete() gives up after.
+def timeout_for(feature: str) -> float:
+    return routing.route(_setting, feature)[1]
+
+
 def kind_of(spec: str) -> str:
     parsed = routing.parse(spec)
     provider = providers.PROVIDERS.get(parsed[0]) if parsed else None
