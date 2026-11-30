@@ -46,6 +46,16 @@ class MaybeSpelledEnglishTests(unittest.TestCase):
         self.assertFalse(sc.maybe_spelled_english('כן, תעשה קומיט', 1.5))
         self.assertFalse(sc.maybe_spelled_english('מה ביקשת ממנו?', 1.5))
 
+    # 2026-11-30: "Check JumboMedia" came out as צ'ק ג'מבו מדיה, and מדיה is also Hebrew.
+    def test_shared_words_next_to_english_are_asked(self):
+        self.assertTrue(sc.maybe_spelled_english("צ'ק ג'מבו מדיה", 2.8))
+        self.assertTrue(sc.maybe_spelled_english('סושיאל מדיה', 1.5))
+
+    def test_only_shared_words_is_hebrew(self):
+        self.assertFalse(sc.maybe_spelled_english('סטטוס פרויקט', 1.5))
+        self.assertFalse(sc.maybe_spelled_english('דאטה מדיה', 1.5))
+        self.assertFalse(sc.maybe_spelled_english('מדיה', 0.8))
+
     def test_long_or_latin_dictations_are_not_asked(self):
         self.assertFalse(sc.maybe_spelled_english('פוש טו גיט', 6.0))
         self.assertFalse(sc.maybe_spelled_english('Push to Git', 1.5))
