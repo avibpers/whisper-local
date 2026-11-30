@@ -66,5 +66,36 @@ class NightModelUnloadTests(unittest.TestCase):
         night._ALL.discard(broken)
 
 
+
+# The live dictation engine, as much of it as the night model reads.
+class FakeEngine:
+    def __init__(self, model_key, model, language_model_key=None, language_model=None):
+        self.model_key, self.model = model_key, model
+        self.language_model_key, self.language_model = language_model_key, language_model
+        self.device, self.device_index, self.compute_type = 'cuda', 1, 'float16'
+
+
+class NightModelBorrowTests(unittest.TestCase):
+    # 2026-11-30: a second copy of hebrew-large-v3 left no room for `large`.
+    def test_the_dictation_model_is_borrowed_not_loaded_again(self):
+        dictation = FakeWhisperModel()
+        night_model = NightModel(lambda: FakeEngine('hebrew-large-v3', dictation))
+        self.assertIs(night_model._model('hebrew-large-v3'), dictation)
+        self.assertEqual(night_model._models, {}, 'nothing of its own loaded')
+
+    def test_the_second_model_is_borrowed_too(self):
+        second = FakeWhisperModel()
+        engine = FakeEngine('large-v3-turbo', FakeWhisperModel(), 'hebrew-large-v3', second)
+        self.assertIs(NightModel(lambda: engine)._model('hebrew-large-v3'), second)
+
+    def test_unloading_the_night_leaves_the_dictation_model_alone(self):
+        dictation = FakeWhisperModel()
+        night_model = NightModel(lambda: FakeEngine('hebrew-large-v3', dictation))
+        night_model._model('hebrew-large-v3')
+        night_model.unload()
+        unload_all()
+        self.assertFalse(dictation.freed)
+
+
 if __name__ == '__main__':
     unittest.main()

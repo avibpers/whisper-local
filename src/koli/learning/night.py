@@ -5,7 +5,8 @@
 # saving anything. For Test, Hebrew goes to the Hebrew model and everything
 # else to the official large-v3. A model loads on first use and unloads after
 # a few quiet minutes, so it never sits in memory next to your dictation model
-# for long.
+# for long. A night model the dictation already has loaded is borrowed, not
+# loaded twice.
 # Design: docs/design/self-learning.md › Phase 2.
 
 import difflib
@@ -89,6 +90,20 @@ class NightModel:
 
     # ── Loading ─────────────────────────────────────────────────────────────
 
+    # The dictation engine's own copy of `key` when it has one loaded, else None.
+    # Both decode on the one engine thread, so sharing is safe; a borrowed model
+    # is never kept in _models, so the night's unload leaves it alone.
+    @staticmethod
+    def _borrowed(engine, key: str):
+        for model_key, model in ((getattr(engine, 'model_key', None), getattr(engine, 'model', None)),
+                                 (getattr(engine, 'language_model_key', None), getattr(engine, 'language_model', None))):
+            if model_key == key and model is not None:
+                return model
+        return None
+
+    # A model loads once and stays until unload. One the dictation already has
+    # is borrowed instead: a second copy of hebrew-large-v3 left no room for
+    # `large` next to it on a 12 GB card (2026-11-30, out of memory all night).
     def _model(self, key: str):
         from ..whisper_engine import ENGINE_THREAD
         with self._lock:
@@ -96,6 +111,9 @@ class NightModel:
         if model is not None:
             return model
         engine = self._live()
+        borrowed = self._borrowed(engine, key)
+        if borrowed is not None:
+            return borrowed
         source = engine._get_model_source(key)
         from faster_whisper import WhisperModel
         print(f"🌙 Loading the night model [{key}]...")
