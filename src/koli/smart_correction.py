@@ -395,20 +395,31 @@ HEBREW_ONLY_WORDS = frozenset("""
 שלי שלך שלו שלה אותו אותה אותי אותך מאוד יותר פחות הכל כל משהו מישהו בסדר רגע שנייה עדיין אבל או אחי וואלה יאללה
 """.split())
 
+# English words Hebrew uses as they are: a dictation made only of these is
+# Hebrew ("סטטוס פרויקט"), so the model isn't asked; next to an English-only
+# word they are English ("צ'ק ג'מבו מדיה" is "Check JumboMedia").
+SHARED_WORDS = frozenset("""
+מדיה סטטוס פרויקט פרויקטים דאטה מייל מיילים אוקיי היי ביי יס וואו סייט אתר באג באגים פיצ'ר פיצ'רים טסט טסטים
+קוד דיפלוי קומיט פוש גיט מודל מודלים סרבר שרת לינק אפליקציה טלפון אינטרנט וידאו אודיו פודקאסט
+""".split())
+
 SPELLED_INSTRUCTION = """A speech-to-text model wrote a short dictation in Hebrew letters. The speaker is an Israeli who talks Hebrew and English. Sometimes he spoke English, and the model spelled the English words in Hebrew letters (transliteration) instead of writing English.
 
 Look at each word:
 - A HEBREW word is a real Hebrew dictionary word (מה, עכשיו, תעשה, כן, טוב, בבקשה...) or any word with a Hebrew prefix (ה, ו, ב, ל, ש, מ, כש) or Hebrew suffix.
-- An ENGLISH word is an English word spelled in Hebrew letters: קונטיניו (continue), סשן (session), נייס (nice), פיקס (fix), איט (it), דה (the), נאו (now), טו (to), אמאיזינג (amazing). Common ones like אוקיי, היי, יס, וואו, ביי also count as English words here.
+- An ENGLISH word is an English word spelled in Hebrew letters: קונטיניו (continue), סשן (session), נייס (nice), פיקס (fix), איט (it), דה (the), נאו (now), טו (to), צ'ק (check), אמאיזינג (amazing). Common ones like אוקיי, היי, יס, וואו, ביי also count as English words here.
+- A SHARED word is an English word Hebrew also uses as it is: מדיה (media), סטטוס (status), פרויקט (project), דאטה (data), מייל (mail). Next to English words, a shared word is English; it is Hebrew only when the text has a Hebrew word too.
 
-If EVERY word is an English word, the speaker spoke English: answer {"spoken": "english", "english": "<the English text>"}.
-If ANY word is a Hebrew word, answer {"spoken": "hebrew"}. A text of one single common word (אוקיי, היי, ביי, יס) is {"spoken": "hebrew"}.
+If EVERY word is an English or shared word, and at least one is an English word, the speaker spoke English: answer {"spoken": "english", "english": "<the English text>"}. Names are written as one English name (ג'מבו מדיה -> JumboMedia).
+If ANY word is a Hebrew word, answer {"spoken": "hebrew"}. A text of one single common or shared word (אוקיי, היי, ביי, יס, מדיה) is {"spoken": "hebrew"}.
 
 Examples:
 "פוש טו גיט" -> {"spoken": "english", "english": "Push to Git"}
 "אוקיי, צ'ק נאו דה דיפלוי" -> {"spoken": "english", "english": "Okay, check now the deploy"}
 "וואט איז דה סטטוס?" -> {"spoken": "english", "english": "What is the status?"}
 "גוגל דרייב" -> {"spoken": "english", "english": "Google Drive"}
+"צ'ק דה פרויקט סטטוס" -> {"spoken": "english", "english": "Check the project status"}
+"תבדוק את הסטטוס של הפרויקט" -> {"spoken": "hebrew"}
 "אוקיי, תעשה פוש לגיט" -> {"spoken": "hebrew"}
 "תבדוק את הדיפלוי" -> {"spoken": "hebrew"}
 "אוקיי" -> {"spoken": "hebrew"}
@@ -418,15 +429,19 @@ Examples:
 Answer with JSON only."""
 
 
-# Worth asking the model: short, in Hebrew letters, and no word that is only
-# Hebrew. One word is asked too: קונטיניו and אמאיזינג were among the fixes.
+# Worth asking the model: short, in Hebrew letters, no word that is only
+# Hebrew, and not only words Hebrew shares with English. One word is asked
+# too: קונטיניו and אמאיזינג were among the fixes.
 def maybe_spelled_english(text: str, audio_seconds: float) -> bool:
     if not text or audio_seconds > SPELLED_MAX_SECONDS or not _mostly_hebrew(text):
         return False
     words = re.findall(r"[\w'׳\"]+", text)
     if not 1 <= len(words) <= SPELLED_MAX_WORDS:
         return False
-    return not any(w.strip("'\"׳") in HEBREW_ONLY_WORDS for w in words)
+    bare = [w.strip("'\"׳") for w in words]
+    if any(w in HEBREW_ONLY_WORDS for w in bare):
+        return False
+    return not all(w in SHARED_WORDS for w in bare)
 
 
 # The English of a dictation spelled in Hebrew letters, or '' when it is
