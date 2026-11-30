@@ -377,6 +377,84 @@ def time_limit(text: str, online: bool = False, wait: float = 1.0) -> Optional[f
     return max(wait, min(MAX_WAIT_S, weight / CHARS_PER_SECOND))
 
 
+# ── English spelled in Hebrew letters ────────────────────────────────────────
+# ivrit.ai alone, told "English" (whisper_engine: TAG_INSTEAD_OF_DETECTING),
+# keeps most English in English, but a short English dictation still comes out
+# spelled in Hebrew letters about a third of the time ("פוש טו גיט"). The
+# model reads it back as English. On 242 short dictations in Hebrew letters
+# (2026-11-30) it broke none of 199 real Hebrew ones and fixed about 11 of the
+# 20 spelled-English ones; "וואו, נייס, רייט?" still passes as Hebrew. Only short
+# ones are asked: longer English rarely comes out like this.
+SPELLED_MAX_WORDS = 8
+SPELLED_MAX_SECONDS = 4.0
+# A word that is only Hebrew: with one of these the dictation is Hebrew, and
+# the model isn't asked (most short Hebrew dictations, at no cost).
+HEBREW_ONLY_WORDS = frozenset("""
+את של זה זאת זו אני אתה את אתם אנחנו הוא היא הם הן מה מי למה איך איפה מתי כמה כן לא עם על אל אם כי גם רק עוד כבר
+יש אין היה הייתה תעשה תעשי תבדוק תבדקי תגיד תגידי עכשיו אחר כך בבקשה תודה טוב נכון אז הנה פה שם הזה הזאת לי לך לו לה
+שלי שלך שלו שלה אותו אותה אותי אותך מאוד יותר פחות הכל כל משהו מישהו בסדר רגע שנייה עדיין אבל או אחי וואלה יאללה
+""".split())
+
+SPELLED_INSTRUCTION = """A speech-to-text model wrote a short dictation in Hebrew letters. The speaker is an Israeli who talks Hebrew and English. Sometimes he spoke English, and the model spelled the English words in Hebrew letters (transliteration) instead of writing English.
+
+Look at each word:
+- A HEBREW word is a real Hebrew dictionary word (מה, עכשיו, תעשה, כן, טוב, בבקשה...) or any word with a Hebrew prefix (ה, ו, ב, ל, ש, מ, כש) or Hebrew suffix.
+- An ENGLISH word is an English word spelled in Hebrew letters: קונטיניו (continue), סשן (session), נייס (nice), פיקס (fix), איט (it), דה (the), נאו (now), טו (to), אמאיזינג (amazing). Common ones like אוקיי, היי, יס, וואו, ביי also count as English words here.
+
+If EVERY word is an English word, the speaker spoke English: answer {"spoken": "english", "english": "<the English text>"}.
+If ANY word is a Hebrew word, answer {"spoken": "hebrew"}. A text of one single common word (אוקיי, היי, ביי, יס) is {"spoken": "hebrew"}.
+
+Examples:
+"פוש טו גיט" -> {"spoken": "english", "english": "Push to Git"}
+"אוקיי, צ'ק נאו דה דיפלוי" -> {"spoken": "english", "english": "Okay, check now the deploy"}
+"וואט איז דה סטטוס?" -> {"spoken": "english", "english": "What is the status?"}
+"גוגל דרייב" -> {"spoken": "english", "english": "Google Drive"}
+"אוקיי, תעשה פוש לגיט" -> {"spoken": "hebrew"}
+"תבדוק את הדיפלוי" -> {"spoken": "hebrew"}
+"אוקיי" -> {"spoken": "hebrew"}
+"כן, תעשה קומיט" -> {"spoken": "hebrew"}
+"מה הסטטוס?" -> {"spoken": "hebrew"}
+
+Answer with JSON only."""
+
+
+# Worth asking the model: short, in Hebrew letters, and no word that is only
+# Hebrew. One word is asked too: קונטיניו and אמאיזינג were among the fixes.
+def maybe_spelled_english(text: str, audio_seconds: float) -> bool:
+    if not text or audio_seconds > SPELLED_MAX_SECONDS or not _mostly_hebrew(text):
+        return False
+    words = re.findall(r"[\w'׳\"]+", text)
+    if not 1 <= len(words) <= SPELLED_MAX_WORDS:
+        return False
+    return not any(w.strip("'\"׳") in HEBREW_ONLY_WORDS for w in words)
+
+
+# The English of a dictation spelled in Hebrew letters, or '' when it is
+# Hebrew, the model isn't ready or doesn't answer in time. An answer with
+# Hebrew letters left, or far longer or shorter than the dictation, is thrown away.
+def spelled_english(text: str, spec: str, complete: Callable, warmer: Optional[Warmer], wait: float = 1.0) -> str:
+    if not text or not spec or (warmer is not None and not warmer.ready(spec)):
+        return ''
+    from .llm import parse_json
+    options = OLLAMA_OPTIONS if warmer is not None else None
+    result = complete('polish', [{'role': 'system', 'content': SPELLED_INSTRUCTION}, {'role': 'user', 'content': text}],
+                      json=True, model=spec, timeout=wait, fallbacks=False, options=options)
+    if result.error:
+        logger.info(f"Spelled-English check skipped: {result.error}")
+        return ''
+    try:
+        answer = parse_json(result.text) or {}
+    except Exception:
+        return ''
+    english = str(answer.get('english') or '').strip() if answer.get('spoken') == 'english' else ''
+    if not english or _HEBREW.search(english) or not _LATIN.search(english):
+        return ''
+    before, after = len(_words(text)), len(_words(english))
+    if after > before * 2 + 1 or after * 2 + 1 < before:
+        return ''
+    return english
+
+
 # ── The sense score ──────────────────────────────────────────────────────────
 
 # Runs next to the correction on its own thread, so together they take no longer

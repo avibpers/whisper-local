@@ -839,6 +839,10 @@ class WhisperEngine:
             # the kept clip show it).
             if getattr(self, '_language_from_chat', False) or redo_from_chat:
                 self.last_info['language_from'] = 'chat'
+            # ivrit.ai alone was told this language instead of detecting: short
+            # English in Hebrew letters gets a second look (smart_correction).
+            if getattr(self, '_tagged', None):
+                self.last_info['tagged'] = self._tagged
             self.logger.info(f"Transcription complete. Language: {detected_language} (confidence: {confidence:.2f}) - Time: {transcription_time:.2f}s")
             # The numbers only, never the text: why a piece was kept or left out.
             self.logger.info("Pieces (no-speech / log-prob / repetition): " + ', '.join(
