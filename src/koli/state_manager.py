@@ -1695,6 +1695,8 @@ class StateManager:
             postprocess_cfg = self._with_snap_words(self._with_learned_corrections(postprocess_cfg))
             trace = []
             heard_text = transcribed_text
+            if written is None:
+                transcribed_text, info = self._spelled_english(transcribed_text, info)
             polish_on = self.config_manager.get_path('ai.polish.enabled') is True
             polish = None
             if polish_on or self.config_manager.get_path('ai.translate') == 'he_en':
@@ -2542,6 +2544,31 @@ class StateManager:
             show=self._show_correction, **self._correction_window())
         self._ai_outcome = outcome
         return outcome.text
+
+    # ivrit.ai alone writes short English in Hebrew letters a third of the time
+    # ("פוש טו גיט"): the Polish model reads it back as English. Only short
+    # dictations without a Hebrew-only word are asked; the label becomes English.
+    def _spelled_english(self, text: str, info: dict) -> tuple:
+        from . import llm, smart_correction
+        if not info.get('tagged') or not smart_correction.maybe_spelled_english(text, float(info.get('audio_seconds') or 0)):
+            return text, info
+        spec = llm.model_for('polish')
+        if not spec:
+            return text, info
+        try:
+            english = smart_correction.spelled_english(text, spec, llm.complete, self._correction_warmer(spec),
+                                                       wait=llm.timeout_for('polish'))
+        except Exception as e:
+            self.logger.debug(f"Spelled-English check failed: {e}")
+            return text, info
+        if not english:
+            return text, info
+        self.logger.info("English spelled in Hebrew letters, written back in English")
+        try:
+            self.whisper_engine.last_info['language'] = 'en'
+        except Exception:
+            pass
+        return english, {**info, 'language': 'en', 'spelled_english': text}
 
     # The window this dictation goes to, and what you wrote there just before.
     def _correction_window(self) -> dict:

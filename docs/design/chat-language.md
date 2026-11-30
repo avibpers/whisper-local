@@ -131,12 +131,21 @@ engine gives it the "English" tag without detecting, labels the dictation by
 its letters (`_written_language`), and skips the short-clip redo, which told
 "Hebrew" would translate the English back.
 
-## Not done (ideas for later)
+### Short English in Hebrew letters
 
-- Short English with ivrit.ai alone comes out in Hebrew letters about a
-  third of the time ("פוש טו גיט"). A check by the Polish model on short
-  Hebrew-letter text, then a decode told "English", could fix it; not
-  measured yet.
+Short English with ivrit.ai alone still comes out in Hebrew letters about a
+third of the time ("פוש טו גיט"). The Polish model reads it back as English
+(`smart_correction.spelled_english`, called from the dictation pipeline
+before clean-up): only for a tagged dictation under 4 s, of at most 8 words,
+in Hebrew letters, with no Hebrew-only word (את, של, מה, כן...). On 242
+short dictations in Hebrew letters: the word list left 29 of 199 Hebrew ones
+to ask, gemma4:e4b broke none of them, and it wrote 11 English ones back
+(קונטיניו → continue, רזום סשן → resume session, אוקיי, פיקס איט → Okay, fix
+it); about 150 ms each. It still misses some ("וואו, נייס, רייט?") and gets a
+few wrong ("Okay, go hour"). A translation (real Hebrew for English speech)
+can't be told from the text and stays. What Whisper wrote is kept in History.
+
+## Not done (ideas for later)
 
 - Your last sentence in the chat as a short hint to Whisper, for names and
   spelling. Needs care: a hint in the prompt was echoed back as the
