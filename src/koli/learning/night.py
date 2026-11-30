@@ -12,6 +12,7 @@ import difflib
 import logging
 import threading
 import time
+import weakref
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -43,8 +44,23 @@ def compare(live_text: str, night_text: str) -> tuple:
     return words, same
 
 
+# Every night model in this process (the night pass has one, the Training
+# screen's Test another), so a switch of the dictation model can clear them all.
+_ALL = weakref.WeakSet()
+
+
+# Frees every night model now: the dictation model changed, maybe its card too.
+def unload_all():
+    for night in list(_ALL):
+        try:
+            night.unload()
+        except Exception as e:
+            logger.warning(f"Night model not unloaded: {e}")
+
+
 class NightModel:
     def __init__(self, engine_provider: Callable[[], object], clock: Callable[[], float] = time.monotonic):
+        _ALL.add(self)
         self._engine = engine_provider       # the live WhisperEngine: device, precision, registry
         self._clock = clock
         self._models = {}                    # key → WhisperModel, while loaded
@@ -90,20 +106,30 @@ class NightModel:
             self._models[key] = model
         return model
 
+    # Frees the models' graphics memory now, as the dictation engine does. Dropping
+    # them and waiting for Python left one on the card for good when anything
+    # still pointed at it, such as the out-of-memory error it raised (2026-11-30:
+    # 7.1 GB held on a 12 GB card with one 4 GB dictation model loaded).
     def unload(self):
         from ..whisper_engine import ENGINE_THREAD
         with self._lock:
             models, self._models = self._models, {}
+            if self._timer is not None:
+                self._timer.cancel()
             self._timer = None
         if not models:
             return
 
         def free():
+            for key, model in models.items():
+                try:
+                    model.model.unload_model()
+                except Exception as e:
+                    logger.debug(f"Unloading the night model [{key}] failed: {e}")
             models.clear()
-            import gc
-            gc.collect()
+        keys = ', '.join(models)
         ENGINE_THREAD.run(free)
-        print("🌙 Night model unloaded")
+        logger.info(f"Night models unloaded: {keys}")
 
     def _schedule_unload(self):
         with self._lock:
