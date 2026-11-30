@@ -109,7 +109,34 @@ count), the chat's version needs only to be within 0.08. In the replay that
 fixed "Tukan" (תוקן) and "Bootsam" (בוצע) and broke nothing; the nearest
 real English, "Grokbot", was 0.10 surer and stays.
 
+## ivrit.ai as the only model (2026-11-30)
+
+ivrit.ai's models detect Hebrew for everything: on 120 of the owner's
+English dictations, ivrit.ai large-v3 picked Hebrew every time, and its
+English score sat at the floor, so no threshold separates the languages.
+Told "Hebrew", Whisper translated about half of the English into Hebrew;
+checking the text with the Polish model afterwards caught 2 of 28, since a
+translation reads like real Hebrew.
+
+Told "English" instead, the model still writes Hebrew speech in Hebrew.
+Through the real engine with the owner's prompt, hotwords and learned words:
+Hebrew 100/100 (short ones 59/60, the miss was "Laserלינק"), English 88/100,
+short English 42/60 (the misses are English in Hebrew letters, "ואן, יס";
+some were Hebrew the answer key had wrong). 111 of 120 Hebrew clips came
+out word for word as when told "Hebrew".
+
+So when the main model's source is `ivrit-ai/`, no second model is set and
+no language is forced (settings, profile, or a one-language list), the
+engine gives it the "English" tag without detecting, labels the dictation by
+its letters (`_written_language`), and skips the short-clip redo, which told
+"Hebrew" would translate the English back.
+
 ## Not done (ideas for later)
+
+- Short English with ivrit.ai alone comes out in Hebrew letters about a
+  third of the time ("פוש טו גיט"). A check by the Polish model on short
+  Hebrew-letter text, then a decode told "English", could fix it; not
+  measured yet.
 
 - Your last sentence in the chat as a short hint to Whisper, for names and
   spelling. Needs care: a hint in the prompt was echoed back as the

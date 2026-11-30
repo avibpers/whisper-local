@@ -307,6 +307,36 @@ class WhisperEngine:
     # clip scored English 0.15 and came out as English.
     OTHER_LANGUAGE_MIN_CONFIDENCE = 0.5
 
+    # ── ivrit.ai alone ──
+    # ivrit.ai's models detect Hebrew for everything: 120 of 120 English
+    # dictations came back as Hebrew (2026-11-30), and told "Hebrew", Whisper
+    # translates English speech into Hebrew. Told "English" instead, they
+    # still write Hebrew speech in Hebrew (220 of 220, short ones included,
+    # 111 of 120 word for word the same) and keep English in English (104 of
+    # 120; short English is weaker: 78 of 126). So such a main model, alone,
+    # gets this tag instead of a detection, and the dictation is labelled by
+    # the letters it came out in.
+    TAG_INSTEAD_OF_DETECTING = {'ivrit-ai/': 'en'}
+
+    # The tag to give the main model instead of detecting, or None.
+    def _language_tag(self) -> Optional[str]:
+        try:
+            source = str(self._get_model_source(self.model_key) or '').lower()
+        except Exception:
+            return None
+        for prefix, tag in self.TAG_INSTEAD_OF_DETECTING.items():
+            if source.startswith(prefix):
+                return tag
+        return None
+
+    # The language a tagged decode was really written in, by its letters:
+    # Hebrew when they are mostly Hebrew, else the tag.
+    @staticmethod
+    def _written_language(text: str, tag: str) -> str:
+        hebrew = len(re.findall(r'[֐-׿]', text or ''))
+        latin = len(re.findall(r'[A-Za-z]', text or ''))
+        return 'he' if hebrew > latin else tag
+
     # `chat_language`: the language you've been writing in the chat this
     # dictation goes to (transcript_log.chat_language), or ''. A weak guess
     # takes it before your main language.
@@ -314,12 +344,18 @@ class WhisperEngine:
         self._raw_language_probability = None
         self._raw_top_language = None
         self._language_from_chat = False
+        self._tagged = None
         second = getattr(self, 'language_model', None)
         allowed = getattr(self, 'allowed_languages', None) or []
         forced = self.language if language is None else (None if language == 'auto' else language)
         language, probability = forced, None
         if not language and len(allowed) == 1:
             language = allowed[0]
+        # An ivrit.ai main model alone, the language not set: its tag, no detection.
+        tag = self._language_tag() if not language and second is None else None
+        if tag and (not allowed or tag in allowed):
+            self._tagged = tag
+            return self.model, self.model_key, tag, self.initial_prompt, None
         detected = False
         if not language and (allowed or second is not None):
             language, probability = self._detect_language(audio, allowed)
@@ -401,6 +437,9 @@ class WhisperEngine:
         if not text or written == chat_language or task != 'transcribe':
             return None
         if getattr(self, '_language_from_chat', False) or audio_seconds > self.REDO_MAX_SECONDS:
+            return None
+        # Told the chat's Hebrew, an ivrit.ai model would translate the English back.
+        if getattr(self, '_tagged', None):
             return None
         return chat_language
 
@@ -502,7 +541,10 @@ class WhisperEngine:
                 for w in getattr(segment, 'words', None) or []:
                     words_out.append({'word': w.word, 'prob': round(float(w.probability), 3),
                                       'start': round(float(w.start), 2), 'end': round(float(w.end), 2)})
-            return words_out, info.language, key
+            written = info.language
+            if getattr(self, '_tagged', None):
+                written = self._written_language(''.join(w['word'] for w in words_out), self._tagged)
+            return words_out, written, key
 
         try:
             words, detected, used_key = self._run_decode(decode, len(audio) / 16000)
@@ -775,6 +817,8 @@ class WhisperEngine:
             # and passed on reads as certain to Whisper; the detection's own
             # confidence is the honest one.
             detected_language = info.language
+            if getattr(self, '_tagged', None):
+                detected_language = self._written_language(transcribed_text, self._tagged)
             confidence = detected_probability if detected_probability is not None else info.language_probability
             # `language_raw_probability`: Whisper's own score for the language
             # picked (not its share of your language list), for the guards;
