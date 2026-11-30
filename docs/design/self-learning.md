@@ -131,7 +131,10 @@ Dropped, Said again) with what was typed, or heard and why it was dropped.
   in memory for the screen only.
 - The night model loads on the first test, on the live engine's device and
   precision, through the engine thread (a dictation waits for a test in
-  progress), and unloads after 3 quiet minutes. Missing on this computer:
+  progress), and unloads after 3 quiet minutes. A night model the dictation
+  already has loaded (hebrew-large-v3 as the main or second model) is borrowed,
+  not loaded twice: two copies left no room on a 12 GB card (2026-11-30).
+  Missing on this computer:
   Test answers `needs` and the screen offers the existing model download.
 - Checked on two Practice readings (CPU, int8, about 40 s with loading):
   English came back exactly; Hebrew had one wrong word ("שמחטפים" for
