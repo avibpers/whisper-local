@@ -68,7 +68,10 @@ _SOUNDEX_CODES = {**dict.fromkeys('bfpv', '1'), **dict.fromkeys('cgjkqsxz', '2')
                   **dict.fromkeys('dt', '3'), 'l': '4', **dict.fromkeys('mn', '5'), 'r': '6'}
 
 
-# American Soundex: the first letter and three digits for the consonants.
+# Soundex over the whole word: the first letter and a digit for every
+# consonant sound. The usual code stops after three digits, so long names that
+# start alike sounded the same: "JumboMedia" and "JumboMail" were both J515
+# and the first became the second (2026-11-30).
 def _soundex(word: str) -> Optional[str]:
     if not word or not word.isascii() or not word.isalpha():
         return None
@@ -80,7 +83,7 @@ def _soundex(word: str) -> Optional[str]:
             out += code
         if ch not in 'hw':
             last = code
-    return (out + '000')[:4]
+    return out
 
 
 # How far `candidate` is from `target` (both keys); None when the lengths are

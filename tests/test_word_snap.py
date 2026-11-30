@@ -28,6 +28,12 @@ class SnapTests(unittest.TestCase):
                          'we use ChargeBee, che for billing')
         self.assertEqual(snap_to_words('charge\nbee', ['ChargeBee']), 'charge\nbee')
 
+    # 2026-11-30: both were J515 when Soundex stopped after three consonants.
+    def test_a_long_name_that_only_starts_alike_is_left_alone(self):
+        self.assertEqual(snap_to_words('למי שמכיר את JumboMedia', ['JumboMail']), 'למי שמכיר את JumboMedia')
+        self.assertEqual(snap_to_words('I work at JumboMedia', ['JumboMail']), 'I work at JumboMedia')
+        self.assertEqual(snap_to_words('send it with Jumbomel', ['JumboMail']), 'send it with JumboMail')
+
     def test_a_short_name_that_only_sounds_alike_is_left_alone(self):
         # "Kyle" and "Koli" share a Soundex code; two letters of four differ.
         self.assertEqual(snap_to_words('ask Kyle about it', WORDS), 'ask Kyle about it')
