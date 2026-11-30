@@ -181,7 +181,10 @@ class Appliers:
             log_t = cm.get_logging_config().get('log_transcriptions', False)
             engine = setup_whisper_engine(whisper_cfg, sm.vad_manager, registry, log_t, None)
             reporter.report(0.98, 'Ready — switching over')
-            swapped_now = sm.run_when_idle(lambda: sm.replace_whisper_engine(engine))
+            # The night models go too: they follow the dictation model's card and
+            # precision, and a switch is when you expect the card to be cleared.
+            from ..learning.night import unload_all as unload_night_models
+            swapped_now = sm.run_when_idle(lambda: (sm.replace_whisper_engine(engine), unload_night_models()))
             if not swapped_now:
                 reporter.report(0.99, 'Switches as soon as the current dictation finishes')
             if self.ctx.system_tray is not None:
