@@ -158,7 +158,8 @@ def timeline_chart(m: dict, stats: list) -> str:
             v = mm.get(k, 0)
             if v > 0:
                 h = ph * v / ymax
-                d.rectangle((x, y - h + 1, x + max(colw - 4, 1), y), fill=COLOURS[_who(m, k)['colour'] % 8])
+                # A fraction of a second is under a pixel: keep the top above the bottom, or Pillow refuses it.
+                d.rectangle((x, min(y - h + 1, y), x + max(colw - 4, 1), y), fill=COLOURS[_who(m, k)['colour'] % 8])
                 y -= h
         if i % step == 0:
             d.text((left + i * colw + colw / 2 - 14, bottom + 8), clock(i * 60), fill=(120, 130, 140), font=f)
