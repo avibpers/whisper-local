@@ -4,7 +4,9 @@
 # down every change it would make as an operation, without touching anything.
 # replay() then runs that list for real, checking each source again, and
 # returns what each step did with what undoes it. Nothing here overwrites a
-# file: a taken name becomes "name (2)".
+# file: a taken name becomes "name (2)". Text works the same way: the
+# selection, the clipboard and the AI's answer are read in rehearsal, the
+# paste and the copy happen in replay.
 
 import difflib
 import os
@@ -28,6 +30,12 @@ MAX_WEIGHT_COUNT = 1000
 MAX_UI_READS = 24
 MAX_UI_STEPS = 20         # steps in other apps in one request
 MAX_UNDO_TEXT = 2000      # a field's old text kept so Undo can put it back
+MAX_TEXT = 20000          # characters of selected or clipboard text one request works on
+MAX_AI_CALLS = 3          # ai() calls in one request (translate, then shorten...)
+MAX_SAID = 4000           # an answer say() shows: a translation is as long as its text
+# Windows where Ctrl+C stops the running program when nothing is selected.
+CONSOLES = {'cmd.exe', 'powershell.exe', 'pwsh.exe', 'windowsterminal.exe', 'conhost.exe', 'wsl.exe',
+            'mintty.exe', 'wezterm-gui.exe', 'alacritty.exe'}
 
 KINDS = {
     'image': {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.heic', '.tif', '.tiff', '.svg', '.raw', '.cr2', '.nef'},
@@ -178,6 +186,51 @@ class Backend:
         from . import desktop
         return desktop.run(args)
 
+    # ── Text: the selection, the clipboard, the AI ──
+
+    # {'exe', 'pid', 'hwnd', ...} of the window you are in ({} when unknown).
+    def foreground(self) -> dict:
+        from ..platform import foreground
+        return foreground.get_foreground_app() or {}
+
+    # Whether the focused field is a password field (nothing is pasted there).
+    def focused_is_password(self) -> bool:
+        try:
+            from ..platform import input_watch
+            return bool((input_watch.probe_focused() or {}).get('password'))
+        except Exception:
+            return False
+
+    def read_selection(self) -> str:
+        from ..clipboard_manager import read_selection
+        return read_selection()
+
+    def clipboard_text(self) -> str:
+        import pyperclip
+        try:
+            return pyperclip.paste() or ''
+        except Exception:
+            return ''
+
+    def set_clipboard(self, text: str) -> bool:
+        import pyperclip
+        pyperclip.copy(text)
+        return True
+
+    def paste(self, text: str) -> bool:
+        from ..clipboard_manager import paste_through_clipboard
+        from ..platform import IS_MACOS
+        return paste_through_clipboard(text, ('cmd', 'v') if IS_MACOS else ('ctrl', 'v'))
+
+    # (ok, text or why not): the Rewrite model does `instruction` with `text`,
+    # as Rephrase does (the default model and its fallbacks when Rewrite has
+    # none of its own).
+    def ai_text(self, instruction: str, text: str) -> tuple:
+        from .. import llm
+        from ..llm import prompts
+        result = llm.complete('rewrite', prompts.rewrite(instruction, text))
+        return (True, result.text.strip()) if result.text else (False, result.error or 'The AI model gave no answer')
+
 
 # ── Rehearsal ────────────────────────────────────────────────────────────────
 
@@ -206,16 +259,24 @@ class Recorder:
         self._apps = None
         self._running = None      # apps open now, from agent-desktop
         self._ui_reads = 0
-        # Seconds spent waiting for agent-desktop: not the script's own time
-        # (sandbox.MAX_SECONDS), since one look into Chrome takes 2-3 s.
+        self._ai_calls = 0
+        self._text_window = None  # the window selection() read from: paste() goes there
+        # Seconds spent waiting for agent-desktop or the AI model: not the
+        # script's own time (sandbox.MAX_SECONDS), since one look into Chrome
+        # takes 2-3 s and a translation several.
         self.waited = 0.0
 
     def functions(self) -> dict:
         names = ('folder', 'find_files', 'find_folders', 'newest', 'oldest', 'largest', 'last', 'open', 'open_app',
                  'copy', 'move', 'rename', 'make_folder', 'delete', 'system', 'run_command', 'say',
                  'apps_open', 'app_is_open', 'ui', 'ui_find', 'ui_click', 'ui_set_text', 'ui_toggle', 'ui_check', 'ui_select',
-                 'close_app')
+                 'close_app', 'selection', 'clipboard', 'ai', 'paste', 'copy_text')
         return {n: self._traced(n, getattr(self, n)) for n in names}
+
+    # The argument that carries the text being worked on, which differs every
+    # run: kept out of the trace like say()'s, so "translate the selection"
+    # asked three times is seen as the same plan and offered as a command.
+    RUNTIME_TEXT = {'ai': 1, 'paste': 0, 'copy_text': 0}
 
     # say() isn't traced: its text carries counts ("Moved 12 photos") that
     # differ every run and would make the same plan look new each time.
@@ -223,8 +284,11 @@ class Recorder:
         def call(*args, **kwargs):
             if name != 'say':
                 literal = lambda v: v if isinstance(v, (str, int, float, bool, type(None))) else '<items>'
-                self.trace.append((name, tuple(literal(a) for a in args),
-                                   tuple(sorted((k, literal(v)) for k, v in kwargs.items()))))
+                shown = [literal(a) for a in args]
+                if name in self.RUNTIME_TEXT and len(shown) > self.RUNTIME_TEXT[name]:
+                    shown[self.RUNTIME_TEXT[name]] = '<text>'
+                kept = {k: ('<text>' if k == 'text' else literal(v)) for k, v in kwargs.items()}
+                self.trace.append((name, tuple(shown), tuple(sorted(kept.items()))))
             return fn(*args, **kwargs)
         return call
 
@@ -458,7 +522,73 @@ class Recorder:
     def say(self, text) -> None:
         text = str(text or '').strip()
         if text:
-            self.said.append(text[:300])
+            self.said.append(text[:MAX_SAID])
+
+    # ── Text ──
+    # Reading the selection or the clipboard and asking the AI run in
+    # rehearsal (they only read; the selection is copied with Ctrl+C and your
+    # clipboard given back). Pasting and putting text on the clipboard are
+    # written down and done in replay, like file changes.
+
+    # The window you are in, refused when it is Koli's own (the chat, the
+    # app window): there is nothing of yours to copy from or paste into.
+    def _your_window(self, doing: str) -> dict:
+        info = self.backend.foreground()
+        if info.get('pid') == os.getpid():
+            raise ActionError(f"Koli's own window has the focus: click into the app first, then ask again to {doing}")
+        return info
+
+    def selection(self) -> str:
+        info = self._your_window('use the selected text')
+        if (info.get('exe') or '').lower() in CONSOLES:
+            raise ActionError("Koli doesn't press Ctrl+C in a terminal (it stops what runs there): "
+                              "copy the text yourself and ask about the clipboard")
+        text = self.backend.read_selection()
+        if not text.strip():
+            raise ActionError("Nothing is selected in the app you're in")
+        self._text_window = info.get('hwnd') or info.get('pid')
+        return text[:MAX_TEXT]
+
+    def clipboard(self) -> str:
+        text = self.backend.clipboard_text()
+        if not text.strip():
+            raise ActionError("There's no text on the clipboard")
+        return text[:MAX_TEXT]
+
+    # The AI does `instruction` with `text` ("Translate to English") and
+    # returns the new text. Its waiting isn't the script's time.
+    def ai(self, instruction, text) -> str:
+        instruction, text = str(instruction or '').strip(), str(text or '')
+        if not instruction:
+            raise ActionError('ai() needs an instruction')
+        if not text.strip():
+            raise ActionError('ai() got no text to work on')
+        self._ai_calls += 1
+        if self._ai_calls > MAX_AI_CALLS:
+            raise ActionError(f"At most {MAX_AI_CALLS} AI calls in one request")
+        started = time.monotonic()
+        try:
+            ok, answer = self.backend.ai_text(instruction[:500], text[:MAX_TEXT])
+        finally:
+            self.waited += time.monotonic() - started
+        if not ok:
+            raise ActionError(f"The AI model didn't answer: {answer}")
+        return answer
+
+    # Writes `text` at the cursor in the app you're in, over what is selected.
+    def paste(self, text) -> None:
+        text = str(text or '')
+        if not text.strip():
+            raise ActionError('Nothing to paste')
+        info = self._your_window('paste there')
+        window = self._text_window or info.get('hwnd') or info.get('pid')
+        self.ops.append({'op': 'paste', 'text': text[:MAX_TEXT], 'app': info.get('exe') or '', 'window': window})
+
+    def copy_text(self, text) -> None:
+        text = str(text or '')
+        if not text.strip():
+            raise ActionError('Nothing to copy')
+        self.ops.append({'op': 'copy_text', 'text': text[:MAX_TEXT]})
 
     # ── Other apps (agent/desktop.py) ──
     # Looking runs for real and only reads: which apps are open, which
@@ -753,7 +883,7 @@ def describe(ops: List[dict], limit: int = 4, past: bool = False) -> List[str]:
             key = (kind, op.get('target') or op.get('url'), '')
         elif kind == 'system':
             key = (kind, op['command'], '')
-        elif kind == 'ui':
+        elif kind in ('ui', 'paste', 'copy_text'):
             key = (kind, str(len(groups)), '')      # every step its own line, in order
         else:
             key = (kind, op.get('name') or op.get('phrase') or '', '')
@@ -783,6 +913,11 @@ def describe(ops: List[dict], limit: int = 4, past: bool = False) -> List[str]:
             lines.append(f"Open {a}")
         elif kind == 'run_command':
             lines.append(f"Run your command “{a}”")
+        elif kind == 'paste':
+            op = group[0]
+            lines.append(f"Paste {_chars(op['text'])} in {op.get('app') or 'the app you are in'}")
+        elif kind == 'copy_text':
+            lines.append(f"Copy {_chars(group[0]['text'])} to the clipboard")
     if past:
         lines = [_past(line) for line in lines]
     if len(lines) > limit:
@@ -793,7 +928,13 @@ def describe(ops: List[dict], limit: int = 4, past: bool = False) -> List[str]:
 PAST = {'Move ': 'Moved ', 'Copy ': 'Copied ', 'Rename ': 'Renamed ', 'Delete ': 'Deleted ',
         'New folder ': 'Created folder ', 'Open ': 'Opened ', 'Run ': 'Ran ', 'Click ': 'Clicked ',
         'Write ': 'Wrote ', 'Switch ': 'Switched ', 'Choose ': 'Chose ', 'Close ': 'Closed ', 'Turn ': 'Turned ',
-        'Clear ': 'Cleared '}
+        'Clear ': 'Cleared ', 'Paste ': 'Pasted '}
+
+
+# "the text (120 characters)": the bubble names the amount, not the words.
+def _chars(text: str) -> str:
+    n = len(text or '')
+    return f"the text ({n} character{'s' if n != 1 else ''})"
 
 
 # One step in another app in plain words: "Click “Play” in Spotify".
@@ -876,6 +1017,24 @@ def replay(ops: List[dict], backend: Backend, run_command: Callable[[str], bool]
             elif kind == 'run_command':
                 if not run_command(op['phrase']):
                     raise ActionError('the command did not run')
+            elif kind == 'paste':
+                # Only into the window the text came from (or you were in),
+                # never into a password field.
+                now = backend.foreground()
+                if op.get('window') and (now.get('hwnd') or now.get('pid')) != op['window']:
+                    entry.update(status='skipped', detail='you moved to another window')
+                    results.append(entry)
+                    continue
+                if backend.focused_is_password():
+                    entry.update(status='skipped', detail="the cursor is in a password field")
+                    results.append(entry)
+                    continue
+                if not backend.paste(op['text']):
+                    raise ActionError("the paste didn't go through")
+            elif kind == 'copy_text':
+                # No Undo: it would keep your old clipboard (a password,
+                # maybe) in the history file.
+                backend.set_clipboard(op['text'])
             elif kind in ('copy', 'move'):
                 if not os.path.exists(op['source']):
                     entry.update(status='skipped', detail=f"{os.path.basename(op['source'])} is gone")

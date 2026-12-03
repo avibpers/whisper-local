@@ -305,6 +305,10 @@ class AgentRunner:
         if printed:
             op, output = printed[0]
             text = output if op.get('risk') == 'read' and len(ops) == 1 else f"{text}: {output}"
+        # Text the script made (a translation it also copied): that is the
+        # answer, with what was done after it.
+        if said and any(op['op'] in ('paste', 'copy_text') for op in ops):
+            text = f"{said[-1]}\n\n{text}"
         show = actions.place_of(results) is not None
         if failed:
             text = f"{text} · {len(failed)} failed: {failed[0]}"
