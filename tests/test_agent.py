@@ -959,6 +959,73 @@ class TextTests(AgentTestCase):
         self.assertIn('always possible', system)
 
 
+# ── Answers and the conversation ─────────────────────────────────────────────
+# Questions were refused as "not a computer action", and "don't you have the
+# history?" got "I only see the recent requests" (2026-12-03).
+
+class AnswerTests(AgentTestCase):
+    # `plans`: what the writer answers, one dict per request.
+    def runner(self, plans):
+        from koli.agent.app_memory import AppMemory
+        from koli.agent.journal import Journal
+        from koli.agent.policy import Folders
+        from koli.agent.runner import AgentRunner
+        self.events, self.asked, plans = [], [], list(plans)
+        self.journal = Journal(self.home / 'agent')
+
+        def complete(feature, messages, json=False):
+            self.asked.append(messages[-1]['content'])
+            return FakeResult(__import__('json').dumps(plans.pop(0)))
+        return AgentRunner(complete, self.events.append, FakeApproval(), backend=self.backend, journal=self.journal,
+                           folders=Folders(str(self.home), [], None), memory=AppMemory(self.home / 'agent'))
+
+    def conversation(self, request: str) -> list:
+        return json.loads(request.split('Context: ', 1)[1].split('\n\nRequest:', 1)[0])['conversation_so_far']
+
+    def test_a_question_is_answered_by_the_model_itself(self):
+        from koli.agent.runner import RAN
+        runner = self.runner([{'understood': True, 'answer': 'Paris.', 'script': ''}])
+        self.assertEqual(runner.handle('what is the capital of France?'), RAN)
+        self.assertEqual([e['phase'] for e in self.events], ['thinking', 'done'])
+        self.assertEqual(self.events[-1]['text'], 'Paris.')
+        self.assertEqual(len(self.asked), 1, 'one model call, no reviewer')
+        self.assertEqual(self.journal.runs()[-1]['outcome'], 'answered')
+
+    def test_a_follow_up_sees_the_conversation(self):
+        runner = self.runner([{'understood': True, 'answer': 'Paris.'},
+                              {'understood': True, 'answer': 'פריז.'}])
+        runner.handle('what is the capital of France?')
+        runner.handle('and in Hebrew?')
+        self.assertEqual(self.conversation(self.asked[1]),
+                         [{'you': 'what is the capital of France?', 'koli': 'Paris.'}])
+
+    def test_an_old_conversation_is_left_out_and_a_long_answer_cut(self):
+        from koli.agent import runner as runner_module
+        self.journal_runs = self.runner([{'understood': True, 'answer': 'ok'}])
+        self.journal.add({'sentence': 'yesterday', 'answer': 'old', 'outcome': 'answered', 'at': time.time() - 7200})
+        self.journal.add({'sentence': 'long one', 'answer': 'x' * 5000, 'outcome': 'answered'})
+        self.journal_runs.handle('go on')
+        turns = self.conversation(self.asked[0])
+        self.assertEqual([t['you'] for t in turns], ['long one'])
+        self.assertEqual(len(turns[0]['koli']), runner_module.CONVERSATION_ANSWER_CHARS + 1)
+
+    def test_what_a_script_said_is_part_of_the_conversation(self):
+        self.backend.clip = 'שלום'
+        runner = self.runner([{'understood': True, 'script': "say(ai('Translate to English', clipboard()))"},
+                              {'understood': True, 'answer': 'It means hello.'}])
+        runner.handle('translate the clipboard')
+        runner.handle('what does it mean?')
+        self.assertEqual(self.conversation(self.asked[1])[-1]['koli'], 'TRANSLATED')
+
+    def test_the_writer_answers_questions_and_refuses_only_what_it_cannot_do(self):
+        from koli.agent import planner
+        system = planner.writer_messages('why is the sky blue?', [], [], [])[0]['content']
+        self.assertIn('answer it yourself', system)
+        self.assertNotIn('a question\n  for chat', system)
+        self.assertTrue(planner.parse_plan('{"understood": true, "answer": "Because..."}')['understood'])
+        self.assertFalse(planner.parse_plan('{"understood": false, "reply": "I didn\'t catch that"}')['understood'])
+
+
 class HandOffTests(unittest.TestCase):
     def _sm(self, matched=None, enabled=True):
         import unittest.mock as mock

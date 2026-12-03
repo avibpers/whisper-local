@@ -456,7 +456,7 @@ function AiActions() {
         <tbody>${history.map((r) => html`<tr class=${r.undone ? 'off' : ''}>
           <td class="small muted" style="white-space:nowrap">${when(r.at)}</td>
           <td dir="auto">${r.sentence}${r.saved_command && html` <span class="chip sm">saved command</span>`}</td>
-          <td class="small" dir="auto">${(r.lines || []).join(' · ') || r.summary}${r.outcome !== 'done' && html` <span class="chip sm warn">${OUTCOME[r.outcome] || r.outcome}</span>`}${r.undone && html` <span class="chip sm">undone</span>`}</td>
+          <td class="small" dir="auto">${(r.lines || []).join(' · ') || r.summary}${r.outcome !== 'done' && r.outcome !== 'answered' && html` <span class="chip sm warn">${OUTCOME[r.outcome] || r.outcome}</span>`}${r.undone && html` <span class="chip sm">undone</span>`}</td>
           <td class="end">${r.undoable && !r.undone && html`<button type="button" class="btn ghost sm" onClick=${() => undo(r.id)}>Undo</button>`}</td></tr>`)}
         </tbody></table></div>`}
   </section>`;
