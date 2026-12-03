@@ -38,6 +38,13 @@ YES = {'yes', 'yeah', 'yep', 'yup', 'sure', 'right', 'correct', 'exactly', 'ok',
 
 # What handle() reports back.
 RAN, NOT_UNDERSTOOD, FAILED, CANCELLED, NOTHING = 'ran', 'not_understood', 'failed', 'cancelled', 'nothing'
+# A run's outcome in the history when Koli answered and changed nothing.
+ANSWERED = 'answered'
+
+# The conversation the writer sees: requests this recent, each answer cut to
+# this many characters (a long translation needn't travel whole every time).
+CONVERSATION_S = 1800.0
+CONVERSATION_ANSWER_CHARS = 1500
 
 
 # Whether a spoken answer is a yes ("Yes.", "yeah, that one", "כן").
@@ -142,6 +149,12 @@ class AgentRunner:
                     conversation.append((plan['question'], answer))
                     continue
             handed = plan['app'] if plan and other_apps == 'available' else ''
+            if plan and plan['understood'] and plan['answer'] and not plan['script'].strip() and not handed:
+                # A question or conversation: the model's own answer.
+                self._say('done', plan['answer'], heard=sentence, reply=True)
+                self.journal.add({'sentence': sentence, 'summary': plan['answer'], 'answer': plan['answer'],
+                                  'lines': [], 'results': [], 'outcome': ANSWERED})
+                return RAN
             if not plan or not plan['understood'] or not (plan['script'].strip() or handed):
                 # The model's own words when it gave any ("I can turn the volume
                 # up, but not by exactly 20%"): Koli talking to you. "Sorry, I
@@ -244,6 +257,9 @@ class AgentRunner:
                 # An answer may come a line at a time ("which apps are open?").
                 text = said[-1] if len(said) == 1 else ', '.join(said[:20]) + (' …' if len(said) > 20 else '')
                 self._say('done', text, lines=[])
+                # Kept, so a follow-up ("and in Hebrew?") knows what was said.
+                self.journal.add({'sentence': sentence, 'script': script, 'summary': text, 'answer': text,
+                                  'lines': [], 'results': [], 'outcome': ANSWERED})
                 return RAN
             self._say('nothing', 'Nothing to do: nothing matched')
             return NOTHING
@@ -291,6 +307,7 @@ class AgentRunner:
             'sentence': sentence, 'script': script, 'summary': summary or '; '.join(lines), 'lines': lines,
             'command_name': name, 'signature': sig, 'ops': ops, 'results': results, 'saved_command': saved,
             'follows': follows, 'conversation': [list(qa) for qa in conversation or []],
+            'answer': said[-1] if said else '',
             'outcome': 'done' if done and not failed else 'failed' if not done else 'partial'})
         undoable = any(r.get('undo') and r['status'] == 'done' and r['undo']['op'] != 'restore' for r in results)
         # What was really done, from the results, not the script's say():
@@ -503,7 +520,7 @@ class AgentRunner:
     # (run, places) for the action just before, when a new request may follow
     # on from it: recent, not undone, and something it made is still there.
     def _previous(self) -> Optional[tuple]:
-        runs = [r for r in self.journal.runs(10) if r.get('outcome') != NOT_UNDERSTOOD]
+        runs = [r for r in self.journal.runs(10) if r.get('outcome') not in (NOT_UNDERSTOOD, ANSWERED)]
         if not runs:
             return None
         run = runs[-1]
@@ -522,5 +539,18 @@ class AgentRunner:
         return {'said': run.get('sentence') or '', 'did': run.get('summary') or '',
                 'seconds_ago': int(time.time() - run.get('at', 0)), 'last_returns': ' and '.join(parts)}
 
+    # The conversation so far, oldest first: what you said and what Koli
+    # answered or did (or why it couldn't), from the last CONVERSATION_S.
     def _recent(self) -> list:
-        return [{'said': r.get('sentence'), 'did': r.get('summary')} for r in self.journal.runs(5)]
+        since = time.time() - CONVERSATION_S
+        turns = []
+        for run in self.journal.runs(planner.MAX_CONVERSATION):
+            if run.get('at', 0) < since:
+                continue
+            koli = run.get('answer') or run.get('summary') or ''
+            if run.get('answer') and run.get('outcome') != ANSWERED and run.get('summary'):
+                koli = f"{run['summary']} · {koli}"        # did something, and said something
+            if len(koli) > CONVERSATION_ANSWER_CHARS:
+                koli = koli[:CONVERSATION_ANSWER_CHARS] + '…'
+            turns.append({'you': run.get('sentence') or '', 'koli': koli})
+        return turns
