@@ -27,6 +27,67 @@ def _foreground_exe() -> str:
     except Exception:
         return ''
 
+
+# ── Text in and out of the focused app ───────────────────────────────────────
+# Module-level so the AI actions (agent/actions.py) use the same lock and the
+# same clipboard care as dictation without a ClipboardManager of their own.
+
+# The text selected in the focused app (sends Ctrl+C), with the user's
+# clipboard put back whole afterwards. '' when nothing was selected: the
+# clipboard didn't change (or, where that can't be told, still holds the same
+# text).
+def read_selection(wait: float = 0.12) -> str:
+    with _PASTE_LOCK:
+        saved = clipboard.snapshot()
+        before = clipboard.sequence()
+        keyboard.send_hotkey('ctrl', 'c')
+        time.sleep(wait)
+        if before and clipboard.sequence() == before:
+            return ''
+        try:
+            selection = pyperclip.paste() or ''
+        except Exception:
+            selection = ''
+        if saved is not None:
+            clipboard.restore(saved)
+        if not before and saved is not None and saved.items and saved.items[0][1] == selection:
+            return ''
+        return selection
+
+
+# Pastes `text` at the cursor through the clipboard with `keys`, then gives
+# the user's clipboard back (every format) unless something else was copied
+# meanwhile. One paste at a time across the app.
+# `copy` puts the text on the clipboard (a ClipboardManager passes its own).
+def paste_through_clipboard(text: str, keys, pre_delay: float = 0.05, restore_delay: float = 0.5,
+                            preserve: bool = True, copy=None) -> bool:
+    log = logging.getLogger(__name__)
+    with _PASTE_LOCK:
+        try:
+            saved = clipboard.snapshot() if preserve else None
+            if copy is not None:
+                if not copy(text):
+                    return False
+            else:
+                log.info(f"Copying text to clipboard ({len(text)} chars)")
+                pyperclip.copy(text)
+            ours = clipboard.sequence()
+            time.sleep(pre_delay)
+            keyboard.send_hotkey(*keys)
+            # Which app got the keys: "pasted" only means they were sent.
+            log.info(f"Pasted at the cursor (in {_foreground_exe() or 'an unknown app'})")
+            if saved is not None:
+                time.sleep(restore_delay)
+                if ours and clipboard.sequence() != ours:
+                    log.info("Clipboard changed during the paste; leaving the new content")
+                elif not clipboard.restore(saved):
+                    log.warning("Could not fully restore the clipboard after pasting")
+            return True
+        except Exception as e:
+            log.error(f"Failed to simulate paste keypress: {e}")
+            return False
+
+
 class ClipboardManager:
     def __init__(self, auto_paste, delivery_method, paste_hotkey,
                  paste_pre_paste_delay, paste_preserve_clipboard,
@@ -156,30 +217,14 @@ class ClipboardManager:
     # during the wait. One paste at a time, so two deliveries close together
     # can't leave a transcript on the clipboard in place of the user's.
     def _clipboard_paste(self, text: str) -> bool:
-        with _PASTE_LOCK:
-            try:
-                saved = clipboard.snapshot() if self.paste_preserve_clipboard else None
-
-                if not self.copy_text(text):
-                    return False
-                ours = clipboard.sequence()
-
-                time.sleep(self.paste_pre_paste_delay)
-                keyboard.send_hotkey(*self.paste_keys)
-
-                print("   ✓ Auto-pasted via key simulation")
-                # Which app got the keys: "pasted" only means they were sent.
-                self.logger.info(f"Pasted at the cursor (in {_foreground_exe() or 'an unknown app'})")
-
-                if saved is not None:
-                    time.sleep(self.paste_clipboard_restore_delay)
-                    self._restore_clipboard(saved, ours)
-
-                return True
-
-            except Exception as e:
-                self.logger.error(f"Failed to simulate paste keypress: {e}")
-                return False
+        if not text:
+            return False
+        ok = paste_through_clipboard(text, self.paste_keys, self.paste_pre_paste_delay,
+                                     self.paste_clipboard_restore_delay, self.paste_preserve_clipboard,
+                                     copy=self.copy_text)
+        if ok:
+            print("   ✓ Auto-pasted via key simulation")
+        return ok
 
     # Pastes `text` at the cursor through the clipboard, whatever the delivery
     # method (Rephrase replaces a selection this way).
@@ -191,31 +236,7 @@ class ClipboardManager:
     # clipboard didn't change (or, where that can't be told, still holds the
     # same text).
     def read_selection(self, wait: float = 0.12) -> str:
-        with _PASTE_LOCK:
-            saved = clipboard.snapshot()
-            before = clipboard.sequence()
-            keyboard.send_hotkey('ctrl', 'c')
-            time.sleep(wait)
-            if before and clipboard.sequence() == before:
-                return ''
-            try:
-                selection = pyperclip.paste() or ''
-            except Exception:
-                selection = ''
-            if saved is not None:
-                clipboard.restore(saved)
-            if not before and saved is not None and saved.items and saved.items[0][1] == selection:
-                return ''
-            return selection
-
-    # Puts the saved clipboard back unless something else was copied since the
-    # transcript went on it (sequence 0 = the platform can't tell; restore).
-    def _restore_clipboard(self, saved, ours: int) -> None:
-        if ours and clipboard.sequence() != ours:
-            self.logger.info("Clipboard changed during the paste; leaving the new content")
-            return
-        if not clipboard.restore(saved):
-            self.logger.warning("Could not fully restore the clipboard after pasting")
+        return read_selection(wait)
 
     def execute_delivery(self, text: str) -> bool:
         if self.delivery_method == "type":

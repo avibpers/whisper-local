@@ -78,6 +78,39 @@ class FakeBackend:
     def pictures_enabled(self):
         return self.pictures
 
+    # Text: the window you're in, what is selected there, the clipboard, what
+    # was pasted, and the AI that answers ('' = no answer).
+    window = {'exe': 'notepad.exe', 'pid': 4242, 'hwnd': 77}
+    selected = ''
+    clip = ''
+    password_field = False
+    ai_answer = 'TRANSLATED'
+
+    def foreground(self):
+        return dict(self.window)
+
+    def focused_is_password(self):
+        return self.password_field
+
+    def read_selection(self):
+        self.copied_selection = getattr(self, 'copied_selection', 0) + 1
+        return self.selected
+
+    def clipboard_text(self):
+        return self.clip
+
+    def set_clipboard(self, text):
+        self.clip = text
+        return True
+
+    def paste(self, text):
+        self.pasted = getattr(self, 'pasted', []) + [text]
+        return True
+
+    def ai_text(self, instruction, text):
+        self.asked_ai = getattr(self, 'asked_ai', []) + [(instruction, text)]
+        return (True, self.ai_answer) if self.ai_answer else (False, 'no model answered')
+
 
 # A 2x2 PNG: what the fake program sends as a window's picture.
 TINY_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGOUOxHAwMDAxAAGAA6AATrxBzxAAAAAAElFTkSuQmCC'
@@ -847,6 +880,83 @@ class RunnerTests(AgentTestCase):
         runner = self.runner("run_command('next song')", commands=('next song',))
         runner.handle('skip this song')
         self.assertEqual(self.fixed, ['next song'])
+
+
+# ── Text: the selection, the clipboard, the AI ───────────────────────────────
+# "Translate the clipboard to English" was refused on 2026-12-03: the writer
+# had no action that reads or writes text.
+
+class TextTests(AgentTestCase):
+    runner = RunnerTests.runner
+    phases = RunnerTests.phases
+
+    def test_the_clipboard_translated_is_shown_and_copied(self):
+        from koli.agent.runner import RAN
+        self.backend.clip = 'בבקשה תוסיף שירות'
+        runner = self.runner("t = ai('Translate to English', clipboard())\nsay(t)\ncopy_text(t)")
+        self.assertEqual(runner.handle('translate the clipboard to English'), RAN)
+        self.assertEqual(self.backend.asked_ai, [('Translate to English', 'בבקשה תוסיף שירות')])
+        self.assertEqual(self.backend.clip, 'TRANSLATED')
+        self.assertTrue(self.events[-1]['text'].startswith('TRANSLATED\n\nCopied the text'), self.events[-1]['text'])
+        self.assertEqual(self.phases(), ['thinking', 'working', 'done'], 'no password for text')
+
+    def test_the_selection_is_replaced(self):
+        self.backend.selected = 'שלום'
+        self.runner("paste(ai('Translate to English', selection()))").handle('translate what I selected, replace it')
+        self.assertEqual(self.backend.pasted, ['TRANSLATED'])
+        self.assertTrue(self.events[-1]['text'].startswith('Pasted the text (10 characters) in notepad.exe'))
+
+    def test_an_answer_alone_is_shown(self):
+        self.backend.clip = 'a long text'
+        self.runner("say(ai('Summarize in one line', clipboard()))").handle('summarize the clipboard')
+        self.assertEqual((self.events[-1]['phase'], self.events[-1]['text']), ('done', 'TRANSLATED'))
+
+    def test_nothing_selected_empty_clipboard_and_no_answer_say_why(self):
+        from koli.agent.actions import ActionError
+        with self.assertRaisesRegex(ActionError, 'Nothing is selected'):
+            self.rehearse("say(selection())")
+        with self.assertRaisesRegex(ActionError, 'no text on the clipboard'):
+            self.rehearse("say(clipboard())")
+        self.backend.clip, self.backend.ai_answer = 'x', ''
+        with self.assertRaisesRegex(ActionError, "didn't answer"):
+            self.rehearse("say(ai('Translate', clipboard()))")
+
+    def test_never_koli_own_window_or_ctrl_c_in_a_terminal(self):
+        from koli.agent.actions import ActionError
+        self.backend.selected = 'x'
+        self.backend.window = {'exe': 'python.exe', 'pid': os.getpid(), 'hwnd': 1}
+        with self.assertRaisesRegex(ActionError, 'click into the app'):
+            self.rehearse("paste('hi')")
+        self.backend.window = {'exe': 'WindowsTerminal.exe', 'pid': 9, 'hwnd': 2}
+        with self.assertRaisesRegex(ActionError, 'terminal'):
+            self.rehearse("say(selection())")
+        self.assertFalse(hasattr(self.backend, 'copied_selection'), 'no Ctrl+C was pressed')
+
+    def test_a_paste_waits_for_the_same_window_and_skips_a_password_field(self):
+        from koli.agent import actions
+        self.backend.selected = 'x'
+        rec = self.rehearse("paste(ai('Translate', selection()))")
+        self.backend.window = {'exe': 'chrome.exe', 'pid': 5, 'hwnd': 99}
+        self.assertEqual(actions.replay(rec.ops, self.backend)[0]['status'], 'skipped')
+        self.backend.window = FakeBackend.window
+        self.backend.password_field = True
+        self.assertIn('password', actions.replay(rec.ops, self.backend)[0]['detail'])
+        self.assertFalse(hasattr(self.backend, 'pasted'))
+
+    # Asked again with other text, it is the same plan: offered as a command.
+    def test_the_text_stays_out_of_the_repeat_signature(self):
+        from koli.agent.journal import signature
+        script = "t = ai('Translate to English', clipboard())\nsay(t)\ncopy_text(t)"
+        self.backend.clip = 'one'
+        first = signature(self.rehearse(script).trace)
+        self.backend.clip, self.backend.ai_answer = 'two', 'other'
+        self.assertEqual(signature(self.rehearse(script).trace), first)
+
+    def test_the_writer_is_told_text_can_be_worked_on(self):
+        from koli.agent import planner
+        system = planner.writer_messages('translate it', [], [], [])[0]['content']
+        self.assertIn('ai(instruction, text)', system)
+        self.assertIn('always possible', system)
 
 
 class HandOffTests(unittest.TestCase):

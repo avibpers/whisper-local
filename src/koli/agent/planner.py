@@ -40,7 +40,15 @@ system(command, undo="", before="") -> runs a command you write from your own kn
   system("<command>", undo="<command that sets it back to {before}>", before="<command that prints the current value>")
 run_command(phrase) -> runs one of the person's own voice commands (listed below), exactly as written there. A {n}
   in one stands for a digit 0-9 the person says: for "Desk{n}" and "desk two", run_command("Desk 2").
-say(text) -> a short answer shown to the person.
+say(text) -> an answer shown to the person (a translation or summary too, whole).
+selection() -> the text selected in the app the person is in (copied with Ctrl+C). Only when the request is about
+  selected or marked text ("this", "what I selected").
+clipboard() -> the text on the clipboard ("what I copied", "the clipboard").
+ai(instruction, text) -> new text: an AI model does the instruction with the text: translate, summarize, shorten,
+  fix the grammar, change the tone, explain, answer a question about it. instruction in English, e.g.
+  "Translate to English", "Summarize in 3 bullet points in Hebrew".
+paste(text) -> writes text at the cursor in the app the person is in, replacing the selected text.
+copy_text(text) -> puts text on the clipboard.
 Files and folders have these fields only: .name .path .ext (".jpg") .size (bytes) .modified ("2026-10-14") .age_days .folder
 Built-ins: len, range, str, int, min, max, abs, round."""
 
@@ -97,7 +105,8 @@ Rules:
   no attributes except the file fields, no while, no try, no lambda, no comprehensions.
 - The script finds files itself; you never know file names. Prefer the narrowest search that fits the request.
 - When a search may find nothing, check len(...) and say(...) so the person hears why nothing happened.
-- Koli tells the person what was done, so use say() for answers and "found nothing" only, never to announce changes.
+- Koli tells the person what was done, so use say() for answers (and text you made) and "found nothing" only, never
+  to announce changes.
 - Do only what was asked. Never delete unless the person clearly asked to delete or remove.
 - Files and folders: use the file actions, never system(). For everything else on the computer, use system() with a
   command you know works on this exact system; keep it short, with no prompts and no admin rights. Prefer the
@@ -106,6 +115,10 @@ Rules:
 - Commands that delete, save downloaded files, send data out, install, close programs, restart, or change security
   need the person's password: use them only when the request clearly asks for that. Reading a little text from a
   web service is fine (a GET with a fixed address, e.g. for the public IP or the weather).
+- Working on text (translate, summarize, rewrite, fix, explain) is always possible: get it with selection() or
+  clipboard() (or the words in the request itself), change it with ai(), then: paste() when the person asks to
+  replace it or write it there; otherwise say() the result and copy_text() it so it can be pasted. "It" after a
+  request that read the clipboard or the selection means that same text.
 - The request may be in Hebrew or English, or a mix. Write "reply", "summary" and every say() text in the language
   of the Request line itself (not the language of the context or earlier requests).
 - If you don't know a reliable way to do it on this system, or it isn't something to do on the computer (a question
