@@ -32,6 +32,14 @@ FILE = 'voices.json'
 # voiceprints were 0.12-0.30 apart and one person split in two was 0.86.
 MATCH = 0.5
 FIRST_MATCH = 0.65
+# A call app names people its own way (WhatsApp's contact "ערן ג'מבו מייל"
+# for the saved "Eran Ronen"): names in different alphabets can't be
+# compared, so such a voice may still be one of them, but only from this much
+# further up. Measured on a WhatsApp group call (2026-12-09): a speaker's
+# voiceprint scored 0.87 against their own saved voice and 0.41-0.52
+# against the other person's.
+OTHER_NAME_GAP = 0.1
+_ALPHABETS = (('hebrew', 0x0590, 0x05FF), ('arabic', 0x0600, 0x06FF), ('cyrillic', 0x0400, 0x04FF))
 _DEFAULT_NAME = re.compile(r'^Speaker \d+$')
 
 
@@ -62,6 +70,28 @@ def name_fits(saved: Optional[str], names: Optional[Iterable[str]]) -> bool:
         if longer[:len(shorter)] == shorter:
             return True
     return False
+
+
+# The alphabet a name is written in ('hebrew', 'latin', ...), '' for none.
+def _alphabet(name: str) -> str:
+    for ch in str(name or ''):
+        for alphabet, low, high in _ALPHABETS:
+            if low <= ord(ch) <= high:
+                return alphabet
+        if ch.isascii() and ch.isalpha():
+            return 'latin'
+    return ''
+
+
+# Whether a saved voice named `saved` can't be checked against `names` at all:
+# every name in the call is in another alphabet ("Eran Ronen" against
+# WhatsApp's "ערן ג'מבו מייל"). Then only the voice can tell.
+def name_unknowable(saved: Optional[str], names: Optional[Iterable[str]]) -> bool:
+    if names is None:
+        return False
+    mine = _alphabet(saved)
+    theirs = {_alphabet(n) for n in names if n}
+    return bool(mine) and bool(theirs) and mine not in theirs
 
 
 def new_voice_id() -> str:
@@ -151,7 +181,11 @@ class VoiceBook:
     # The saved voice a voiceprint belongs to, as {'id', 'name'}, or None.
     # `taken` are voice ids already given to other speakers in this meeting;
     # `first` asks for the stricter bar of a single chunk; `names`, when
-    # given, are the only people it may be (name_fits).
+    # given, are the people it may be (name_fits): a voice named someone the
+    # call doesn't list never matches ("Ilona" in a call of Eran, Elad and
+    # Avi; 2026-11-02). A name that can't be compared (name_unknowable,
+    # another alphabet) is matched by voice alone, only from a clearly
+    # higher bar (OTHER_NAME_GAP) and only when no fitting voice matches.
     def match(self, vec, taken: Iterable[str] = (), first: bool = False,
               names: Optional[Iterable[str]] = None) -> Optional[dict]:
         if vec is None:
@@ -159,17 +193,21 @@ class VoiceBook:
         vec = _unit(vec)
         taken = set(taken)
         names = list(names) if names is not None else None
+        bar = FIRST_MATCH if first else MATCH
         with self._lock:
-            best, best_sim = None, FIRST_MATCH if first else MATCH
+            best, best_sim = None, bar
+            other, other_sim = None, bar + OTHER_NAME_GAP
             for v in self._loaded():
                 if v['id'] in taken or v['self'] or not _same_model(v['centroid'], vec):
                     continue
-                if not name_fits(v.get('name'), names):
-                    continue
                 sim = float(np.dot(v['centroid'], vec))
-                if sim >= best_sim:
-                    best, best_sim = v, sim
-            return {'id': best['id'], 'name': best['name']} if best else None
+                if name_fits(v.get('name'), names):
+                    if sim >= best_sim:
+                        best, best_sim = v, sim
+                elif sim >= other_sim and name_unknowable(v.get('name'), names):
+                    other, other_sim = v, sim
+            found = best or other
+            return {'id': found['id'], 'name': found['name']} if found else None
 
     # Keep a speaker's voiceprint (`centroid` from `count` chunks) heard in
     # `meeting_id`: refines `voice_id`, or the saved voice it matches, or

@@ -48,6 +48,13 @@ class OnlineEngine:
         self.timeout = timeout
         self.last_info = None
 
+    # Whether the text comes back with timings (Whisper-style segments). Only
+    # OpenAI's whisper-1 answers verbose_json; without timings a meeting
+    # chunk with several voices is sent one voice at a time (transcriber.py).
+    @property
+    def gives_timings(self) -> bool:
+        return self.provider_id == 'openai' and self.model == 'whisper-1'
+
     # The local engine's settings carry over: language, prompt, words.
     def __getattr__(self, name):
         if name in ('language', 'initial_prompt', 'hotwords', 'vad_manager', 'task', 'beam_size'):

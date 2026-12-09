@@ -226,6 +226,34 @@ def parts_by_voice(pieces: List[dict], voices: List[tuple]) -> List[dict]:
     return merged
 
 
+# The chunk cut where the voice changes, for a model that gives its text no
+# timings: [{'voice', 'start', 'end'}] in speaking order, each sent on its own
+# so its words belong to that voice. Where voices overlap, the later one
+# starts when the earlier ends; a run under MIN_PART_S joins the run before
+# it (or after, when it comes first), as parts_by_voice does with Whisper's.
+def voice_runs(voices: List[tuple]) -> List[dict]:
+    runs = []
+    for start, end, voice in sorted(voices):
+        if runs and runs[-1]['voice'] == voice:
+            runs[-1]['end'] = max(runs[-1]['end'], float(end))
+            continue
+        if runs:
+            start = max(float(start), runs[-1]['end'])
+        if end - start <= 0:
+            continue
+        runs.append({'voice': voice, 'start': float(start), 'end': float(end)})
+    merged = []
+    for run in runs:
+        if merged and (run['end'] - run['start'] < MIN_PART_S or merged[-1]['voice'] == run['voice']):
+            merged[-1]['end'] = max(merged[-1]['end'], run['end'])
+        else:
+            merged.append(dict(run))
+    if len(merged) > 1 and merged[0]['end'] - merged[0]['start'] < MIN_PART_S:
+        first = merged.pop(0)
+        merged[0]['start'] = first['start']
+    return merged
+
+
 # All of one voice's audio in the chunk, joined: its voiceprint comes from
 # everything it said here, not from one short part.
 def voice_audio(audio: np.ndarray, voices: List[tuple], voice: int) -> np.ndarray:

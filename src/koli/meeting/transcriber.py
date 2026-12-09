@@ -21,12 +21,13 @@ import numpy as np
 from ..online_stt import record_local
 from ..usage.ledger import for_meeting
 from ..dictation_cleanup import SHORT_CLIP_MIN_LOGPROB, SHORT_CLIP_S, is_prompt_echo, unsure_piece
-from .diarize import parts_by_voice, voice_audio, voice_seconds
+from .diarize import parts_by_voice, voice_audio, voice_runs, voice_seconds
 from .speakers import SpeakerTracker
 
 logger = logging.getLogger(__name__)
 
 RATE = 16000
+MIN_RUN_S = 0.8           # a voice's run shorter than this isn't worth sending on its own
 # A clip under SHORT_CLIP_S that Whisper wasn't clearly sure of is dropped
 # whole (dictation_cleanup; auto-dictation uses the same rule). From a real
 # Hebrew Meet: made-up clips under 2 s ("Bet.", "PR in Chile.", "We'll see
@@ -303,6 +304,14 @@ class MeetingTranscriber:
             if not keep:
                 logger.info("Left out a microphone chunk that sounds like the call, not you")
                 return
+        # A model that gives no timings can't say which words fall in which
+        # voice: with several voices in the chunk, each is sent on its own.
+        voices = None
+        if chunk['stream'] == 'loopback' and not getattr(engine, 'gives_timings', True):
+            voices = self._voices_in(chunk['audio'])
+            if len({v for _, _, v in voices}) >= 2:
+                self._transcribe_by_voice(engine, chunk, voices)
+                return
         # No dictation prompt: it's a style hint for the app in front, and on a
         # short or quiet clip Whisper wrote it back as the turn ("Friendly tone.").
         # The call's cost lands on this meeting (an online model's own record,
@@ -328,7 +337,8 @@ class MeetingTranscriber:
             self.on_turn({**base, 't0': chunk['t0'], 't1': chunk['t1'], 'speaker': 'you',
                           'text': ''.join(p['text'] for p in pieces).strip()})
             return
-        voices = self._voices_in(chunk['audio'])
+        if voices is None:
+            voices = self._voices_in(chunk['audio'])
         if len({v for _, _, v in voices}) < 2:
             speaker = self._label(chunk['audio'], chunk.get('speech_s'), (), chunk.get('meeting_id'),
                                   span=(chunk['t0'], chunk['t1']))
@@ -339,19 +349,52 @@ class MeetingTranscriber:
         # once from all its audio here, and never as another voice of this chunk.
         speakers, previous = {}, None
         for part in parts_by_voice(pieces, voices):
-            voice = part['voice']
-            if voice not in speakers:
-                speaker = self._label(voice_audio(chunk['audio'], voices, voice), voice_seconds(voices, voice),
-                                      [s for s in speakers.values() if s != SpeakerTracker.UNKNOWN],
-                                      chunk.get('meeting_id'),
-                                      span=(chunk['t0'] + part['start'], chunk['t0'] + part['end']))
-                # Too little of this voice for a voiceprint: it stays with the voice before it.
-                if speaker == SpeakerTracker.UNKNOWN and self.tracker.embed is not None and previous:
-                    speaker = previous
-                speakers[voice] = speaker
-            previous = speakers[voice]
+            previous = self._voice_speaker(chunk, voices, part, speakers, previous)
             self.on_turn({**base, 't0': chunk['t0'] + part['start'], 't1': chunk['t0'] + part['end'],
-                          'speaker': speakers[voice], 'text': part['text']})
+                          'speaker': previous, 'text': part['text']})
+
+    # A chunk with several voices for a model without timings: each run of one
+    # voice is transcribed on its own and becomes its own turn. The online
+    # models bill by the second of audio, so the parts cost what the whole did.
+    def _transcribe_by_voice(self, engine, chunk: dict, voices: list):
+        speakers, previous = {}, None
+        for run in voice_runs(voices):
+            clip = chunk['audio'][int(run['start'] * RATE):int(run['end'] * RATE)]
+            seconds = len(clip) / RATE
+            if seconds < MIN_RUN_S:
+                continue
+            with for_meeting(chunk.get('meeting_id')):
+                text = engine.transcribe_audio(clip, language=self.language_provider() or 'auto', use_prompt=False)
+            info = getattr(engine, 'last_info', None) or {}
+            if text:
+                record_local('meeting', info, chunk.get('meeting_id'))
+            if not text or is_prompt_echo(text, getattr(engine, 'initial_prompt', None)):
+                continue
+            pieces = believable_pieces(text, info, seconds)
+            if not pieces:
+                logger.info(f"Dropped a {seconds:.1f} s voice of a call chunk the model wasn't sure of")
+                continue
+            previous = self._voice_speaker(chunk, voices, run, speakers, previous)
+            self.on_turn({'stream': chunk['stream'], 'lang': info.get('language') or '',
+                          'meeting_id': chunk.get('meeting_id'),
+                          't0': chunk['t0'] + run['start'], 't1': chunk['t0'] + run['end'],
+                          'speaker': previous, 'text': ''.join(p['text'] for p in pieces).strip()})
+
+    # The speaker of `part`'s voice, labelled once per chunk from all that
+    # voice's audio here (remembered in `speakers`), and never as another
+    # voice of this chunk. Too little of a voice for a voiceprint stays with
+    # the voice before it (`previous`).
+    def _voice_speaker(self, chunk: dict, voices: list, part: dict, speakers: dict, previous: Optional[str]) -> str:
+        voice = part['voice']
+        if voice not in speakers:
+            speaker = self._label(voice_audio(chunk['audio'], voices, voice), voice_seconds(voices, voice),
+                                  [s for s in speakers.values() if s != SpeakerTracker.UNKNOWN],
+                                  chunk.get('meeting_id'),
+                                  span=(chunk['t0'] + part['start'], chunk['t0'] + part['end']))
+            if speaker == SpeakerTracker.UNKNOWN and self.tracker.embed is not None and previous:
+                speaker = previous
+            speakers[voice] = speaker
+        return speakers[voice]
 
     # The voices the splitter hears in a chunk; none when it isn't loaded or fails.
     def _voices_in(self, audio) -> list:
