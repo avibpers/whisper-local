@@ -32,7 +32,7 @@ END_CONFIRM_SECONDS = 1.5
 # live, 2026-10-20; Wispr Flow trusts the same ones): their meeting ends at
 # once instead of waiting paused for gap_minutes. Rejoining within the gap
 # still offers to continue it.
-END_ON_RELEASE_APPS = ('discord.exe', 'slack.exe', 'whatsapp.exe')
+END_ON_RELEASE_APPS = ('discord.exe', 'slack.exe', 'whatsapp.exe', 'whatsapp.root.exe', '3cxsoftphone.exe')
 ECHO_SIMILARITY = 0.6    # text match for a short mic turn to count as the call's echo
 ECHO_WORD_SHARE = 0.35   # share of a mic turn's words also heard in the call at that time
 ECHO_MIN_WORDS = 3       # shorter mic turns ("כן") need the strict one-turn match
@@ -143,7 +143,8 @@ MAX_REMARKS = 300   # the most of Koli's own words one meeting keeps
 
 # Friendly names for the apps the shipped rules know.
 APP_NAMES = {'discord.exe': 'Discord', 'zoom.exe': 'Zoom', 'ms-teams.exe': 'Teams', 'teams.exe': 'Teams',
-             'slack.exe': 'Slack', 'chrome.exe': 'Chrome', 'msedge.exe': 'Edge', 'brave.exe': 'Brave'}
+             'slack.exe': 'Slack', '3cxsoftphone.exe': '3CX', 'whatsapp.exe': 'WhatsApp',
+             'whatsapp.root.exe': 'WhatsApp', 'chrome.exe': 'Chrome', 'msedge.exe': 'Edge', 'brave.exe': 'Brave'}
 MANUAL_SOURCE = {'key': 'manual', 'app': '', 'kind': 'manual', 'title': '', 'code': '', 'device': ''}
 SOURCE_KEYS = ('key', 'app', 'kind', 'title', 'code', 'device')
 

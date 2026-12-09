@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 
 MIN_KEEP_CHUNKS = 3   # chunks a remote voice needs before it is saved when the meeting ends
 CALL_POLL_SECONDS = 15   # how often a running call's window is read for who is in it
-CALL_APPS = ('discord.exe',)   # call apps whose window says who is in the call (platform call_people)
+CALL_APPS = ('discord.exe', '3cxsoftphone.exe', 'whatsapp.root.exe', 'whatsapp.exe')   # call apps whose window says who is in the call (platform call_people)
 MY_VOICE_MIN = 3      # hotkey dictations on a microphone before auto-dictation checks your voice there
 DRIVE_FOLLOW_S = 5.0  # quiet seconds after a change before a meeting saved to Drive is updated there
 

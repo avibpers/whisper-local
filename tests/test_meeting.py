@@ -1061,6 +1061,77 @@ class CallPeopleTests(unittest.TestCase):
 
     def test_macos_stub(self):
         self.assertEqual(self._load('macos').read('discord.exe'), {})
+        self.assertEqual(self._load('macos').read('3cxsoftphone.exe'), {})
+
+    def test_3cx_unknown_number(self):
+        mod = self._load('windows')
+        rows = [('Microsoft.UI.Xaml.Controls.NavigationViewItem', 'NavigationViewItem'),
+                ('TextBlock', '0504767779'), ('TextBlock', 'Add Contact'),
+                ('TextBlock', '00:10 - Connected'), ('TextBlock', 'Hold')]
+        self.assertEqual(mod.parse_3cx(rows), {'with': '0504767779', 'direct': True, 'people': []})
+
+    def test_3cx_known_contact_and_number(self):
+        mod = self._load('windows')
+        rows = [('Microsoft.UI.Xaml.Controls.NavigationViewItem', 'NavigationViewItem'),
+                ('TextBlock', 'Eran Ronen'), ('TextBlock', '0504767779'),
+                ('TextBlock', '01:23 - Connected')]
+        self.assertEqual(mod.parse_3cx(rows), {'with': 'Eran Ronen · 0504767779', 'direct': True, 'people': []})
+
+    def test_3cx_prefers_connected_over_hold(self):
+        mod = self._load('windows')
+        rows = [('Button', 'HoldCard'), ('TextBlock', '0501111111'), ('TextBlock', '00:45 - On Hold'),
+                ('Button', 'ActiveCard'), ('TextBlock', '0502222222'), ('TextBlock', '00:12 - Connected')]
+        self.assertEqual(mod.parse_3cx(rows), {'with': '0502222222', 'direct': True, 'people': []})
+
+    def test_3cx_conference_not_direct(self):
+        mod = self._load('windows')
+        rows = [('Button', 'Back'), ('TextBlock', 'Conference'), ('TextBlock', '02:15 - Connected')]
+        self.assertEqual(mod.parse_3cx(rows), {'with': 'Conference', 'direct': False, 'people': []})
+
+    def test_3cx_idle_no_call(self):
+        mod = self._load('windows')
+        rows = [('TextBlock', 'AB'), ('TextBlock', 'More'), ('TextBlock', '6')]
+        self.assertEqual(mod.parse_3cx(rows), {})
+
+    def test_whatsapp_one_to_one_call(self):
+        mod = self._load('windows')
+        rows = [('ListViewItem', 'WhatsApp.PeerStreamVm'), ('TextBlock', 'שלומי'),
+                ('CheckBox', 'Mute microphone')]
+        self.assertEqual(mod.parse_whatsapp(rows),
+                         {'with': 'שלומי', 'direct': True, 'people': [{'name': 'שלומי', 'muted': False}]})
+
+    def test_whatsapp_group_call_and_muted(self):
+        mod = self._load('windows')
+        rows = [('ListViewItem', 'WhatsApp.PeerStreamVm'), ('TextBlock', 'Eran'),
+                ('ListViewItem', 'WhatsApp.PeerStreamVm'), ('TextBlock', 'Viktor'), ('TextBlock', 'Muted'),
+                ('CheckBox', 'Mute microphone')]
+        self.assertEqual(mod.parse_whatsapp(rows),
+                         {'with': 'Eran, Viktor', 'direct': False,
+                          'people': [{'name': 'Eran', 'muted': False}, {'name': 'Viktor', 'muted': True}]})
+
+    # A group call as WhatsApp really shows it (2026-12-09): the big tile is a
+    # PeerStreamVm, the others CallParticipantVm, and the title says "Group".
+    def test_whatsapp_group_call_participant_tiles(self):
+        mod = self._load('windows')
+        rows = [(mod.WINDOW_ROW, 'Group voice call'),
+                ('ListViewItem', 'WhatsApp.PeerStreamVm'), ('TextBlock', 'Eran'),
+                ('ListViewItem', 'WhatsApp.CallParticipantVm'), ('TextBlock', 'Shachar'),
+                ('ListViewItem', 'WhatsApp.SelfStreamVm'), ('TextBlock', 'You')]
+        self.assertEqual(mod.parse_whatsapp(rows),
+                         {'with': 'Eran, Shachar', 'direct': False,
+                          'people': [{'name': 'Eran', 'muted': False}, {'name': 'Shachar', 'muted': False}]})
+
+    # A group call where only one other person has joined is still no 1:1.
+    def test_whatsapp_group_call_one_joined_is_not_direct(self):
+        mod = self._load('windows')
+        rows = [(mod.WINDOW_ROW, 'Group voice call'),
+                ('ListViewItem', 'WhatsApp.PeerStreamVm'), ('TextBlock', 'Eran')]
+        self.assertFalse(mod.parse_whatsapp(rows)['direct'])
+
+    def test_whatsapp_idle_no_call(self):
+        mod = self._load('windows')
+        rows = [('CheckBox', 'Mute microphone'), ('TextBlock', 'WhatsApp')]
+        self.assertEqual(mod.parse_whatsapp(rows), {})
 
 
 class CaptureTests(unittest.TestCase):
