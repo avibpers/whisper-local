@@ -494,7 +494,9 @@ class MeetingSearch:
         os.replace(tmp, path)
 
     # Asks the AI about all meetings and keeps the question and answer; returns {'messages': the conversation}.
-    # Raises ValueError when no AI model is chosen, SummaryError when the AI fails.
+    # The AI searches by meaning and by words; an answer given while the meaning search was down carries
+    # 'meaning': '<state>' so the page can say so. Raises ValueError when no AI model is chosen, SummaryError
+    # when the AI fails.
     def ask(self, question: str) -> dict:
         ready = self._ai_ready() if self._ai_ready is not None else self._complete is not None
         if not ready or self._complete is None:
@@ -509,13 +511,18 @@ class MeetingSearch:
         def unavailable() -> bool:
             return any(state in ('off', 'loading', 'no_ollama', 'no_model') for state in states)
 
+        def word_hits_for(text: str) -> list:
+            return self.store.search(text, limit=meeting_ask.WORD_HITS)
+
         answer = meeting_ask.ask(question, self.ask_history(), self.store.list(), self.store.load, hits_for,
-                                 self._complete, self._parse or json.loads, unavailable)
+                                 self._complete, self._parse or json.loads, unavailable, word_hits_for)
         now = time.strftime('%Y-%m-%dT%H:%M:%S')
+        reply = {'role': 'assistant', 'text': answer['reply'], 'at': now, 'refs': answer['refs']}
+        down = next((state for state in states if state in ('off', 'loading', 'no_ollama', 'no_model')), None)
+        if down:
+            reply['meaning'] = down
         with self._ask_lock:                              # read again: another question may have been saved meanwhile
-            history = self.ask_history() + [{'role': 'user', 'text': str(question).strip(), 'at': now},
-                                            {'role': 'assistant', 'text': answer['reply'], 'at': now,
-                                             'refs': answer['refs']}]
+            history = self.ask_history() + [{'role': 'user', 'text': str(question).strip(), 'at': now}, reply]
             self._ask_save(history)
         return {'messages': history}
 

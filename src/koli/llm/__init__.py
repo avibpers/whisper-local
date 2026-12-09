@@ -87,7 +87,9 @@ def parse_json(text: str):
                     depth -= 1
                     if depth == 0:
                         try:
-                            value = _json.loads(candidate[start:end + 1])
+                            # strict=False: models often write real line breaks inside a string; strict
+                            # parsing refuses the whole object and the loop would settle for an inner one.
+                            value = _json.loads(candidate[start:end + 1], strict=False)
                             if isinstance(value, dict):
                                 return value
                         except ValueError:

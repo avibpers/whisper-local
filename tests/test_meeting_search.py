@@ -27,6 +27,7 @@ class EmbedTests(unittest.TestCase):
             out = llm.embed('qwen3-embedding:0.6b', ['a', 'b', 'c'], batch=2)
         self.assertEqual([len(c) for c in calls], [2, 1])
         self.assertEqual(payloads[0]['keep_alive'], '30m')      # stays loaded between questions
+        self.assertEqual(payloads[0]['options'], {'num_ctx': 4096})   # not the server's huge default context
         np.testing.assert_allclose(out[0], [0.6, 0.8], rtol=1e-5)
 
     def test_embed_error_raises(self):
@@ -1102,7 +1103,12 @@ class AskTests(unittest.TestCase):
     def test_plan_drops_unknown_ids(self):
         from koli.meeting.ask import clean_plan
         self.assertEqual(clean_plan({'task': 't', 'search': ['a', 'b', 'c', 'd'], 'open': ['m1', 'nope']}, {'m1'}),
-                         {'task': 't', 'search': ['a', 'b', 'c'], 'open': ['m1']})
+                         {'task': 't', 'search': ['a', 'b', 'c'], 'words': [], 'open': ['m1']})
+
+    def test_plan_keeps_four_words(self):
+        from koli.meeting.ask import clean_plan
+        plan = clean_plan({'words': ['OTP', ' ', 7, 'OTP', 'SMS', 'Dana', 'Zoom', 'extra']}, set())
+        self.assertEqual(plan['words'], ['OTP', 'SMS', 'Dana', 'Zoom'])
 
     def test_meeting_list_has_one_line_each(self):
         from koli.meeting.ask import meeting_list
@@ -1252,6 +1258,75 @@ class AskTests(unittest.TestCase):
         svc = self.service()                                            # meaning is off in these settings
         svc.ask('where is pricing?')
         self.assertIn('Search by meaning is unavailable', self.messages_seen[1][1][-1]['content'])
+
+    # A word search as the store gives it: one hit per meeting, at the second the word was said.
+    def word_hits_for(self, text):
+        self.word_calls = getattr(self, 'word_calls', []) + [text]
+        return [{'id': 'm2', 'title': 'Planning', 'started_at': '2026-11-02T10:00:00+02:00', 'score': 1.0,
+                 'where': 'transcript', 'snippet': 'turn 1 word', 'at': 15.0}] if text == 'OTP' else []
+
+    def test_word_hits_give_the_talk_around_them_without_meaning_search(self):
+        from koli.meeting.ask import material
+        text, given = material({'search': ['voice notes'], 'words': ['OTP'], 'open': []}, 'q', self.load,
+                               lambda *a: [], lambda: True, self.word_hits_for)
+        self.assertIn('[Planning | 2026-11-02 | m2 | transcript 0:15]\n0:15 Shahar: turn 1', text)
+        self.assertIn('Search by meaning is unavailable', text)
+        self.assertEqual(self.word_calls, ['OTP', 'voice notes'])       # words first, then the phrases as written
+        self.assertEqual(set(given), {'m2'})
+
+    def test_word_and_meaning_pieces_take_turns_and_skip_repeats(self):
+        from koli.meeting.ask import material
+        text, _ = material({'search': ['pricing'], 'words': ['OTP'], 'open': []}, 'q', self.load, self.hits_for,
+                           None, self.word_hits_for)
+        self.assertLess(text.index('m1 | transcript 0:30'), text.index('m2 | transcript 0:15'))
+        self.assertLess(text.index('m2 | transcript 0:15'), text.index('m1 | transcript 0:31'))
+        near = lambda term: [{'id': 'm1', 'title': 'T', 'started_at': '', 'score': 1, 'where': 'transcript',
+                              'snippet': 's', 'at': 45.0}]                      # 15 s from a meaning piece of m1
+        text, _ = material({'search': ['pricing'], 'words': ['x'], 'open': []}, 'q', self.load, self.hits_for, None, near)
+        self.assertNotIn('transcript 0:45', text)
+
+    def test_long_opened_meeting_without_meaning_search_gives_its_start(self):
+        from koli.meeting.ask import MAX_MATERIAL, material
+        text, given = material({'search': [], 'open': ['long']}, 'q', self.load, lambda *a: [])
+        self.assertIn('long | full transcript]\n0:15 Shahar: turn 1', text)
+        self.assertLessEqual(len(text), MAX_MATERIAL)
+        self.assertIn('long', given)
+
+    def test_reply_under_another_key_is_kept(self):
+        from koli.meeting.ask import clean_answer
+        self.assertEqual(clean_answer({'answer': 'Here [1].', 'refs': [{'id': 'm1', 'at': 5}]}, {'m1': 60.0})['reply'],
+                         'Here [1].')
+        self.assertEqual(clean_answer({'result': {'reply': 'Nested.'}}, {})['reply'], 'Nested.')
+        with self.assertLogs('koli.meeting.ask', 'WARNING'):
+            from koli.meeting.ask import ask
+            self.replies[1] = {'refs': []}
+            self.assertEqual(ask('q', [], self.heads, self.load, self.hits_for, self.complete,
+                                 self.json.loads)['reply'], '…')
+
+    def test_answer_with_line_breaks_in_its_reply_is_read_whole(self):
+        from koli.llm import parse_json
+        raw = '{"reply":"line one\nline two [1]","refs":[{"id":"m1","at":5}]}'
+        self.assertEqual(parse_json(raw), {'reply': 'line one\nline two [1]', 'refs': [{'id': 'm1', 'at': 5}]})
+
+    def test_empty_answers_stay_out_of_the_history(self):
+        from koli.meeting.ask import ask
+        history = [{'role': 'user', 'text': 'who manages the org?'}, {'role': 'assistant', 'text': '…'}]
+        ask('who?', history, self.heads, self.load, self.hits_for, self.complete, self.json.loads)
+        self.assertNotIn('…', [m['content'] for m in self.messages_seen[0][1]])
+
+    def test_follow_up_without_words_searches_the_last_question(self):
+        from koli.meeting.ask import ask
+        self.replies[0] = {'task': '', 'search': [], 'open': []}
+        history = [{'role': 'user', 'text': 'who manages the org?'}, {'role': 'assistant', 'text': 'No idea.'}]
+        ask('?', history, self.heads, self.load, self.hits_for, self.complete, self.json.loads)
+        self.assertEqual(self.hits_for_calls[0][0], 'who manages the org?')
+
+    def test_service_searches_words_and_marks_answers_without_meaning(self):
+        self.replies[0] = {'task': 'turns', 'search': ['talk about turns'], 'words': ['turn'], 'open': []}
+        svc = self.service()                                            # meaning is off in these settings
+        messages = svc.ask('which meeting had turns?')['messages']
+        self.assertIn('Shahar: turn 1', self.messages_seen[1][1][-1]['content'])   # found by the store's word search
+        self.assertEqual(messages[-1]['meaning'], 'off')
 
     def test_ask_needs_a_model(self):
         svc = self.service()
