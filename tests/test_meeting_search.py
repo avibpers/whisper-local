@@ -17,6 +17,15 @@ sys.path.insert(0, str(ROOT / "src"))
 # ── Embeddings through Ollama ────────────────────────────────────────────────
 
 class EmbedTests(unittest.TestCase):
+    def test_indexer_lets_the_model_go_sooner_than_a_search(self):
+        from koli.services import meeting_search
+        seen = []
+        with mock.patch('koli.llm.embed', lambda model, texts, **kw: seen.append(kw['keep_alive'])):
+            meeting_search._default_embed('m', ['a'])
+            meeting_search._index_embed('m', ['a'])
+        self.assertEqual(seen, [meeting_search.QUERY_KEEP, meeting_search.INDEX_KEEP])
+        self.assertEqual((meeting_search.QUERY_KEEP, meeting_search.INDEX_KEEP), ('5m', '1m'))
+
     def test_embed_batches_and_normalizes(self):
         from koli import llm
         calls, payloads = [], []
@@ -26,7 +35,7 @@ class EmbedTests(unittest.TestCase):
         with mock.patch('koli.llm.transports.ollama.http.post_json', fake):
             out = llm.embed('qwen3-embedding:0.6b', ['a', 'b', 'c'], batch=2)
         self.assertEqual([len(c) for c in calls], [2, 1])
-        self.assertEqual(payloads[0]['keep_alive'], '30m')      # stays loaded between questions
+        self.assertEqual(payloads[0]['keep_alive'], '5m')       # stays for the next question, then unloads
         self.assertEqual(payloads[0]['options'], {'num_ctx': 4096})   # not the server's huge default context
         np.testing.assert_allclose(out[0], [0.6, 0.8], rtol=1e-5)
 

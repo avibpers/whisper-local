@@ -240,14 +240,14 @@ def _error_message(body: str) -> str:
 # name, not "provider/model"): a float32 matrix, one unit-length row per text,
 # so a dot product is the cosine. Raises ProviderError / http errors; the
 # caller (meeting search) decides what to say when the model isn't there.
-def embed(model: str, texts: list, batch: int = 64, timeout: float = 120):
+def embed(model: str, texts: list, batch: int = 64, timeout: float = 120, keep_alive: str = '5m'):
     import numpy as np
     if not texts:
         return np.zeros((0, 0), dtype=np.float32)
     address = str(_setting('ai.ollama.address') or 'http://localhost:11434')
     rows = []
     for start in range(0, len(texts), batch):
-        rows.extend(ollama_wire.embed(address, model, list(texts[start:start + batch]), timeout))
+        rows.extend(ollama_wire.embed(address, model, list(texts[start:start + batch]), timeout, keep_alive))
     matrix = np.asarray(rows, dtype=np.float32)
     norms = np.linalg.norm(matrix, axis=1, keepdims=True)
     return matrix / np.where(norms == 0, 1.0, norms)

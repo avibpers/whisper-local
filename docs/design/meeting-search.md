@@ -206,6 +206,12 @@ The embedding call asks for a 4,096-token context (`EMBED_CONTEXT` in
 Ollama used the server default (262,144 since 2026-12-09, capped to the model's 32,768),
 4.6 GB of VRAM for `qwen3-embedding:0.6b` instead of 1.2 GB.
 
+The model is loaded only when something needs it: indexing (after a meeting ends or
+changes), a search, or Ask. Ollama unloads it after `keep_alive`: 1 minute after
+indexing (`INDEX_KEEP`, enough for the next batch or meeting) and 5 minutes after a
+search or Ask (`QUERY_KEEP`, so the next question in the same sitting is instant). A
+cold load is 1.4 s from the SSD, a warm search 0.04 s. It used to stay 30 minutes.
+
 ## Settings
 
 In Meetings › Search:

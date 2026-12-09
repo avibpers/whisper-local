@@ -63,11 +63,11 @@ def list_models(base_url: str, timeout: float = 5) -> list:
 EMBED_CONTEXT = 4096
 
 
-# Vectors for a list of texts, one per text and in order. `keep_alive` leaves
-# the model loaded between questions, so a search after the first is instant.
-def embed(base_url: str, model: str, texts: list, timeout: float = 120) -> list:
+# Vectors for a list of texts, one per text and in order. `keep_alive`: how long Ollama keeps the
+# model loaded after this call (then it unloads it and frees the VRAM).
+def embed(base_url: str, model: str, texts: list, timeout: float = 120, keep_alive: str = '5m') -> list:
     data = http.post_json(f"{base_url.rstrip('/')}/api/embed",
-                          {'model': model, 'input': texts, 'keep_alive': '30m',
+                          {'model': model, 'input': texts, 'keep_alive': keep_alive,
                            'options': {'num_ctx': EMBED_CONTEXT}}, timeout=timeout)
     if data.get('error'):
         raise ProviderError(str(data['error']))
