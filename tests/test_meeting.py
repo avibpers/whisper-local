@@ -1460,6 +1460,51 @@ class TranscriberTests(unittest.TestCase):
         self.assertEqual(self.turns[0]['speaker'], '?')
 
 
+class UntimedEngine(FakeEngine):
+    gives_timings = False
+
+
+class UntimedSplitTests(unittest.TestCase):
+    # Two people in one chunk, each a flat level the fake voiceprint tells
+    # apart: under 0.5 is one voice, above is the other.
+    @staticmethod
+    def embed(audio):
+        return np.array([1.0, 0.0]) if float(np.mean(audio)) < 0.5 else np.array([0.0, 1.0])
+
+    def transcribe(self, engine, voices):
+        from koli.meeting.speakers import SpeakerTracker
+        from koli.meeting.transcriber import MeetingTranscriber
+        turns = []
+        t = MeetingTranscriber(lambda: engine, lambda: False, SpeakerTracker(embed=self.embed), lambda: 'auto',
+                               turns.append, lambda entry, mid=None: None, lambda stream: None, lambda s: None)
+        t.split = lambda audio: voices
+        audio = np.concatenate([np.full(16000 * 6, 0.1, np.float32), np.full(16000 * 9, 0.9, np.float32)])
+        t._transcribe({'audio': audio, 'stream': 'loopback', 't0': 100.0, 't1': 115.0, 'speech_s': 15.0})
+        return turns
+
+    # An online model gives one block of text for the chunk: each voice is
+    # sent on its own, so each person gets their own words (2026-12-09).
+    def test_a_model_without_timings_hears_each_voice_on_its_own(self):
+        engine = UntimedEngine(['Eran talks.', 'Shahar answers.'])
+        turns = self.transcribe(engine, [(0.0, 6.0, 0), (6.0, 15.0, 1)])
+        self.assertEqual([(t['speaker'], t['text'], t['t0'], t['t1']) for t in turns],
+                         [('s1', 'Eran talks.', 100.0, 106.0), ('s2', 'Shahar answers.', 106.0, 115.0)])
+        self.assertEqual([n for n, _ in engine.calls], [16000 * 6, 16000 * 9])
+
+    # Whisper's own timings already split the text: one call for the chunk.
+    def test_a_model_with_timings_sends_the_chunk_once(self):
+        engine = FakeEngine(['Eran talks. Shahar answers.'])
+        turns = self.transcribe(engine, [(0.0, 6.0, 0), (6.0, 15.0, 1)])
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(len(turns), 1)
+
+    def test_one_voice_is_still_sent_whole(self):
+        engine = UntimedEngine(['Only Eran.'])
+        turns = self.transcribe(engine, [(0.0, 15.0, 0)])
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(turns[0]['text'], 'Only Eran.')
+
+
 class EngineLanguageTests(unittest.TestCase):
     def test_route_honours_a_per_call_language(self):
         from koli.whisper_engine import WhisperEngine
@@ -2334,6 +2379,16 @@ class SplitByVoiceTests(unittest.TestCase):
         self.assertEqual(len(parts), 1)
         self.assertEqual(parts[0]['text'], 'Ready? Yes. Then go.')
 
+    # The splitter's voices as runs to send one at a time, from a real
+    # WhatsApp chunk (2026-12-09): overlaps start where the earlier voice
+    # ends, a 0.6 s blip joins the run after it.
+    def test_voice_runs_cut_the_chunk_where_the_voice_changes(self):
+        from koli.meeting.diarize import voice_runs
+        voices = [(0.0, 0.6, 1), (0.4, 7.8, 0), (6.8, 10.1, 3), (8.4, 10.0, 0), (10.0, 12.5, 4), (14.4, 15.0, 4)]
+        self.assertEqual([(r['voice'], r['start'], r['end']) for r in voice_runs(voices)],
+                         [(0, 0.0, 7.8), (3, 7.8, 10.1), (4, 10.1, 15.0)])
+        self.assertEqual(voice_runs([]), [])
+
     def test_a_piece_in_a_gap_goes_to_the_nearest_voice(self):
         from koli.meeting.diarize import voice_of
         self.assertEqual(voice_of(self.piece(10.9, 11.5, 'hm'), self.VOICES), 0)
@@ -2423,6 +2478,26 @@ class VoiceBookTests(unittest.TestCase):
         self.assertFalse(name_fits('Eran Cohen', ['Eran Ronen']))
         self.assertTrue(name_fits('', call), 'an unnamed voice can be anyone')
         self.assertTrue(name_fits('Speaker 3', call))
+
+    # WhatsApp names people by their contact ("ערן ג'מבו מייל"), which can't
+    # be compared with the saved "Eran Ronen": the voice alone decides, from
+    # a higher bar, and a voice whose name does fit still comes first.
+    def test_a_name_in_another_alphabet_is_matched_by_a_strong_voice_only(self):
+        from koli.meeting.voices import name_unknowable
+        eran = self.book.keep([1.0, 0.0, 0.0], 40, 'm1')
+        self.book.set_name(eran, 'Eran Ronen')
+        call = ["ערן ג'מבו מייל", 'שחר - גמבו מייל']
+        self.assertEqual(self.book.match([0.9, 0.3, 0.0], names=call)['id'], eran, '0.95: clearly him')
+        self.assertIsNone(self.book.match([0.55, 0.835, 0.0], names=call), '0.55: under the higher bar')
+        self.assertIsNone(self.book.match([0.7, 0.714, 0.0], first=True, names=call), '0.7: under a first chunk bar')
+        self.assertTrue(name_unknowable('Eran Ronen', call))
+        self.assertFalse(name_unknowable('Ilona', ['Eran Ronen']), 'same alphabet: the names decide')
+        self.assertFalse(name_unknowable('Eran Ronen', None))
+        self.assertFalse(name_unknowable('', call))
+        # A voice saved under the call's own name fits first, even if weaker.
+        shahar = self.book.keep([0.0, 1.0, 0.0], 5, 'm2')
+        self.book.set_name(shahar, 'שחר - גמבו מייל')
+        self.assertEqual(self.book.match([0.75, 0.66, 0.0], names=call)['id'], shahar)
 
     def test_a_named_speaker_is_kept_under_a_voice_of_that_name_only(self):
         ilona = self.book.keep([1.0, 0.0, 0.0], 4, 'm1')
