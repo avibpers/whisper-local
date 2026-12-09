@@ -182,15 +182,17 @@ for the next 60 s instead of each waiting for the same refusal (Windows takes ab
    cold model (the search box waits 2 s). When meaning search is unavailable, the
    material ends with a line saying so, and the saved answer carries `meaning`
    (`no_ollama`, `no_model`, `loading`, `off`), which the page shows under it.
-   On 2026-11-18 "voice messages in the OTP task" found nothing by meaning; the
-   word "OTP" found the IVR talk.
+   With meaning forced off, a real Hebrew topic question still got an answer from
+   word places, a weaker meeting than meaning search found, with the AI saying so.
 3. **Answer.** The AI answers `{"reply", "refs": [{"id", "at"}]}`, with `[1]`,
    `[2]` in the reply pointing at `refs`. A ref whose meeting wasn't in the
    material, or whose second is past the meeting's end, is dropped, and so is its
-   marker. A reply under another key (`answer`, `text`, one level down) is still read;
-   an answer with none is logged whole. Models write real line breaks inside the
-   JSON string; `llm.parse_json` reads those (`strict=False`), where it used to give
-   up on the whole object and return the first ref, which showed as "…".
+   marker. A reply under another key (`answer`, `text`, one level down) is still read.
+   An answer whose JSON doesn't parse whole (`llm.parse_json` then returns the first
+   ref, which showed as "…") is read from the raw text between `"reply": "` and
+   `", "refs":`, and the raw text is logged. Real line breaks inside the JSON string
+   are read by `parse_json` itself (`strict=False`), the likely cause of the "…" seen
+   on 2026-12-09 (not confirmed: that run's raw text wasn't kept).
    An empty "…" answer is not sent back as history.
 
 Both steps use the Meetings model (`ai.meetings.model`, "Summarize with"). The

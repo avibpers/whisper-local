@@ -1308,6 +1308,19 @@ class AskTests(unittest.TestCase):
         raw = '{"reply":"line one\nline two [1]","refs":[{"id":"m1","at":5}]}'
         self.assertEqual(parse_json(raw), {'reply': 'line one\nline two [1]', 'refs': [{'id': 'm1', 'at': 5}]})
 
+    def test_broken_answer_json_is_read_from_the_raw_text(self):
+        from koli.meeting.ask import ask
+        raw = '{"reply":"He said "OK" here [1].","refs":[{"id":"m1","at":30}]}'     # a stray quote: not JSON
+        self.complete = lambda feature, msgs, json=False: self.reply_type(
+            ok=True, text=self.json.dumps(self.replies.pop(0)) if self.replies[1:] else raw, error='')
+        from koli.llm import parse_json
+        with self.assertLogs('koli.meeting.ask', 'WARNING') as logs:
+            out = ask('q', [], self.heads, self.load, self.hits_for, self.complete, parse_json)
+        self.assertEqual(out['reply'], 'He said "OK" here [1].')
+        self.assertEqual(out['refs'], [{'n': 1, 'id': 'm1', 'title': 'Pricing call', 'at': 30}])
+        self.assertIn('read from the raw text', logs.output[0])
+        self.assertIn('"OK"', logs.output[0])                                      # the raw text, not the parsed ref
+
     def test_empty_answers_stay_out_of_the_history(self):
         from koli.meeting.ask import ask
         history = [{'role': 'user', 'text': 'who manages the org?'}, {'role': 'assistant', 'text': '…'}]

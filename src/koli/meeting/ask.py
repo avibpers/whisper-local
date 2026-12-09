@@ -352,8 +352,8 @@ def _reply_of(answer: dict) -> str:
 
 # ── One question ─────────────────────────────────────────────────────────────
 
-# One call to the model: the JSON it answered. Raises SummaryError when the AI fails.
-def _call(complete: Callable, parse: Callable, msgs: list):
+# One call to the model: (the JSON it answered, its raw text). Raises SummaryError when the AI fails.
+def _call(complete: Callable, parse: Callable, msgs: list) -> tuple:
     result = complete('meetings', msgs, json=True)
     if not result.ok:
         raise SummaryError(result.error or 'The AI did not answer')
@@ -361,7 +361,26 @@ def _call(complete: Callable, parse: Callable, msgs: list):
         parsed = parse(result.text)
     except Exception:
         parsed = None                                     # llm.parse_json gives None, not an error, for prose
-    return parsed if isinstance(parsed, dict) else {'reply': result.text}     # prose is still an answer
+    parsed = parsed if isinstance(parsed, dict) else {'reply': result.text}     # prose is still an answer
+    return parsed, str(result.text or '')
+
+
+_RAW_REPLY = re.compile(r'"reply"\s*:\s*"(.*?)"\s*,\s*"refs"\s*:', re.S)
+_RAW_REF = re.compile(r'\{\s*"id"\s*:\s*"([^"]+)"\s*,\s*"at"\s*:\s*(\d+(?:\.\d+)?)\s*\}')
+
+
+# The answer read straight from the raw text, for JSON that doesn't parse as a whole (a stray quote in
+# the reply): the text between "reply": " and ", "refs":, and every {"id", "at"} after it. {} when not there.
+def _salvage(raw: str) -> dict:
+    found = _RAW_REPLY.search(raw)
+    if not found:
+        return {}
+    try:
+        reply = json.loads(f'"{found.group(1)}"', strict=False)
+    except ValueError:
+        reply = found.group(1).replace('\\n', '\n')
+    refs = [{'id': ref_id, 'at': float(at)} for ref_id, at in _RAW_REF.findall(raw[found.end():])]
+    return {'reply': reply, 'refs': refs}
 
 
 # What to search for when the plan gives nothing: the question, or, for a follow-up without words
@@ -387,14 +406,16 @@ def ask(question: str, history: list, heads: list, load: Callable[[str], dict], 
         raise SummaryError('Write a question first')
     parse = parse or json.loads
     with for_meeting(None, 'meeting_ask'):
-        plan = clean_plan(_call(complete, parse, plan_messages(meeting_list(heads), history, question)),
+        plan = clean_plan(_call(complete, parse, plan_messages(meeting_list(heads), history, question))[0],
                           {h['id'] for h in heads})
         if not plan['search'] and not plan['words'] and not plan['open']:   # no usable plan: search the topic
             plan['search'] = [_fallback_topic(question, history)]
         text, given = material(plan, question, load, hits_for, search_unavailable, word_hits_for)
-        answer = _call(complete, parse, answer_messages(plan['task'], text, history, question))
-    if not _reply_of(answer):                             # the page would show "…": keep what the model sent
-        logger.warning(f'Ask: the answer had no reply text: {json.dumps(answer, ensure_ascii=False)[:800]}')
+        answer, raw = _call(complete, parse, answer_messages(plan['task'], text, history, question))
+    if not _reply_of(answer):                             # the page would show "…": read the raw text, keep it
+        answer = _salvage(raw) or answer
+        logger.warning(f"Ask: the answer's JSON had no reply ({'read from the raw text' if _reply_of(answer) else 'lost'}): "
+                       f'{raw[:1500]}')
     return clean_answer(answer, given, {h['id']: h.get('title') or '' for h in heads})
 
 
