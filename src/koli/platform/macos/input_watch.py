@@ -29,5 +29,10 @@ def probe_focused() -> dict:
     return {}
 
 
+# Text immediately before the cursor in the focused editable field (Windows only for now).
+def read_text_before_cursor(max_chars: int = 300) -> str:
+    return ''
+
+
 def is_running() -> bool:
     return False

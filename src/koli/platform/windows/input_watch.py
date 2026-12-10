@@ -39,6 +39,12 @@ UIA_COMBOBOX = 50003
 UIA_EDIT = 50004
 UIA_DOCUMENT = 50030
 UIA_VALUE_IS_READONLY = 30046
+UIA_VALUE_PATTERN_ID = 10002
+UIA_TEXT_PATTERN_ID = 10014
+UIA_TEXT_PATTERN2_ID = 10024
+UIA_ENDPOINT_START = 0
+UIA_ENDPOINT_END = 1
+UIA_UNIT_CHARACTER = 0
 
 FOCUS_SETTLE_SECONDS = 0.12   # focus storms (a window opening) collapse to the last element
 TYPING_REPEAT_SECONDS = 0.25  # one typing report per burst, not per key
@@ -137,6 +143,7 @@ class _Probe:
     # probe reports "not editable" with the reason in the log.
     def __init__(self):
         self.uia = None
+        self.uiac = None
         self.error = ''
         try:
             import comtypes
@@ -150,6 +157,7 @@ class _Probe:
                 pass
             comtypes.client.GetModule('UIAutomationCore.dll')
             from comtypes.gen import UIAutomationClient as uiac
+            self.uiac = uiac
             self.uia = comtypes.client.CreateObject(uiac.CUIAutomation, interface=uiac.IUIAutomation)
         except Exception as e:
             self.error = str(e)
@@ -199,6 +207,86 @@ class _Probe:
         except Exception as e:
             info['why'] = f'probe failed: {e}'
         return info
+
+    # Text immediately before the caret in the focused editable field, or ''.
+    # Never reads password or read-only controls. Tries TextPattern2 (exact caret),
+    # then TextPattern selection (Chromium/Electron/Office), then ValuePattern.
+    def text_before_cursor(self, max_chars: int = 300) -> str:
+        if self.uia is None or self.uiac is None or max_chars <= 0:
+            return ''
+        try:
+            el = self.uia.GetFocusedElement()
+            if el is None or not el.CurrentIsEnabled or bool(el.CurrentIsPassword):
+                return ''
+            control_type = int(el.CurrentControlType)
+            read_only = _variant_bool(el, UIA_VALUE_IS_READONLY)
+            if control_type in (UIA_EDIT, UIA_DOCUMENT):
+                if read_only is True:
+                    return ''
+            elif control_type == UIA_COMBOBOX:
+                if read_only is not False:
+                    return ''
+            else:
+                return ''
+
+            # 1. TextPattern2: exact caret position in Win32/RichEdit/Chromium
+            text = self._text_via_caret(el, max_chars)
+            if text is not None:
+                return text
+            # 2. TextPattern: selection start when TextPattern2 isn't exposed
+            text = self._text_via_selection(el, max_chars)
+            if text is not None:
+                return text
+            # 3. ValuePattern: whole field tail (accurate when appending at end)
+            return self._text_via_value(el, max_chars)
+        except Exception as e:
+            logger.debug(f"Read text before cursor failed: {e}")
+            return ''
+
+    def _slice_before_range(self, text_range, max_chars: int) -> Optional[str]:
+        if text_range is None:
+            return None
+        before = text_range.Clone()
+        before.MoveEndpointByRange(UIA_ENDPOINT_END, text_range, UIA_ENDPOINT_START)
+        before.MoveEndpointByUnit(UIA_ENDPOINT_START, UIA_UNIT_CHARACTER, -max_chars)
+        raw = before.GetText(max_chars)
+        return raw if isinstance(raw, str) else ''
+
+    def _text_via_caret(self, el, max_chars: int) -> Optional[str]:
+        try:
+            ptr = el.GetCurrentPattern(UIA_TEXT_PATTERN2_ID)
+            if not ptr:
+                return None
+            tp2 = ptr.QueryInterface(self.uiac.IUIAutomationTextPattern2)
+            res = tp2.GetCaretRange()
+            caret_range = res[1] if isinstance(res, tuple) else res
+            return self._slice_before_range(caret_range, max_chars)
+        except Exception:
+            return None
+
+    def _text_via_selection(self, el, max_chars: int) -> Optional[str]:
+        try:
+            ptr = el.GetCurrentPattern(UIA_TEXT_PATTERN_ID)
+            if not ptr:
+                return None
+            tp = ptr.QueryInterface(self.uiac.IUIAutomationTextPattern)
+            sel = tp.GetSelection()
+            if sel is None or sel.Length <= 0:
+                return None
+            return self._slice_before_range(sel.GetElement(0), max_chars)
+        except Exception:
+            return None
+
+    def _text_via_value(self, el, max_chars: int) -> str:
+        try:
+            ptr = el.GetCurrentPattern(UIA_VALUE_PATTERN_ID)
+            if not ptr:
+                return ''
+            vp = ptr.QueryInterface(self.uiac.IUIAutomationValuePattern)
+            val = vp.CurrentValue
+            return val[-max_chars:] if isinstance(val, str) else ''
+        except Exception:
+            return ''
 
 
 def _variant_bool(element, property_id: int):
@@ -470,11 +558,21 @@ def is_running() -> bool:
 _probe_local = threading.local()
 
 
+def _thread_probe() -> _Probe:
+    probe = getattr(_probe_local, 'probe', None)
+    if probe is None:
+        probe = _probe_local.probe = _Probe()
+    return probe
+
+
 # The focused element right now, without a listener: the dictation bubble
 # asks where the text field is when a recording starts. One UI Automation
 # object per calling thread (COM objects stay on their thread).
 def probe_focused() -> dict:
-    probe = getattr(_probe_local, 'probe', None)
-    if probe is None:
-        probe = _probe_local.probe = _Probe()
-    return probe.focused(ctypes.windll.user32.GetForegroundWindow())
+    return _thread_probe().focused(ctypes.windll.user32.GetForegroundWindow())
+
+
+# Text immediately before the cursor in the focused editable field (never
+# password or read-only controls), or '' when unavailable.
+def read_text_before_cursor(max_chars: int = 300) -> str:
+    return _thread_probe().text_before_cursor(max_chars)

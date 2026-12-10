@@ -62,7 +62,41 @@ function AudioHostSelect({ s, value }) {
   return html`<${Select} label=${s.label} value=${value} options=${options} onChange=${(v) => saveSetting(s.path, v)} />`;
 }
 
+function SecondModelSelect({ s, value }) {
+  const rows = usePriceList().filter((r) => r.transcribe === 'upload');
+  const modelsVersion = useSetting('whisper.models');
+  const [locals, setLocals] = useState([]);
+  useEffect(() => {
+    call('models_list').then((m) => setLocals(m.models.filter((x) => x.enabled || x.key === value))).catch(() => {});
+  }, [value, modelsVersion]);
+  const providers = [...new Set(rows.map((r) => r.provider))];
+  const chosen = rows.find((r) => r.spec === value);
+  const localHit = locals.find((m) => m.key === value);
+  const known = !value || !!chosen || !!localHit || !locals.length;
+  const optionText = (r) => `${r.model}${r.per_hour != null ? ` · ~${money(r.per_hour)}/hour` : ''}${r.has_key ? '' : ' · needs a key'}`;
+  return html`<span class="stack" style="gap:4px;align-items:flex-end">
+    <select class="sel" aria-label=${s.label} style="max-width:340px" onChange=${(e) => saveSetting(s.path, e.currentTarget.value)}>
+      ${!known && html`<option value=${value} selected>${value}</option>`}
+      ${locals.length > 0 && html`<optgroup label="This computer · free">
+        ${locals.map((m) => html`<option value=${m.key} selected=${m.key === value}>${m.label}</option>`)}
+      </optgroup>`}
+      ${providers.map((p) => html`<optgroup label=${`${providerName(p)} · cloud (no GPU RAM)`}>
+        ${rows.filter((r) => r.provider === p).map((r) => html`<option value=${r.spec} selected=${r.spec === value}>${optionText(r)}</option>`)}
+      </optgroup>`)}
+    </select>
+    ${chosen && html`<span class="small muted" style="text-align:end">
+      ${chosen.per_minute != null ? `${money(chosen.per_minute)} a minute` : `${money(chosen.audio_in)} per 1M audio tokens, ${money(chosen.text_out)} per 1M out`}
+      ${chosen.note ? ` · ${chosen.note}` : ''}
+      ${!chosen.has_key && html`<span class="chip sm warn" style="margin-inline-start:6px">Add the ${providerName(chosen.provider)} key in Settings › AI</span>`}
+    </span>`}
+  </span>`;
+}
+
 function DynamicSelect({ s, value }) {
+  if (s.source === 'whisper_and_online_models') {
+    return html`<${SecondModelSelect} s=${s} value=${value} />`;
+  }
+  const modelsVersion = useSetting('whisper.models');
   const [options, setOptions] = useState([[value, value]]);
   useEffect(() => {
     if (s.source === 'streaming_models') {
@@ -72,7 +106,7 @@ function DynamicSelect({ s, value }) {
     if (s.source === 'whisper_models') {
       call('models_list').then((m) => setOptions([...(s.choices || []), ...m.models.filter((x) => x.enabled).map((x) => [x.key, x.label])])).catch(() => {});
     }
-  }, [s.source]);
+  }, [s.source, modelsVersion]);
   return html`<${Select} label=${s.label} value=${value} options=${options} onChange=${(v) => saveSetting(s.path, v)} />`;
 }
 

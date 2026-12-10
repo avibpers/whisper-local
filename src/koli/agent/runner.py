@@ -66,7 +66,7 @@ class AgentRunner:
                  commands: Callable[[], List[str]] = lambda: [], run_fixed: Callable[[str], bool] = lambda p: False,
                  has_fixed: Optional[Callable[[str], bool]] = None,
                  enabled: Callable[[], bool] = lambda: True, hear: Callable = None,
-                 memory: AppMemory = None):
+                 memory: AppMemory = None, web_search: Callable[[], bool] = lambda: False):
         self.hear = hear
         self.has_fixed = has_fixed or (lambda phrase: phrase in self.commands())
         self._questions = 0
@@ -80,9 +80,20 @@ class AgentRunner:
         self.commands = commands
         self.run_fixed = run_fixed
         self.enabled = enabled
+        self.web_search = web_search
         self._cancel = threading.Event()
         self._click = threading.Event()
         self.busy = False
+
+    # Calls `self.complete`, passing `web=True` when requested and supported by
+    # the callback (test fakes often accept only `(feature, messages, json=)`).
+    def _complete(self, feature: str, messages: list, json: bool = True, web: bool = False):
+        if web:
+            try:
+                return self.complete(feature, messages, json=json, web=True)
+            except TypeError:
+                pass
+        return self.complete(feature, messages, json=json)
 
     # ── From the bubble ──
 
@@ -128,10 +139,11 @@ class AgentRunner:
             other_apps = 'not for this request'
         while True:
             started = time.monotonic()
-            result = self.complete('commands', planner.writer_messages(
+            can_web = bool(self.web_search())
+            result = self._complete('commands', planner.writer_messages(
                 sentence, self._folder_names(), self.commands(), self._recent(),
                 previous=self._brief(*previous) if previous else None, conversation=conversation,
-                other_apps=other_apps, open_apps=open_apps), json=True)
+                other_apps=other_apps, open_apps=open_apps, web_search=can_web), json=True, web=can_web)
             if self._cancel.is_set():
                 return self._cancelled()
             if not result.ok:
@@ -401,7 +413,7 @@ class AgentRunner:
             return FAILED
         loop = app_steps.AppSteps(self.complete, self.backend, self.memory, self._say, self._approved, self._cancel,
                                   pictures=self.backend.pictures_enabled)
-        ended = loop.run(sentence, app)
+        ended = loop.run(sentence, app, recent=self._recent())
         outcome = ended['outcome']
         if outcome == app_steps.NOT_HERE:
             return outcome

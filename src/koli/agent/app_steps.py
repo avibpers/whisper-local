@@ -46,11 +46,12 @@ class AppSteps:
         self.pictures = pictures
         self.clock = clock
 
-    # One request in `app` (its running name). Returns {'outcome', 'text',
-    # 'ops', 'results', 'told'}: the steps done with their results (Undo, the
-    # history), the sentence for the bubble, and `told` when the bubble has
-    # already said how it ended (a refused password).
-    def run(self, sentence: str, app: str) -> dict:
+    # One request in `app` (its running name). `recent`: the conversation so far
+    # ({'you', 'koli'} turns) so references like "dial this number" make sense.
+    # Returns {'outcome', 'text', 'ops', 'results', 'told'}: the steps done with
+    # their results (Undo, the history), the sentence for the bubble, and `told`
+    # when the bubble has already said how it ended (a refused password).
+    def run(self, sentence: str, app: str, recent: Optional[list] = None) -> dict:
         self.sentence, self.app = sentence, app
         self.ops: List[dict] = []
         self.results: List[dict] = []
@@ -79,7 +80,7 @@ class AppSteps:
             window = view.get('window') or window
             started = self.clock()
             answer = self.complete('commands', planner.step_messages(
-                sentence, view, self.trail, worked_before, round_no, MAX_ROUNDS), json=True)
+                sentence, view, self.trail, worked_before, round_no, MAX_ROUNDS, recent=recent), json=True)
             if self.cancel.is_set():
                 return self._end(CANCELLED, '')
             if not answer.ok:
@@ -116,7 +117,8 @@ class AppSteps:
         by_number = {control['n']: control for control in view['controls']}
         steps = step['steps']
         for i, wanted in enumerate(steps):
-            if wanted['action'] == 'close_app':
+            if wanted['action'] in ('close_app', 'press', 'window_focus', 'window_minimize',
+                                    'window_maximize', 'window_restore'):
                 op = self._op(view, None, wanted)
             elif wanted['control'] not in by_number:
                 self.trail.append(f"control {wanted['control']} isn't in the list: nothing was done")
@@ -128,10 +130,9 @@ class AppSteps:
                 return CANCELLED
             if status != 'done':
                 return False
-            # A click may open another screen: the steps planned after it
-            # were for this one, so Koli looks again first.
-            if op['action'] in ('click', 'close_app') and i < len(steps) - 1:
-                self.trail.append('the steps after that click were left for after a new look')
+            # A click, key press, or close may change the screen: look again first.
+            if op['action'] in ('click', 'double_click', 'right_click', 'press', 'close_app') and i < len(steps) - 1:
+                self.trail.append('the steps after that step were left for after a new look')
                 return False
         return True
 
@@ -141,7 +142,11 @@ class AppSteps:
         op = {'op': 'ui', 'action': wanted['action'], 'app': self.app, 'seen': True, 'live': True,
               'risk': wanted['risk']}
         if control is None:
-            op.update(name=self.app, role='', ref='')
+            op.update(name=wanted.get('keys') or self.app, role='', ref='')
+            if view.get('window'):
+                op['window'] = view['window']
+            if wanted['action'] == 'press':
+                op['keys'] = wanted.get('keys') or wanted.get('text') or ''
             return op
         op.update(name=control['name'], role=control['role'], ref=control['ref'])
         if view.get('window'):
@@ -152,6 +157,9 @@ class AppSteps:
                       old_length=len(old) if isinstance(old, str) else 0)
         elif wanted['action'] == 'select':
             op['option'] = wanted['option']
+        elif wanted['action'] == 'scroll':
+            op['direction'] = wanted.get('direction') or 'down'
+            op['amount'] = int(wanted.get('amount') or 3)
         elif wanted['action'] in ('check', 'uncheck'):
             states = control.get('states') or []
             op['was_checked'] = 'checked' in states if control['role'] in actions.TOGGLE_ROLES else None
@@ -167,7 +175,8 @@ class AppSteps:
         if self.cancel.is_set():
             return CANCELLED
         self.say('working', doing or line, lines=[line])
-        status, detail = desktop.perform(op, self.backend.desktop)
+        headed = bool(getattr(self.backend, 'headed_enabled', lambda: False)())
+        status, detail = desktop.perform(op, self.backend.desktop, headed=headed)
         entry = {'op': 'ui', 'status': status, 'detail': detail, 'undo': None}
         if status == 'done':
             entry['undo'] = actions._ui_undo(op)

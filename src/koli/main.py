@@ -236,10 +236,13 @@ STARTUP_NOTICES = []
 # The (language, model key) of the second model, or None when it is off, set
 # to the main model itself, or names a model this version doesn't know.
 def language_model_choice(whisper_config, model_registry):
+    from .online_stt import usable as online_usable
     cfg = whisper_config.get('language_model') or {}
     language, key = str(cfg.get('language') or '').strip(), str(cfg.get('model') or '').strip()
     if not language or language == 'auto' or not key or key == whisper_config.get('model'):
         return None
+    if online_usable(key):
+        return language, key
     if model_registry is not None and model_registry.usable_key(key, None)[1]:
         logging.getLogger(__name__).warning(f"Second model '{key}' isn't defined; using the main model for {language}")
         return None
@@ -321,6 +324,7 @@ def setup_clipboard_manager(clipboard_config):
         auto_send_delay=clipboard_config.get('auto_send_delay', 0),
         send_key=clipboard_config.get('send_key', 'enter'),
         trailing_space=clipboard_config.get('trailing_space', False),
+        smart_space=clipboard_config.get('smart_space', True),
     )
     # The countdown presses Enter through the manager, so it is wired after.
     manager.delayed_send = DelayedSend(send_enter=manager.send_enter_key)

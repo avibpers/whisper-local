@@ -13,8 +13,8 @@ import time
 
 from .actions import ActionError, Recorder
 
-# File and folder fields, and a control's in another app (actions.Element).
-ATTRS = {'name', 'path', 'ext', 'size', 'modified', 'age_days', 'folder', 'role', 'value', 'app', 'checked'}
+# File, folder, Drive file, and app control fields (actions.Item, DriveItem, Element).
+ATTRS = {'name', 'path', 'ext', 'size', 'modified', 'age_days', 'folder', 'role', 'value', 'app', 'checked', 'id', 'url'}
 MAX_LINES = 20000           # line events in one run
 MAX_SECONDS = 10.0
 # Operations in one request: a runaway guard, above what a search can find

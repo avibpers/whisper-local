@@ -5,9 +5,9 @@
 # Linux) and presses them without moving the mouse or taking focus. Here:
 # finding the program, running one command and reading its JSON answer,
 # matching a spoken app name to a running app, finding a control, doing one
-# step for real, and what the AI sees of an app each round of the step-by-step
-# loop (its controls, numbered, and a picture of its window). Koli never
-# passes --headed: nothing here types keys or moves the pointer.
+# step for real (with optional --headed keyboard/mouse fallback when headless
+# isn't supported by an app), window management, Windows notifications, system
+# surfaces, and what the AI sees of an app each round of the step-by-step loop.
 
 import difflib
 import json
@@ -44,8 +44,23 @@ UNCONFIRMED = "the app didn't confirm it"
 REFIND_CODES = ('STALE_REF', 'SNAPSHOT_NOT_FOUND')
 
 # The step names Koli uses → the program's commands.
-COMMANDS = {'click': 'click', 'set_text': 'set-value', 'toggle': 'toggle', 'select': 'select',
-            'check': 'check', 'uncheck': 'uncheck'}
+COMMANDS = {
+    'click': 'click', 'set_text': 'set-value', 'toggle': 'toggle', 'select': 'select',
+    'check': 'check', 'uncheck': 'uncheck',
+    'right_click': 'right-click', 'clear': 'clear', 'focus': 'focus',
+    'expand': 'expand', 'collapse': 'collapse', 'scroll': 'scroll', 'scroll_to': 'scroll-to',
+    'press': 'press', 'double_click': 'double-click', 'hover': 'hover',
+    'drag': 'drag', 'mouse_click': 'mouse-click',
+}
+# Actions that require physical input (--headed).
+HEADED_ONLY = {'press', 'double_click', 'hover', 'drag', 'mouse_click'}
+# Window-level actions that target an app/window rather than a control ref.
+WINDOW_COMMANDS = {
+    'window_focus': 'focus-window', 'window_minimize': 'minimize',
+    'window_maximize': 'maximize', 'window_restore': 'restore',
+    'window_move': 'move-window', 'window_resize': 'resize-window',
+}
+HEADED_OFF_MSG = 'Keyboard and mouse fallback is turned off (Settings › AI › AI actions)'
 
 
 class DesktopError(Exception):
@@ -357,12 +372,56 @@ def wait_for_app(call, spoken: str, seconds: float = 10.0, sleep: Callable[[floa
         sleep(APPEAR_POLL_S)
 
 
+# Whether a headless failure is one where --headed physical fallback can help
+# (unsupported accessibility pattern, zero-sized bounds, or actionability miss).
+def _needs_headed_fallback(envelope: dict) -> bool:
+    error = error_of(envelope)
+    code = str(error.get('code') or '').upper()
+    msg = str(error.get('message') or '').lower()
+    if code in ('ACTION_NOT_SUPPORTED', 'NOT_ACTIONABLE', 'ELEMENT_NOT_ACTIONABLE', 'POLICY_DENIED'):
+        return True
+    return any(hint in msg for hint in (
+        'not actionable', 'not available', 'not supported', 'requires --headed', 'zero-sized',
+    ))
+
+
+# Builds the extra CLI args for a ref-based action.
+def _ref_extra(action: str, op: dict) -> List[str]:
+    if action == 'set_text':
+        return [op.get('text', '')]
+    if action == 'select':
+        return [op.get('option', '')]
+    if action == 'scroll':
+        direction = str(op.get('direction') or 'down').lower()
+        if direction not in ('up', 'down', 'left', 'right'):
+            direction = 'down'
+        amount = max(1, min(20, int(op.get('amount') or 3)))
+        return ['--direction', direction, '--amount', str(amount)]
+    if action == 'drag' and op.get('target_ref'):
+        return [op['target_ref']]
+    return []
+
+
+# Runs a window-level command (focus, minimize, maximize, restore, move, resize).
+def _perform_window(action: str, op: dict, call) -> tuple:
+    cmd = WINDOW_COMMANDS[action]
+    target = ['--window-id', op['window']] if op.get('window') else ['--app', op['app']]
+    extra: List[str] = []
+    if action == 'window_move':
+        extra = [str(int(op.get('x', 0))), str(int(op.get('y', 0)))]
+    elif action == 'window_resize':
+        extra = [str(int(op.get('width', 800))), str(int(op.get('height', 600)))]
+    envelope = call([cmd, *target, *extra])
+    return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
+
+
 # Runs one recorded step ({'op': 'ui', 'action', 'app', 'name', 'role', 'ref',
-# 'text', 'option'}). Returns (status, detail): 'done', 'skipped' (the control
-# isn't there, nothing was pressed) or 'failed'. A step that may have landed
-# is never repeated: only a stale ref the program says it didn't use is
-# found again and tried once more.
-def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep) -> tuple:
+# 'text', 'option', ...}). Returns (status, detail): 'done', 'skipped' (the
+# control isn't there, nothing was pressed) or 'failed'. A step that may have
+# landed is never repeated: only a stale ref the program says it didn't use is
+# found again and tried once more. When `headed=True`, headless-only failures
+# automatically fall back to --headed physical delivery.
+def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep, headed: bool = False) -> tuple:
     if op.get('pending_app'):
         # Opened by an earlier step: its running name, once it is there. The
         # op keeps it, so the history and Undo name the real app.
@@ -371,13 +430,43 @@ def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep) -> tupl
             return 'skipped', f"{op['app']} didn't open"
         op['app'] = app
         op.pop('pending_app', None)
-    action, app = op['action'], op['app']
+    action, app = op['action'], op.get('app', '')
     if action == 'close_app':
         envelope = call(['close-app', app])
         return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
-    extra = {'set_text': [op.get('text', '')], 'select': [op.get('option', '')]}.get(action, [])
+    if action in WINDOW_COMMANDS:
+        return _perform_window(action, op, call)
+    if action == 'open_surface':
+        envelope = call(['open-system-surface', str(op.get('name') or 'start-menu')])
+        return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
+    if action == 'dismiss_notification':
+        if op.get('index') is not None:
+            envelope = call(['dismiss-notification', str(int(op['index']))])
+        else:
+            args = ['dismiss-all-notifications'] + (['--app', app] if app else [])
+            envelope = call(args)
+        return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
+    if action == 'notification_action':
+        envelope = call(['notification-action', str(int(op.get('index', 0))), str(op.get('option') or '')])
+        return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
+    if action in HEADED_ONLY and not headed:
+        return 'failed', HEADED_OFF_MSG
+    if action == 'press':
+        # Focus the target app first when one is named so keys land there.
+        if app or op.get('window'):
+            target = ['--window-id', op['window']] if op.get('window') else ['--app', app]
+            call(['focus-window', *target])
+        envelope = call(['press', '--headed', str(op.get('keys') or op.get('text') or '')])
+        return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
+    if action == 'mouse_click':
+        envelope = call(['mouse-click', '--headed', str(int(op.get('x', 0))), str(int(op.get('y', 0)))])
+        return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
+
+    extra = _ref_extra(action, op)
     command = COMMANDS[action]
-    envelope = call([command, '--', op['ref'], *extra]) if op.get('ref') else None
+    flags = ['--headed'] if action in HEADED_ONLY else []
+    ref = op.get('ref')
+    envelope = call([command, *flags, '--', ref, *extra]) if ref else None
     if envelope is not None and not envelope.get('ok'):
         if error_of(envelope).get('code') in REFIND_CODES and _safe_to_repeat(envelope):
             envelope = None
@@ -387,7 +476,14 @@ def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep) -> tupl
             return 'skipped', f"“{op['name']}” isn't in {app}"
         if len(found) > 1:
             return 'skipped', f"{len(found)} controls in {app} are called “{op['name']}”"
-        envelope = call([command, '--', found[0]['ref_id'], *extra])
+        ref = found[0]['ref_id']
+        envelope = call([command, *flags, '--', ref, *extra])
+    # Automatic --headed fallback when headless delivery isn't supported by the control.
+    if not envelope.get('ok') and headed and action not in HEADED_ONLY and ref and _needs_headed_fallback(envelope):
+        if action == 'set_text':
+            envelope = call(['type', '--headed', '--', ref, op.get('text', '')])
+        elif action in ('click', 'right_click', 'scroll', 'focus'):
+            envelope = call([command, '--headed', '--', ref, *extra])
     if envelope.get('ok'):
         return 'done', ''
     # It landed, but reading it back didn't show the change (a Notepad menu
@@ -395,3 +491,15 @@ def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep) -> tupl
     if (error_of(envelope).get('details') or {}).get('kind') == 'post_action_verification':
         return 'done', UNCONFIRMED
     return 'failed', message_of(envelope)
+
+
+# ── Notifications (read-only) ────────────────────────────────────────────────
+
+# Lists Windows Notification Center items (optionally filtered by app name).
+def list_notifications(call: Callable[[List[str]], dict], app: str = '') -> List[dict]:
+    args = ['list-notifications'] + (['--app', app] if app else [])
+    envelope = call(args)
+    if not envelope.get('ok'):
+        raise DesktopError(message_of(envelope))
+    data = envelope.get('data') or {}
+    return list(data.get('notifications') or [])

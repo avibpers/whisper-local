@@ -1421,6 +1421,16 @@ class StateManager:
         if rule.get('task'):
             task = rule['task']
 
+        if whisper_cfg.get('prompt_from_input', True):
+            self._input_context = self._grab_input_context()
+            if self._input_context:
+                snippet = self._input_context[-200:].replace('\n', ' ').strip()
+                if snippet:
+                    prompt_parts.append(snippet)
+                    self.logger.debug(f"Input context applied ({len(snippet)} chars)")
+        else:
+            self._input_context = ''
+
         if whisper_cfg.get('prompt_from_selection', False):
             sel = self._grab_selection_text()
             if sel:
@@ -1434,6 +1444,14 @@ class StateManager:
             self.whisper_engine.task = task if task in ('transcribe', 'translate') else 'transcribe'
         except Exception as e:
             self.logger.debug(f"Engine context update failed: {e}")
+
+    def _grab_input_context(self, max_chars: int = 300) -> str:
+        try:
+            from .platform import input_watch
+            return (input_watch.read_text_before_cursor(max_chars) or '').strip()
+        except Exception as e:
+            self.logger.debug(f"Input context grab failed: {e}")
+            return ''
 
     def _grab_selection_text(self) -> str:
         try:
@@ -2051,14 +2069,19 @@ class StateManager:
         backend = actions.Backend(
             desktop_enabled=lambda: self.config_manager.get_path('ai.commands.desktop', True) is not False,
             pictures_enabled=lambda: self.config_manager.get_path('ai.commands.screenshots', True) is not False
-            and llm.takes_pictures('commands'))
+            and llm.takes_pictures('commands'),
+            headed_enabled=lambda: self.config_manager.get_path('ai.commands.desktop_headed', True) is not False,
+            meeting_finder=lambda: getattr(getattr(self, 'meetings', None), 'finder', None))
         runner = AgentRunner(
-            complete=lambda feature, messages, json=False: llm.complete(feature, messages, json=json),
+            complete=lambda feature, messages, json=False, web=False: llm.complete(
+                feature, messages, json=json, web=web),
             publish=lambda payload: (publish('agent', payload), self.agent_chat.on_agent(payload)),
             approval=approval, backend=backend,
             commands=lambda: vcm.plain_phrases() if vcm is not None and vcm.enabled else [],
             run_fixed=lambda phrase: bool(vcm and vcm.run_plain(phrase)),
-            has_fixed=lambda phrase: bool(vcm and vcm.enabled and vcm.plain_command(phrase)), hear=hear)
+            has_fixed=lambda phrase: bool(vcm and vcm.enabled and vcm.plain_command(phrase)),
+            hear=hear,
+            web_search=lambda: llm.can_search_web('commands'))
         if vcm is not None:
             vcm.agent_runner = runner
         return runner
@@ -2570,13 +2593,19 @@ class StateManager:
             pass
         return english, {**info, 'language': 'en', 'spelled_english': text}
 
-    # The window this dictation goes to, and what you wrote there just before.
+    # The window this dictation goes to, what you wrote there just before, and
+    # the text already sitting in the focused input box before the cursor.
     def _correction_window(self) -> dict:
         from . import smart_correction
         from .transcript_log import load_recent_transcripts
         window = foreground.get_foreground_app() or {}
         app, title = window.get('exe', ''), window.get('title', '')
-        return {'app': app, 'title': title, 'before': smart_correction.previous_in_window(load_recent_transcripts(), app, title)}
+        return {
+            'app': app,
+            'title': title,
+            'before': smart_correction.previous_in_window(load_recent_transcripts(), app, title),
+            'input_context': getattr(self, '_input_context', '') or '',
+        }
 
     # On the terminal and the Live console, where your words already show.
     # Never in app.log: it stays free of your text unless you ask for it.

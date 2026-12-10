@@ -81,6 +81,11 @@ whisper: # Whisper AI Model Settings
     # Example: ["CTranslate2", "PyInstaller", "Koli"]
     hotwords: []
 
+    # Smart prompt from the active input box: reads up to 300 characters right
+    # before the cursor via UI Automation (never password fields) at recording
+    # start and passes it as context to speech-to-text and Smart Correction.
+    prompt_from_input: true
+
     # Smart prompt from selection: when true, the currently-selected text in
     # the active app (if any) is grabbed via Ctrl+C at recording start and
     # used as Whisper's initial_prompt for that single recording. Improves
@@ -469,6 +474,9 @@ clipboard: # Clipboard Behavior
     # The keys an auto-send presses: enter, ctrl+enter or shift+enter (an
     # app rule's send_key chooses its own).
     send_key: enter
+    # Checks the character right before the cursor via UI Automation before
+    # pasting, and prepends a space when continuing right after existing text.
+    smart_space: true
     # A space after each pasted dictation, so the next one doesn't run into
     # it (never before an auto-send).
     trailing_space: false
@@ -1077,6 +1085,9 @@ ai: # Language models for polish, rewrites and later features (Settings › AI)
         # Use your open apps' buttons, fields and menus through agent-desktop
         # (npm install -g agent-desktop); off or not installed = files and system only
         desktop: true
+        # Fall back to physical keyboard/mouse (--headed) when an app doesn't
+        # support headless UI Automation (may briefly move focus or cursor)
+        desktop_headed: true
         # Each step in another app sends a picture of its window to the AI model
         screenshots: true
         model: '' # empty = the default model

@@ -72,8 +72,10 @@ commands:
     run: 'calc.exe'
   - trigger: "open browser"
     run: 'start https://www.google.com'
+  # shell:Downloads asks Windows where Downloads is, so a folder moved to
+  # another drive opens, not the empty one left in the user profile.
   - trigger: "open downloads"
-    run: 'explorer "%USERPROFILE%\Downloads"'
+    run: 'explorer shell:Downloads'
   - trigger: "new terminal"
     run: 'wt.exe'
   - trigger: "screenshot"

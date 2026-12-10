@@ -29,9 +29,13 @@ def to_gemini(messages: list) -> dict:
     return body
 
 
-def complete(api_key: str, model: str, messages: list, json_mode=None, on_text=None, timeout: float = 30):
+def complete(api_key: str, model: str, messages: list, json_mode=None, on_text=None, timeout: float = 30,
+             web: bool = False):
     body = to_gemini(messages)
-    if json_mode:
+    if web:
+        body['tools'] = [{'google_search': {}}]
+    # Gemini rejects responseMimeType='application/json' combined with Google Search grounding.
+    if json_mode and not web:
         body['generationConfig'] = {'responseMimeType': 'application/json'}
     data = http.post_json(f"{BASE_URL}/models/{model}:generateContent", body,
                           {'x-goog-api-key': api_key}, timeout)

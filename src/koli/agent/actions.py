@@ -89,6 +89,23 @@ class Item:
 TOGGLE_ROLES = ('checkbox', 'switch', 'togglebutton', 'radiobutton')
 
 
+class DriveItem:
+    # A file or folder in Google Drive. Scripts may read only .id, .name,
+    # .url, .size and .modified (sandbox.ATTRS).
+    __slots__ = ('id', 'name', 'url', 'size', 'modified', 'is_dir')
+
+    def __init__(self, row: dict):
+        self.id = str(row.get('id') or '')
+        self.name = str(row.get('name') or '')
+        self.url = str(row.get('webViewLink') or '')
+        self.size = int(row.get('size') or 0)
+        self.modified = str(row.get('modifiedTime') or '')[:10]
+        self.is_dir = row.get('mimeType') == 'application/vnd.google-apps.folder'
+
+    def __repr__(self):
+        return f"DriveItem({self.name!r}, id={self.id!r})"
+
+
 class Element:
     # A button, field, menu item... in another app. Scripts may read only
     # .name, .role, .value and .app (sandbox.ATTRS). `ref` is the program's
@@ -131,11 +148,17 @@ def _items(value) -> list:
 class Backend:
     # What the actions need from the system; tests pass a fake.
     # `desktop_enabled()`: the setting "Use other apps"; `pictures_enabled()`:
-    # "Show the AI the app's screen" (and the model takes pictures).
+    # "Show the AI the app's screen" (and the model takes pictures);
+    # `headed_enabled()`: allow --headed keyboard/mouse fallback in apps;
+    # `meeting_finder()`: live MeetingSearch service (or None).
     def __init__(self, desktop_enabled: Callable[[], bool] = lambda: True,
-                 pictures_enabled: Callable[[], bool] = lambda: True):
+                 pictures_enabled: Callable[[], bool] = lambda: True,
+                 headed_enabled: Callable[[], bool] = lambda: True,
+                 meeting_finder: Callable[[], object] = lambda: None):
         self.desktop_enabled = desktop_enabled
         self.pictures_enabled = pictures_enabled
+        self.headed_enabled = headed_enabled
+        self.meeting_finder = meeting_finder
 
     def known_folder(self, name: str) -> Optional[str]:
         from ..platform import files
@@ -231,6 +254,55 @@ class Backend:
         result = llm.complete('rewrite', prompts.rewrite(instruction, text))
         return (True, result.text.strip()) if result.text else (False, result.error or 'The AI model gave no answer')
 
+    # ── Koli internal tools: meetings, Drive, history, stats, web ──
+
+    def ask_meetings(self, question: str) -> str:
+        from . import koli_tools
+        return koli_tools.ask_meetings(self.meeting_finder(), question)
+
+    def search_meetings(self, query: str, limit: int = 5) -> str:
+        from . import koli_tools
+        return koli_tools.search_meetings(self.meeting_finder(), query, limit=limit)
+
+    def drive_search(self, query: str = '', folder: str = '', limit: int = 20) -> List[dict]:
+        from . import koli_tools
+        return koli_tools.drive_search(query=query, folder=folder, limit=limit)
+
+    def drive_upload(self, local_path: str, folder: str = '') -> dict:
+        from . import koli_tools
+        return koli_tools.drive_upload(local_path, folder=folder)
+
+    def drive_download(self, file_id: str, target_dir: str) -> str:
+        from . import koli_tools
+        return koli_tools.drive_download(file_id, target_dir)
+
+    def drive_share(self, file_id: str) -> str:
+        from . import koli_tools
+        return koli_tools.drive_share(file_id)
+
+    def dictation_history(self, text: str = '', period: str = 'all', limit: int = 10) -> str:
+        from . import koli_tools
+        return koli_tools.dictation_history(text=text, period=period, limit=limit)
+
+    def dictation_stats(self, days: int = 14) -> str:
+        from . import koli_tools
+        return koli_tools.dictation_stats(days=days)
+
+    def read_web(self, url: str) -> str:
+        from . import koli_tools
+        return koli_tools.read_web(url, max_chars=MAX_TEXT)
+
+    def web_search(self, query: str) -> str:
+        from .. import llm
+        messages = [
+            {'role': 'system', 'content': 'Search the web and answer concisely and accurately with the requested facts.'},
+            {'role': 'user', 'content': str(query or '').strip()},
+        ]
+        result = llm.complete('commands', messages, web=True)
+        if not result.ok or not result.text:
+            raise RuntimeError(result.error or 'Web search gave no answer')
+        return result.text.strip()
+
 
 # ── Rehearsal ────────────────────────────────────────────────────────────────
 
@@ -267,10 +339,18 @@ class Recorder:
         self.waited = 0.0
 
     def functions(self) -> dict:
-        names = ('folder', 'find_files', 'find_folders', 'newest', 'oldest', 'largest', 'last', 'open', 'open_app',
-                 'copy', 'move', 'rename', 'make_folder', 'delete', 'system', 'run_command', 'say',
-                 'apps_open', 'app_is_open', 'ui', 'ui_find', 'ui_click', 'ui_set_text', 'ui_toggle', 'ui_check', 'ui_select',
-                 'close_app', 'selection', 'clipboard', 'ai', 'paste', 'copy_text')
+        names = (
+            'folder', 'find_files', 'find_folders', 'newest', 'oldest', 'largest', 'last', 'open', 'open_app',
+            'copy', 'move', 'rename', 'make_folder', 'delete', 'system', 'run_command', 'say',
+            'apps_open', 'app_is_open', 'ui', 'ui_find', 'ui_click', 'ui_set_text', 'ui_toggle', 'ui_check', 'ui_select',
+            'ui_right_click', 'ui_clear', 'ui_focus', 'ui_expand', 'ui_collapse', 'ui_scroll', 'ui_scroll_to',
+            'ui_press', 'ui_double_click', 'ui_hover',
+            'window_focus', 'window_minimize', 'window_maximize', 'window_restore', 'window_move', 'window_resize',
+            'notifications', 'dismiss_notification', 'notification_action', 'open_surface',
+            'close_app', 'selection', 'clipboard', 'ai', 'paste', 'copy_text',
+            'ask_meetings', 'search_meetings', 'drive_search', 'drive_upload', 'drive_download', 'drive_share',
+            'dictation_history', 'dictation_stats', 'read_web', 'web_search',
+        )
         return {n: self._traced(n, getattr(self, n)) for n in names}
 
     # The argument that carries the text being worked on, which differs every
@@ -773,6 +853,174 @@ class Recorder:
         self.ops.append({'op': 'ui', 'action': 'close_app', 'app': app, 'name': app, 'role': '', 'ref': '',
                          'seen': not pending, **({'pending_app': True} if pending else {})})
 
+    # Additional headless & physical UI control steps.
+    def ui_right_click(self, element) -> None:
+        self._step('right_click', element)
+
+    def ui_clear(self, element) -> None:
+        self._step('clear', element)
+
+    def ui_focus(self, element) -> None:
+        self._step('focus', element)
+
+    def ui_expand(self, element) -> None:
+        self._step('expand', element)
+
+    def ui_collapse(self, element) -> None:
+        self._step('collapse', element)
+
+    def ui_scroll(self, element, direction='down', amount=3) -> None:
+        self._step('scroll', element, direction=str(direction or 'down').lower(), amount=int(amount or 3))
+
+    def ui_scroll_to(self, element) -> None:
+        self._step('scroll_to', element)
+
+    def ui_double_click(self, element) -> None:
+        self._step('double_click', element)
+
+    def ui_hover(self, element) -> None:
+        self._step('hover', element)
+
+    # Sends a key combo (e.g. "return", "ctrl+l") to `app` (or current focus) using --headed fallback.
+    def ui_press(self, keys, app='') -> None:
+        keys = str(keys or '').strip()
+        if not keys:
+            raise ActionError('Which key or shortcut?')
+        if app:
+            app, pending = self._app(app)
+        else:
+            pending = False
+        self.ops.append({'op': 'ui', 'action': 'press', 'app': app, 'name': keys, 'role': '', 'ref': '',
+                         'keys': keys, 'seen': not pending, **({'pending_app': True} if pending else {})})
+
+    # Window management steps (focus, minimize, maximize, restore, move, resize).
+    def _window_op(self, action: str, app, **extra) -> None:
+        app, pending = self._app(app)
+        self.ops.append({'op': 'ui', 'action': action, 'app': app, 'name': app, 'role': '', 'ref': '',
+                         'seen': not pending, **({'pending_app': True} if pending else {}), **extra})
+
+    def window_focus(self, app) -> None:
+        self._window_op('window_focus', app)
+
+    def window_minimize(self, app) -> None:
+        self._window_op('window_minimize', app)
+
+    def window_maximize(self, app) -> None:
+        self._window_op('window_maximize', app)
+
+    def window_restore(self, app) -> None:
+        self._window_op('window_restore', app)
+
+    def window_move(self, app, x, y) -> None:
+        self._window_op('window_move', app, x=int(x), y=int(y))
+
+    def window_resize(self, app, width, height) -> None:
+        self._window_op('window_resize', app, width=int(width), height=int(height))
+
+    # Windows Notification Center & system surfaces (Start menu, taskbar, action center).
+    def notifications(self, app='') -> str:
+        from .desktop import DesktopError, list_notifications
+        try:
+            items = list_notifications(self._desktop_call, app=str(app or '').strip())
+        except DesktopError as e:
+            raise ActionError(str(e))
+        if not items:
+            return 'No notifications.'
+        lines = []
+        for i, n in enumerate(items[:20]):
+            sender = n.get('app') or n.get('title') or 'Notification'
+            body = ' '.join(str(n.get('body') or n.get('text') or '').split())[:160]
+            lines.append(f"[{i}] {sender}: {body}" if body else f"[{i}] {sender}")
+        return '\n'.join(lines)
+
+    def dismiss_notification(self, index=None, app='') -> None:
+        missing = self.backend.desktop_missing()
+        if missing:
+            raise ActionError(DESKTOP_MISSING[missing])
+        op = {'op': 'ui', 'action': 'dismiss_notification', 'app': str(app or '').strip(),
+              'name': f"notification {index}" if index is not None else 'all notifications',
+              'role': '', 'ref': '', 'seen': True}
+        if index is not None:
+            op['index'] = int(index)
+        self.ops.append(op)
+
+    def notification_action(self, index, action) -> None:
+        missing = self.backend.desktop_missing()
+        if missing:
+            raise ActionError(DESKTOP_MISSING[missing])
+        action = str(action or '').strip()
+        if not action:
+            raise ActionError('Which notification action?')
+        self.ops.append({'op': 'ui', 'action': 'notification_action', 'app': '',
+                         'name': f"notification {int(index)}", 'option': action,
+                         'index': int(index), 'role': '', 'ref': '', 'seen': True})
+
+    def open_surface(self, name) -> None:
+        missing = self.backend.desktop_missing()
+        if missing:
+            raise ActionError(DESKTOP_MISSING[missing])
+        name = str(name or '').strip() or 'start-menu'
+        self.ops.append({'op': 'ui', 'action': 'open_surface', 'app': 'Windows', 'name': name,
+                         'role': '', 'ref': '', 'seen': True})
+
+    # ── Koli internal tools: meetings, Drive, history, stats, web ──
+
+    def _call_tool(self, fn, *args, **kwargs):
+        started = time.monotonic()
+        try:
+            return fn(*args, **kwargs)
+        except ActionError:
+            raise
+        except Exception as e:
+            raise ActionError(str(e) or e.__class__.__name__)
+        finally:
+            self.waited += time.monotonic() - started
+
+    def ask_meetings(self, question) -> str:
+        return self._call_tool(self.backend.ask_meetings, str(question or ''))
+
+    def search_meetings(self, query, limit=5) -> str:
+        return self._call_tool(self.backend.search_meetings, str(query or ''), int(limit or 5))
+
+    def drive_search(self, query='', folder='', limit=20) -> List[DriveItem]:
+        rows = self._call_tool(self.backend.drive_search, str(query or ''), str(folder or ''), int(limit or 20))
+        return [DriveItem(r) for r in rows]
+
+    def drive_upload(self, item, folder='') -> None:
+        source = self._source(item)
+        if source.is_dir:
+            raise ActionError(f"“{source.name}” is a folder; upload a file instead")
+        self.ops.append({'op': 'drive', 'action': 'upload', 'source': source.path,
+                         'name': source.name, 'folder': str(folder or '').strip()})
+
+    def drive_download(self, file_id, to='downloads') -> None:
+        fid = file_id.id if isinstance(file_id, DriveItem) else str(file_id or '').strip()
+        name = file_id.name if isinstance(file_id, DriveItem) else fid
+        if not fid:
+            raise ActionError('Which Drive file should I download?')
+        target_dir = self._dir(to)
+        self.ops.append({'op': 'drive', 'action': 'download', 'file_id': fid,
+                         'name': name, 'target_dir': target_dir})
+
+    def drive_share(self, file_id) -> None:
+        fid = file_id.id if isinstance(file_id, DriveItem) else str(file_id or '').strip()
+        name = file_id.name if isinstance(file_id, DriveItem) else fid
+        if not fid:
+            raise ActionError('Which Drive file should I share?')
+        self.ops.append({'op': 'drive', 'action': 'share', 'file_id': fid, 'name': name})
+
+    def dictation_history(self, text='', period='all', limit=10) -> str:
+        return self._call_tool(self.backend.dictation_history, str(text or ''), str(period or 'all'), int(limit or 10))
+
+    def dictation_stats(self, days=14) -> str:
+        return self._call_tool(self.backend.dictation_stats, int(days or 14))
+
+    def read_web(self, url) -> str:
+        return self._call_tool(self.backend.read_web, str(url or ''))
+
+    def web_search(self, query) -> str:
+        return self._call_tool(self.backend.web_search, str(query or ''))
+
     # ── Changes (written down, not done) ──
 
     def _free_name(self, folder: str, name: str) -> str:
@@ -883,7 +1131,7 @@ def describe(ops: List[dict], limit: int = 4, past: bool = False) -> List[str]:
             key = (kind, op.get('target') or op.get('url'), '')
         elif kind == 'system':
             key = (kind, op['command'], '')
-        elif kind in ('ui', 'paste', 'copy_text'):
+        elif kind in ('ui', 'paste', 'copy_text', 'drive'):
             key = (kind, str(len(groups)), '')      # every step its own line, in order
         else:
             key = (kind, op.get('name') or op.get('phrase') or '', '')
@@ -918,6 +1166,16 @@ def describe(ops: List[dict], limit: int = 4, past: bool = False) -> List[str]:
             lines.append(f"Paste {_chars(op['text'])} in {op.get('app') or 'the app you are in'}")
         elif kind == 'copy_text':
             lines.append(f"Copy {_chars(group[0]['text'])} to the clipboard")
+        elif kind == 'drive':
+            op = group[0]
+            act = op.get('action')
+            if act == 'upload':
+                dest = f" to Drive/{op['folder']}" if op.get('folder') else ' to Google Drive'
+                lines.append(f"Upload {op.get('name') or 'file'}{dest}")
+            elif act == 'download':
+                lines.append(f"Download {op.get('name') or 'file'} from Drive to {_short(op['target_dir'])}")
+            elif act == 'share':
+                lines.append(f"Create share link for {op.get('name') or 'Drive file'}")
     if past:
         lines = [_past(line) for line in lines]
     if len(lines) > limit:
@@ -928,7 +1186,11 @@ def describe(ops: List[dict], limit: int = 4, past: bool = False) -> List[str]:
 PAST = {'Move ': 'Moved ', 'Copy ': 'Copied ', 'Rename ': 'Renamed ', 'Delete ': 'Deleted ',
         'New folder ': 'Created folder ', 'Open ': 'Opened ', 'Run ': 'Ran ', 'Click ': 'Clicked ',
         'Write ': 'Wrote ', 'Switch ': 'Switched ', 'Choose ': 'Chose ', 'Close ': 'Closed ', 'Turn ': 'Turned ',
-        'Clear ': 'Cleared ', 'Paste ': 'Pasted '}
+        'Clear ': 'Cleared ', 'Paste ': 'Pasted ', 'Upload ': 'Uploaded ', 'Download ': 'Downloaded ',
+        'Create ': 'Created ', 'Focus ': 'Focused ', 'Minimize ': 'Minimized ', 'Maximize ': 'Maximized ',
+        'Restore ': 'Restored ', 'Resize ': 'Resized ', 'Press ': 'Pressed ', 'Scroll ': 'Scrolled ',
+        'Expand ': 'Expanded ', 'Collapse ': 'Collapsed ', 'Dismiss ': 'Dismissed ', 'Hover ': 'Hovered ',
+        'Right-click ': 'Right-clicked ', 'Double-click ': 'Double-clicked '}
 
 
 # "the text (120 characters)": the bubble names the amount, not the words.
@@ -942,6 +1204,45 @@ def ui_line(op: dict) -> str:
     action, app, name = op.get('action'), op.get('app', ''), op.get('name', '')
     if action == 'close_app':
         return f"Close {app}"
+    if action == 'window_focus':
+        return f"Focus {app}"
+    if action == 'window_minimize':
+        return f"Minimize {app}"
+    if action == 'window_maximize':
+        return f"Maximize {app}"
+    if action == 'window_restore':
+        return f"Restore {app}"
+    if action == 'window_move':
+        return f"Move {app} to ({op.get('x', 0)}, {op.get('y', 0)})"
+    if action == 'window_resize':
+        return f"Resize {app} to {op.get('width', 0)}×{op.get('height', 0)}"
+    if action == 'open_surface':
+        return f"Open {name}"
+    if action == 'dismiss_notification':
+        return f"Dismiss {name}" + (f" from {app}" if app else '')
+    if action == 'notification_action':
+        return f"Click “{op.get('option', '')}” on {name}"
+    if action == 'press':
+        keys = op.get('keys') or name
+        return f"Press {keys} in {app}" if app else f"Press {keys}"
+    if action == 'right_click':
+        return f"Right-click “{name}” in {app}"
+    if action == 'double_click':
+        return f"Double-click “{name}” in {app}"
+    if action == 'hover':
+        return f"Hover over “{name}” in {app}"
+    if action == 'clear':
+        return f"Clear “{name}” in {app}"
+    if action == 'focus':
+        return f"Focus “{name}” in {app}"
+    if action == 'expand':
+        return f"Expand “{name}” in {app}"
+    if action == 'collapse':
+        return f"Collapse “{name}” in {app}"
+    if action == 'scroll':
+        return f"Scroll {op.get('direction', 'down')} in “{name}” in {app}"
+    if action == 'scroll_to':
+        return f"Scroll to “{name}” in {app}"
     if action == 'set_text':
         text = op.get('text', '')
         shown = text if len(text) <= 40 else text[:39] + '…'
@@ -1001,12 +1302,31 @@ def replay(ops: List[dict], backend: Backend, run_command: Callable[[str], bool]
                     entry.update(status='skipped', detail="an earlier step in an app didn't happen")
                 else:
                     from . import desktop
-                    status, detail = desktop.perform(op, backend.desktop)
+                    headed = bool(getattr(backend, 'headed_enabled', lambda: False)())
+                    status, detail = desktop.perform(op, backend.desktop, headed=headed)
                     entry.update(status=status, detail=detail)
                     if status == 'done':
                         entry['undo'] = _ui_undo(op)
                     else:
                         ui_stopped = True
+            elif kind == 'drive':
+                act = op.get('action')
+                if act == 'upload':
+                    if not os.path.exists(op['source']):
+                        entry.update(status='skipped', detail=f"{os.path.basename(op['source'])} is gone")
+                        results.append(entry)
+                        continue
+                    uploaded = backend.drive_upload(op['source'], folder=op.get('folder', ''))
+                    entry['output'] = str(uploaded.get('webViewLink') or uploaded.get('name') or '')
+                elif act == 'download':
+                    saved = backend.drive_download(op['file_id'], op['target_dir'])
+                    entry['detail'] = entry['place'] = saved
+                    entry['undo'] = {'op': 'recycle', 'path': saved}
+                elif act == 'share':
+                    link = backend.drive_share(op['file_id'])
+                    entry['output'] = link
+                    if link:
+                        backend.set_clipboard(link)
             elif kind == 'open':
                 target = op.get('url') or op.get('target')
                 if op.get('target') and (not os.path.exists(target) or not can_open(target)):
@@ -1158,7 +1478,8 @@ def undo(results: List[dict], backend: Backend) -> tuple:
                     undone += 1
             elif step['op'] == 'ui':
                 from . import desktop
-                if desktop.perform(step, backend.desktop)[0] == 'done':
+                headed = bool(getattr(backend, 'headed_enabled', lambda: False)())
+                if desktop.perform(step, backend.desktop, headed=headed)[0] == 'done':
                     undone += 1
         except Exception:
             continue

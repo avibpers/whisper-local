@@ -179,6 +179,16 @@ def can_warm(spec: str) -> bool:
     return bool(parsed) and hasattr(providers.PROVIDERS.get(parsed[0]), 'warm')
 
 
+# Whether the primary routed provider for `feature` supports native web search.
+def can_search_web(feature: str) -> bool:
+    models, _ = routing.route(_setting, feature, '', True)
+    for spec in models:
+        provider_id, _ = routing.parse(spec)
+        if getattr(providers.PROVIDERS.get(provider_id), 'searches_web', False):
+            return True
+    return False
+
+
 # Models ("provider/model") that refused a picture this session.
 _NO_PICTURES = set()
 

@@ -124,6 +124,12 @@ rules:
   - id: meeting-slack
     match: ["slack.exe"]
     meeting: default
+  - id: meeting-3cx
+    match: ["3cxsoftphone.exe"]
+    meeting: default
+  - id: meeting-whatsapp
+    match: ["whatsapp.root.exe", "whatsapp.exe"]
+    meeting: default
   - id: meeting-google-meet
     match: ["chrome.exe", "msedge.exe", "brave.exe"]
     window_title: ["Meet - "]

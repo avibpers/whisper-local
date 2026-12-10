@@ -176,7 +176,9 @@ class Appliers:
                 model_service.ensure_downloaded(registry, whisper_cfg['model'], reporter)
                 second = language_model_choice(whisper_cfg, registry)
                 if second:
-                    model_service.ensure_downloaded(registry, second[1], reporter)
+                    from ..online_stt import usable as online_usable
+                    if not online_usable(second[1]):
+                        model_service.ensure_downloaded(registry, second[1], reporter)
             reporter.report(None, 'Loading the model…')
             log_t = cm.get_logging_config().get('log_transcriptions', False)
             engine = setup_whisper_engine(whisper_cfg, sm.vad_manager, registry, log_t, None)

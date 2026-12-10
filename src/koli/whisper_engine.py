@@ -184,8 +184,11 @@ class WhisperEngine:
         # Stops a short clip from coming back as a language you never speak.
         self.allowed_languages = [str(code) for code in (allowed_languages or [])]
         # An optional second model for one language, as (language, model key):
-        # ("he", "hebrew-large-v3-turbo") sends Hebrew to ivrit-ai's model.
+        # ("he", "hebrew-large-v3-turbo") loads ivrit-ai locally, while an
+        # online spec ("he", "openai/gpt-4o-transcribe") routes that language
+        # to the provider with zero extra GPU memory.
         self.language_model = None
+        self.language_model_online = None
         self.language_model_lang, self.language_model_key = language_model or (None, None)
         self.device = device
         # Which graphics card, when there is more than one (0 = the first).
@@ -260,9 +263,17 @@ class WhisperEngine:
         self._load_language_model()
 
     # The second model, loaded next to the main one so switching per dictation
-    # costs nothing. If it fails, dictation carries on with the main model.
+    # costs nothing. Online specs ("openai/...", "gemini/...") aren't loaded
+    # into GPU memory at all — they route over HTTPS when that language is heard.
     def _load_language_model(self):
         if not self.language_model_lang or not self.language_model_key:
+            return
+        from .online_stt import usable as online_usable
+        if online_usable(self.language_model_key):
+            self.language_model = None
+            self.language_model_online = self.language_model_key
+            print(f"   ✓ {self.language_model_lang} speech goes online to [{self.language_model_key}] (no extra GPU memory)")
+            self.logger.info(f"Second model for {self.language_model_lang}: online [{self.language_model_key}]")
             return
         try:
             print(f"🧠 Loading the {self.language_model_lang} model [{self.language_model_key}]...")
@@ -345,7 +356,7 @@ class WhisperEngine:
         self._raw_top_language = None
         self._language_from_chat = False
         self._tagged = None
-        second = getattr(self, 'language_model', None)
+        second = getattr(self, 'language_model', None) or getattr(self, 'language_model_online', None)
         allowed = getattr(self, 'allowed_languages', None) or []
         forced = self.language if language is None else (None if language == 'auto' else language)
         language, probability = forced, None
@@ -383,6 +394,10 @@ class WhisperEngine:
                     self.logger.info(f"Only {sure:.2f} sure it's {language}, as {why}")
                     return self.model, self.model_key, fallback, self.initial_prompt, probability
         if second is not None and language == self.language_model_lang:
+            # Online provider models (OpenAI, Gemini) are multilingual, so they
+            # don't suffer from Hebrew-only ivrit.ai mistranslating unsure speech.
+            if isinstance(second, str):
+                return second, self.language_model_key, language, None, probability
             sure = getattr(self, '_raw_language_probability', None)
             small = self._main_model_is_small()
             if not detected or (sure is not None and sure >= self.SECOND_MODEL_MIN_CONFIDENCE and not small):
@@ -525,6 +540,9 @@ class WhisperEngine:
 
         def decode():
             model, key, lang, routed_prompt, _probability = self._route(audio, language)
+            # Word-level practice scoring requires a local Whisper model.
+            if isinstance(model, str):
+                model, key = self.model, self.model_key
             kwargs = dict(beam_size=self.beam_size, language=lang, task='transcribe',
                           condition_on_previous_text=False, word_timestamps=True)
             if with_vocabulary:
@@ -708,6 +726,73 @@ class WhisperEngine:
     def cancel(self):
         self._stop_flag().set()
 
+    # Sends a clip routed to an online second model (e.g. "openai/gpt-4o-transcribe")
+    # to the provider over HTTPS, records cost in the usage ledger, and sets last_info.
+    # Returns (True, text_or_None) on success, or (False, None) so the caller falls
+    # back cleanly to the local main model when over budget or on any provider error.
+    def _transcribe_online_second(self, spec: str, audio: np.ndarray, lang: Optional[str],
+                                  use_prompt: bool, hotwords: Optional[str], pieces: Optional[list],
+                                  detected_probability: Optional[float],
+                                  raw_probability: Optional[float]) -> tuple:
+        from .llm import describe_error, routing
+        from .llm.providers import PROVIDERS
+        from .online_stt.audio import RATE, to_wav
+        from .online_stt.engine import TRANSPORTS
+        from .usage import budget, ledger
+
+        if budget.over():
+            self.logger.info(f"Online second model [{spec}] skipped (monthly budget used up); using local [{self.model_key}]")
+            return False, None
+        parsed = routing.parse(spec)
+        if not parsed or parsed[0] not in TRANSPORTS:
+            return False, None
+        provider_id, model_name = parsed
+        seconds = len(audio) / RATE
+        words = self.hotwords if hotwords is None else hotwords
+        if hotwords is None and use_prompt:
+            _, words = self._with_learned(None, lang, None, self.hotwords)
+        prompt_text = str(words or '').strip() if use_prompt else ''
+        started = time.monotonic()
+        try:
+            text, info = TRANSPORTS[provider_id](
+                PROVIDERS[provider_id].key(), model_name, to_wav(audio), language=lang or '',
+                prompt=prompt_text, timeout=max(60.0, seconds),
+                speaks=tuple(getattr(self, 'allowed_languages', None) or ()))
+        except Exception as e:
+            why = describe_error(provider_id, e)
+            self.logger.warning(f"Online second model [{spec}] failed ({why}); falling back to local [{self.model_key}]")
+            return False, None
+
+        elapsed = time.monotonic() - started
+        rec = ledger.record('dictation', spec, seconds=info.get('billed_seconds') or seconds,
+                            tokens_in=info['tokens_in'], tokens_out=info['tokens_out'],
+                            audio_tokens=info['audio_tokens'])
+        cost = rec.get('cost')
+        print(f"   ✓ {spec} transcribed in {elapsed:.1f} s" + (f" · ${cost:.4f}" if cost is not None else ''))
+        if text:
+            print(f"   ✓ Transcribed: '{text}'")
+        self.logger.info(f"Online second model {spec} ({lang}) in {elapsed:.2f}s, {seconds:.1f}s audio, "
+                         f"cost {cost if cost is not None else 'unknown'}")
+        if pieces is not None:
+            pieces.extend(info['segments'])
+        confidence = detected_probability if detected_probability is not None else 1.0
+        raw = raw_probability if raw_probability is not None else confidence
+        self.last_info = {
+            'language': info.get('language') or lang or '',
+            'language_probability': round(float(confidence or 0), 3),
+            'language_raw_probability': round(float(raw or 0), 3),
+            'audio_seconds': round(seconds, 2),
+            'seconds': round(elapsed, 2),
+            'model': spec,
+            'device': provider_id,
+            'compute_type': '',
+            'beam_size': 0,
+            'backend': 'online',
+            'cost': cost,
+            'segments': info['segments'],
+        }
+        return True, (text or None)
+
     def transcribe_audio(self,
                          audio_data: np.ndarray,
                          language: Optional[str] = None,
@@ -758,6 +843,14 @@ class WhisperEngine:
                     model, key, lang, prompt, detected_probability = self.model, self.model_key, redo, None, None
                 else:
                     model, key, lang, prompt, detected_probability = self._route(audio_data, language, chat_language)
+                # Online second model: hand off outside ENGINE_THREAD so the GPU
+                # thread isn't blocked by HTTP; quiet/translate stay local.
+                if isinstance(model, str):
+                    if quiet or (task or self.task) == 'translate':
+                        model, key = self.model, self.model_key
+                    else:
+                        return ('online', model, lang, detected_probability,
+                                getattr(self, '_raw_language_probability', None))
                 kwargs = dict(beam_size=beam_size or self.beam_size, language=lang, task=task or self.task,
                               condition_on_previous_text=False)
                 # Learned words join yours only on ordinary calls: the wake
@@ -786,7 +879,29 @@ class WhisperEngine:
                 return pieces, info, key, detected_probability, getattr(self, '_raw_language_probability', None)
 
             audio_seconds = len(audio_data) / 16000
-            decoded, info, used_key, detected_probability, raw_probability = self._run_decode(decode, audio_seconds)
+            result = self._run_decode(decode, audio_seconds)
+            if isinstance(result, tuple) and result and result[0] == 'online':
+                _, spec, online_lang, detected_probability, raw_probability = result
+                ok, online_text = self._transcribe_online_second(
+                    spec, audio_data, online_lang, use_prompt, hotwords, pieces,
+                    detected_probability, raw_probability)
+                if ok:
+                    return online_text
+                # Online second model failed or over budget: fall back to the local main model.
+                result = self._run_decode(lambda: decode(online_lang), audio_seconds)
+            decoded, info, used_key, detected_probability, raw_probability = result
+            # If an online second model is configured and local Whisper produced
+            # a very low-confidence decode (garbled/hallucinated), rescue it online.
+            online_second = getattr(self, 'language_model_online', None)
+            if online_second and not quiet and (task or self.task) != 'translate' and decoded:
+                local_conf = self._confidence(decoded)
+                if local_conf is not None and local_conf < -0.75:
+                    self.logger.info(f"Low local confidence ({local_conf:.2f}); rescuing with online second model [{online_second}]")
+                    ok, online_text = self._transcribe_online_second(
+                        online_second, audio_data, info.language, use_prompt, hotwords, pieces,
+                        detected_probability, raw_probability)
+                    if ok:
+                        return online_text
             redo_from_chat = False
             if not quiet:
                 redo = self._redo_language(info.language, chat_language, language, audio_seconds,
@@ -983,6 +1098,7 @@ class WhisperEngine:
         ENGINE_THREAD.run(free)
         self.model = None
         self.language_model = None
+        self.language_model_online = None
         self.logger.info(f"Unloaded [{self.model_key}]"
                          + (f" and [{self.language_model_key}]" if getattr(self, 'language_model_key', None) else ''))
 

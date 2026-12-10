@@ -150,7 +150,7 @@ Run any shell command. The command runs asynchronously — it won't block the ap
   - trigger: "open browser"
     run: 'start https://www.google.com'
   - trigger: "open downloads"
-    run: 'explorer "%USERPROFILE%\Downloads"'
+    run: 'explorer shell:Downloads'   # follows Downloads when it's moved to another drive
   - trigger: "lock screen"
     run: 'rundll32.exe user32.dll,LockWorkStation'
 ```

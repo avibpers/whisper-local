@@ -53,7 +53,7 @@ class Setting:
 # hold-to-talk key would miss your first words), nor what starts a recording.
 PROFILE_PATHS = frozenset({
     'whisper.language', 'whisper.languages', 'whisper.chat_language', 'whisper.initial_prompt', 'whisper.hotwords',
-    'clipboard.auto_paste', 'clipboard.delivery_method', 'clipboard.send_key', 'clipboard.trailing_space',
+    'clipboard.auto_paste', 'clipboard.delivery_method', 'clipboard.send_key', 'clipboard.smart_space', 'clipboard.trailing_space',
     'clipboard.auto_send_delay', 'live_words.engine',
     'ai.translate', 'ai.polish.enabled', 'ai.polish.mode', 'ai.polish.model', 'ai.polish.timeout',
     'postprocess.style', 'postprocess.capitalize_first', 'postprocess.ensure_punctuation', 'postprocess.strip_trailing_period',
@@ -273,6 +273,8 @@ SCHEMA = [
             'Also helps it tell the language.'),
     _S('whisper.initial_prompt', 'Context prompt', 'model', 'textarea',
        help='Primes Whisper with style or vocabulary. App rules and profiles add their own after this one.'),
+    _S('whisper.prompt_from_input', 'Use text before cursor as context', 'model', 'toggle', apply=NEXT_RECORDING,
+       help='Reads the text right before your cursor (never from password fields) so the speech model and Smart Correction match your names and phrasing.'),
     _S('whisper.prompt_from_selection', 'Use selected text as context', 'model', 'toggle', apply=NEXT_RECORDING,
        help='Grabs your current selection when you start recording.'),
     _S('whisper.language_model.language', 'Second model for', 'model', 'select', apply=BACKGROUND,
@@ -281,10 +283,11 @@ SCHEMA = [
                 ['fr', 'French'], ['de', 'German']],
        help='Each dictation\'s language is detected; this language goes to the second model, everything '
             'else stays on the main one. Hebrew: the ivrit.ai models are far more accurate.'),
-    _S('whisper.language_model.model', 'Second model', 'model', 'select', apply=BACKGROUND, source='whisper_models',
+    _S('whisper.language_model.model', 'Second model', 'model', 'select', apply=BACKGROUND,
+       source='whisper_and_online_models',
        group='A second model for one language',
-       help='Loaded next to the main model (about as much graphics memory again). It gets no prompt, only '
-            'your favored words.'),
+       help='A local model (loaded next to the main model in graphics memory) or an online provider model '
+            '(uses your Settings › AI key, zero extra graphics memory, falls back to local on failure).'),
     _S('streaming.streaming_model', 'Preview model', 'model', 'select', apply=BACKGROUND,
        group='Local words model', source='streaming_models',
        help='The small English streaming model behind Local words.'),
@@ -323,6 +326,8 @@ SCHEMA = [
        choices=[['enter', 'Enter'], ['ctrl+enter', 'Ctrl+Enter'], ['shift+enter', 'Shift+Enter']],
        help='The keys an auto-send presses. Apps where Enter makes a new line send with Ctrl+Enter; '
             'an app rule can choose its own.'),
+    _S('clipboard.smart_space', 'Add a space when continuing text', 'delivery', 'toggle',
+       help='Checks what is right before your cursor and adds a leading space when you continue after existing text.'),
     _S('clipboard.trailing_space', 'Space after each dictation', 'delivery', 'toggle',
        help="So the next dictation doesn't run into this one. Not added before an auto-send."),
     _S('clipboard.auto_send_delay', 'Wait before sending', 'delivery', 'select', choices=SEND_WAITS,
@@ -438,6 +443,9 @@ SCHEMA = [
        help='Press buttons, fill fields and switch settings in your open apps ("pause Spotify", "write this in '
             'Notepad"), without moving the mouse. Needs agent-desktop: npm install -g agent-desktop. Sending, '
             'paying, deleting and closing an app ask for your password.'),
+    _S('ai.commands.desktop_headed', 'Allow keyboard & mouse fallback in apps', 'ai', 'toggle', group='AI actions',
+       help='When an app does not support headless controls (like Chrome\'s address bar or key shortcuts), '
+            'let agent-desktop fall back to physical typing, key combos, or clicks. May briefly move focus or cursor.'),
     _S('ai.commands.screenshots', "Show the AI the app's screen", 'ai', 'toggle', group='AI actions',
        help='Each step in another app sends a picture of its window to your AI model, so it sees what you see '
             '(song names, chats, documents). Off: button names only.'),

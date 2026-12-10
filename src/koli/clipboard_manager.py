@@ -28,6 +28,33 @@ def _foreground_exe() -> str:
         return ''
 
 
+# Characters that naturally glue to the next word (no space after them).
+_NO_SPACE_AFTER = set('([{"\'`“‘/\\—–')
+# Closing punctuation that should attach directly to the preceding word.
+_NO_SPACE_BEFORE = set('.,;:!?)]}…')
+
+
+# True when pasting `next_text` right after `before_text` would glue two words
+# together and needs a leading space. Pure function for easy testing.
+def needs_leading_space(before_text: str, next_text: str) -> bool:
+    if not before_text or not next_text:
+        return False
+    if next_text[0].isspace() or next_text[0] in _NO_SPACE_BEFORE:
+        return False
+    prev = before_text[-1]
+    if prev.isspace() or prev in _NO_SPACE_AFTER:
+        return False
+    return True
+
+
+def _read_before_cursor(max_chars: int = 16) -> str:
+    try:
+        from .platform import input_watch
+        return input_watch.read_text_before_cursor(max_chars)
+    except Exception:
+        return ''
+
+
 # ── Text in and out of the focused app ───────────────────────────────────────
 # Module-level so the AI actions (agent/actions.py) use the same lock and the
 # same clipboard care as dictation without a ClipboardManager of their own.
@@ -95,13 +122,14 @@ class ClipboardManager:
                  type_also_copy_to_clipboard, type_auto_enter_delay,
                  type_auto_enter_delay_per_100_chars,
                  macos_key_simulation_delay, auto_send_delay=0, send_key='enter',
-                 trailing_space=False):
+                 trailing_space=False, smart_space=True):
         self.logger = logging.getLogger(__name__)
         # The keys an auto-send presses ("enter", "ctrl+enter", "shift+enter";
-        # an app rule can choose its own), and whether a space follows each
-        # pasted dictation so the next one doesn't run into it.
+        # an app rule can choose its own), and whether spaces separate pasted
+        # dictations from surrounding text.
         self.send_key = send_key or 'enter'
         self.trailing_space = bool(trailing_space)
+        self.smart_space = bool(smart_space)
         # Seconds to wait before an auto-send presses Enter (0 = at once), and
         # the countdown that does the waiting (a DelayedSend, set by main.py).
         self.auto_send_delay = auto_send_delay
@@ -289,6 +317,11 @@ class ClipboardManager:
                               send_key: Optional[str] = None) -> bool:
 
         try:
+            # When pasting right after existing text without a space, prepend one
+            # so continuing mid-sentence doesn't glue two words together.
+            if self.auto_paste and getattr(self, 'smart_space', False) and transcribed_text:
+                if needs_leading_space(_read_before_cursor(16), transcribed_text):
+                    transcribed_text = ' ' + transcribed_text
             # A space after the text so the next dictation doesn't run into
             # it; never before a send, which would send the space too.
             if (getattr(self, 'trailing_space', False) and not use_auto_enter and transcribed_text

@@ -3771,7 +3771,8 @@ class LayeredDefaultsTests(unittest.TestCase):
         self.assertEqual([r.get('id') for r in rules],
                          ['password-managers', 'terminals', 'code-editors',
                           'chat-apps', 'email-clients', 'meeting-discord', 'meeting-zoom',
-                          'meeting-teams', 'meeting-slack', 'meeting-google-meet',
+                          'meeting-teams', 'meeting-slack', 'meeting-3cx', 'meeting-whatsapp',
+                          'meeting-google-meet',
                           'meeting-teams-web', 'meeting-zoom-web', 'meeting-discord-web'])
         self.assertEqual(self._read('app_rules.yaml').get('rules'), [],
                          'a fresh user file must start empty, not as a copy of the defaults')
@@ -3987,7 +3988,8 @@ class LayeredDefaultsTests(unittest.TestCase):
         self.assertEqual([r.get('id') for r in rules],
                          ['password-managers', 'terminals', 'code-editors',
                           'chat-apps', 'email-clients', 'meeting-discord', 'meeting-zoom',
-                          'meeting-teams', 'meeting-slack', 'meeting-google-meet',
+                          'meeting-teams', 'meeting-slack', 'meeting-3cx', 'meeting-whatsapp',
+                          'meeting-google-meet',
                           'meeting-teams-web', 'meeting-zoom-web', 'meeting-discord-web'])
         self.assertEqual((self.dir / 'app_rules.yaml').read_text(encoding='utf-8'), broken)
         self.assertEqual(list(self.dir.glob('*.bak')), [])

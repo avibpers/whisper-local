@@ -249,9 +249,10 @@ class _KeyProvider(Provider):
 
 class Gemini(_KeyProvider):
     id, label, site = 'gemini', 'Gemini', 'https://aistudio.google.com/apikey'
+    searches_web = True
 
-    def complete(self, model, messages, json_mode, on_text, timeout):
-        return gemini_wire.complete(self.key(), model, messages, json_mode, on_text, timeout)
+    def complete(self, model, messages, json_mode, on_text, timeout, web=False):
+        return gemini_wire.complete(self.key(), model, messages, json_mode, on_text, timeout, web=web)
 
     def _list_with(self, key):
         return gemini_wire.list_models(key)
