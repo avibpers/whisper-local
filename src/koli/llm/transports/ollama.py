@@ -57,11 +57,18 @@ def list_models(base_url: str, timeout: float = 5) -> list:
     return [{'id': m['name'], 'label': m['name']} for m in data.get('models') or [] if m.get('name')]
 
 
-# Vectors for a list of texts, one per text and in order. `keep_alive` leaves
-# the model loaded between questions, so a search after the first is instant.
-def embed(base_url: str, model: str, texts: list, timeout: float = 120) -> list:
+# The context an embedding model is loaded with. A meeting piece is at most ~2,000 tokens, and Ollama
+# otherwise loads it with the server's default (262,144 here, capped to the model's 32,768), which costs
+# ~4.6 GB of VRAM for a 0.6B model instead of ~1 GB. A longer text is cut to this length.
+EMBED_CONTEXT = 4096
+
+
+# Vectors for a list of texts, one per text and in order. `keep_alive`: how long Ollama keeps the
+# model loaded after this call (then it unloads it and frees the VRAM).
+def embed(base_url: str, model: str, texts: list, timeout: float = 120, keep_alive: str = '5m') -> list:
     data = http.post_json(f"{base_url.rstrip('/')}/api/embed",
-                          {'model': model, 'input': texts, 'keep_alive': '30m'}, timeout=timeout)
+                          {'model': model, 'input': texts, 'keep_alive': keep_alive,
+                           'options': {'num_ctx': EMBED_CONTEXT}}, timeout=timeout)
     if data.get('error'):
         raise ProviderError(str(data['error']))
     vectors = data.get('embeddings') or []

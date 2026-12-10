@@ -10,6 +10,14 @@ import { confirmModal, textDir, toast } from '../store.js';
 
 const EXAMPLES = ['Where did we talk about pricing?', 'What did we decide about the Enterprise page?', 'Summarize my last call with Shahar'];
 
+// Why an answer was found by words only: the meaning search's state when the question was asked.
+const MEANING_DOWN = {
+  no_ollama: 'Search by meaning was off: Ollama was not answering. Only exact words were searched.',
+  no_model: 'Search by meaning was off: its model is not downloaded. Only exact words were searched.',
+  loading: 'Search by meaning was still loading. Only exact words were searched.',
+  off: 'Search by meaning is turned off. Only exact words were searched.',
+};
+
 function clock(s) { s = Math.max(0, Math.floor(s || 0)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; }
 
 // The reply with each [n] that has a reference turned into a button; a marker
@@ -68,6 +76,7 @@ export function AskAll({ initial = '', onOpen }) {
         <div class="tags">${EXAMPLES.map((x) => html`<button type="button" class="btn ghost sm" onClick=${() => ask(x)}>${x}</button>`)}</div></div>`}
       ${messages.map((msg) => html`<div class=${'mc-msg ' + msg.role}>
         <p dir=${textDir(msg.text)}>${msg.role === 'assistant' ? withRefs(msg.text, msg.refs, onOpen) : msg.text}</p>
+        ${msg.meaning && MEANING_DOWN[msg.meaning] && html`<p class="small muted" style="margin:4px 0 0">${MEANING_DOWN[msg.meaning]}</p>`}
       </div>`)}
       ${waiting && html`<div class="mc-msg user"><p dir=${textDir(waiting)}>${waiting}</p></div>
         <div class="mc-msg assistant mc-thinking" role="status"><span class="spin" aria-hidden="true"></span>Thinking…</div>`}

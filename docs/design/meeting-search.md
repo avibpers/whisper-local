@@ -167,24 +167,50 @@ for the next 60 s instead of each waiting for the same refusal (Windows takes ab
 
 1. **Plan.** The AI gets the meeting list (newest first, one line each; a title is
    cut to 80 characters and the people to 120; the whole list to 20,000 characters,
-   the oldest lines dropped) and the question (and the earlier questions), and answers `{"task", "search": [up to 3 phrases], "open": [up to 3
-   meeting ids]}`. Unknown ids are dropped.
-2. **Material.** Search phrases give up to 30 pieces, at most 4 per meeting. An
-   opened meeting goes in whole if the material stays under 60,000 characters;
-   otherwise its 12 best pieces for the question go in. Ask waits up to 30 s for a
+   the oldest lines dropped) and the question (and the earlier questions), and answers `{"task", "search": [up to 3 phrases], "words": [up to 4
+   words], "open": [up to 3 meeting ids]}`. Unknown ids are dropped. `words` are single words or
+   names found as written (the store's word search), so Ask still finds things when Ollama is down;
+   a long phrase almost never matches as written, because every rare word must be in the meeting.
+   A follow-up without words of its own ("?") searches the last question that had some.
+2. **Material.** Search phrases give pieces by meaning; each word (and each phrase, as
+   written) gives up to 12 meetings where it was said, as the talk from 15 s before to
+   60 s after. The two lists take turns (best meaning piece, best word place, ...), a
+   word place a meaning piece already covers is skipped, and together they give up to
+   30 pieces, at most 4 per meeting. An opened meeting goes in whole if the material
+   stays under 60,000 characters; otherwise its 12 best pieces for the question go in,
+   or, with no meaning search, as much of its start as fits. Ask waits up to 30 s for a
    cold model (the search box waits 2 s). When meaning search is unavailable, the
-   material ends with a line saying that only whole meetings were read, so the AI
-   doesn't answer as if it had searched.
+   material ends with a line saying so, and the saved answer carries `meaning`
+   (`no_ollama`, `no_model`, `loading`, `off`), which the page shows under it.
+   With meaning forced off, a real Hebrew topic question still got an answer from
+   word places, a weaker meeting than meaning search found, with the AI saying so.
 3. **Answer.** The AI answers `{"reply", "refs": [{"id", "at"}]}`, with `[1]`,
    `[2]` in the reply pointing at `refs`. A ref whose meeting wasn't in the
    material, or whose second is past the meeting's end, is dropped, and so is its
-   marker.
+   marker. A reply under another key (`answer`, `text`, one level down) is still read.
+   An answer whose JSON doesn't parse whole (`llm.parse_json` then returns the first
+   ref, which showed as "…") is read from the raw text between `"reply": "` and
+   `", "refs":`, and the raw text is logged. Real line breaks inside the JSON string
+   are read by `parse_json` itself (`strict=False`), the likely cause of the "…" seen
+   on 2026-12-09 (not confirmed: that run's raw text wasn't kept).
+   An empty "…" answer is not sent back as history.
 
 Both steps use the Meetings model (`ai.meetings.model`, "Summarize with"). The
 cost is recorded under the feature `meeting_ask` ("Ask all meetings" on the Usage
 screen), with no meeting. The
 conversation is kept in `<data>/meetings_ask.json` (outside the meetings folder,
 so the meeting list never reads it), last 10 questions sent again, a Clear button.
+
+The embedding call asks for a 4,096-token context (`EMBED_CONTEXT` in
+`llm/transports/ollama.py`): the longest normal piece is ~2,000 tokens, and without it
+Ollama used the server default (262,144 since 2026-12-09, capped to the model's 32,768),
+4.6 GB of VRAM for `qwen3-embedding:0.6b` instead of 1.2 GB.
+
+The model is loaded only when something needs it: indexing (after a meeting ends or
+changes), a search, or Ask. Ollama unloads it after `keep_alive`: 1 minute after
+indexing (`INDEX_KEEP`, enough for the next batch or meeting) and 5 minutes after a
+search or Ask (`QUERY_KEEP`, so the next question in the same sitting is instant). A
+cold load is 1.4 s from the SSD, a warm search 0.04 s. It used to stay 30 minutes.
 
 ## Settings
 

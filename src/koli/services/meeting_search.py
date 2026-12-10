@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 # ── Timings and defaults ─────────────────────────────────────────────────────
 
-QUERY_WAIT_S = 2.0        # a search waits this long for the model (cold load 3.5 s, warm 0.02 s)
+QUERY_WAIT_S = 2.0        # a search waits this long for the model (cold load 1.4 s from the SSD, warm 0.04 s)
 ASK_WAIT_S = 30.0         # "Ask all meetings" may wait for a cold model: it takes seconds anyway
 DEBOUNCE_S = 10.0         # a meeting's changes are indexed this long after the last one
 RETRY_S = 60.0            # after a failed embed (Ollama off, model missing) the indexer waits this long
@@ -30,14 +30,22 @@ SMALL_BATCH = 8           # pieces per model call when a meeting's whole batch t
 TICK_S = 1.0              # the indexer thread looks for work this often, one meeting at a time
 BLOCKING = ('no_ollama', 'no_model')   # problems a search answers at once while the indexer rests
 DEFAULT_MODEL = 'qwen3-embedding:0.6b'
+# The model is loaded only when something needs it and unloaded when it rests (a cold load is 1.4 s):
+QUERY_KEEP = '5m'         # after a search or Ask: the next question in the same sitting is instant
+INDEX_KEEP = '1m'         # after indexing: enough for the next batch or meeting, then the VRAM is free
 DEFAULT_ADDRESS = 'http://localhost:11434'
 ASK_FILE = 'meetings_ask.json'     # the Ask conversation, in the user data folder
 
 
 # The embedding call the app uses; imported when first needed so building the service never loads it.
-def _default_embed(model: str, texts: list):
+def _default_embed(model: str, texts: list, keep_alive: str = QUERY_KEEP):
     from .. import llm
-    return llm.embed(model, texts)
+    return llm.embed(model, texts, keep_alive=keep_alive)
+
+
+# The same call for the indexer, which lets the model go sooner.
+def _index_embed(model: str, texts: list):
+    return _default_embed(model, texts, INDEX_KEEP)
 
 
 # What a failed model call says: 'outage' (Ollama not reachable), 'missing' (the model isn't
@@ -99,7 +107,8 @@ class MeetingSearch:
         self._setting = setting
         self._is_running = is_running
         self._publish = publish
-        self._embed = embed or _default_embed
+        self._embed = embed or _default_embed              # searches and Ask
+        self._embed_index = embed or _index_embed          # the indexer
         self._tasks = tasks
         self._complete = complete
         self._parse = parse
@@ -160,9 +169,9 @@ class MeetingSearch:
     def _embed_pieces(self, model: str, texts: list):
         size = getattr(self._batch, 'size', None)
         if not size or len(texts) <= size:
-            return self._embed(model, texts)
+            return self._embed_index(model, texts)
         import numpy as np
-        return np.concatenate([np.asarray(self._embed(model, texts[start:start + size]), dtype=np.float32)
+        return np.concatenate([np.asarray(self._embed_index(model, texts[start:start + size]), dtype=np.float32)
                                for start in range(0, len(texts), size)])
 
     # Forgets the model problem: the model answers again. Meetings' tries stay: they count only their
@@ -494,7 +503,9 @@ class MeetingSearch:
         os.replace(tmp, path)
 
     # Asks the AI about all meetings and keeps the question and answer; returns {'messages': the conversation}.
-    # Raises ValueError when no AI model is chosen, SummaryError when the AI fails.
+    # The AI searches by meaning and by words; an answer given while the meaning search was down carries
+    # 'meaning': '<state>' so the page can say so. Raises ValueError when no AI model is chosen, SummaryError
+    # when the AI fails.
     def ask(self, question: str) -> dict:
         ready = self._ai_ready() if self._ai_ready is not None else self._complete is not None
         if not ready or self._complete is None:
@@ -509,13 +520,18 @@ class MeetingSearch:
         def unavailable() -> bool:
             return any(state in ('off', 'loading', 'no_ollama', 'no_model') for state in states)
 
+        def word_hits_for(text: str) -> list:
+            return self.store.search(text, limit=meeting_ask.WORD_HITS)
+
         answer = meeting_ask.ask(question, self.ask_history(), self.store.list(), self.store.load, hits_for,
-                                 self._complete, self._parse or json.loads, unavailable)
+                                 self._complete, self._parse or json.loads, unavailable, word_hits_for)
         now = time.strftime('%Y-%m-%dT%H:%M:%S')
+        reply = {'role': 'assistant', 'text': answer['reply'], 'at': now, 'refs': answer['refs']}
+        down = next((state for state in states if state in ('off', 'loading', 'no_ollama', 'no_model')), None)
+        if down:
+            reply['meaning'] = down
         with self._ask_lock:                              # read again: another question may have been saved meanwhile
-            history = self.ask_history() + [{'role': 'user', 'text': str(question).strip(), 'at': now},
-                                            {'role': 'assistant', 'text': answer['reply'], 'at': now,
-                                             'refs': answer['refs']}]
+            history = self.ask_history() + [{'role': 'user', 'text': str(question).strip(), 'at': now}, reply]
             self._ask_save(history)
         return {'messages': history}
 
