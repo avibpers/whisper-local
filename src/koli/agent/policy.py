@@ -86,9 +86,26 @@ def level(ops: List[dict], folders: Folders, mismatch: str = '') -> tuple:
             reasons.extend(system_reasons(op))
         elif op.get('op') == 'ui':
             reasons.extend(ui_reasons(op))
+        elif op.get('op') == 'drive':
+            reasons.extend(drive_reasons(op, folders))
     if mismatch:
         reasons.append(f"may not be what you asked: {mismatch}")
     return (PASSWORD if reasons else RUN), reasons
+
+
+# Why one Google Drive step needs your password ([] when it may just run).
+# A share link opens the file to anyone who has the link, so it always asks;
+# an upload or a download asks when the file on this PC is outside your folders.
+def drive_reasons(op: dict, folders: Folders) -> List[str]:
+    name = op.get('name') or op.get('file_id') or 'a file'
+    action = op.get('action')
+    if action == 'share':
+        return [f"shares “{name}” on Drive with anyone who has the link"]
+    if action == 'upload' and op.get('source') and not folders.own(op['source']):
+        return [f"uploads “{name}” from outside your folders to Drive"]
+    if action == 'download' and op.get('target_dir') and not folders.own(op['target_dir']):
+        return [f"downloads “{name}” to a folder outside yours ({op['target_dir']})"]
+    return []
 
 
 # Why one system command needs your password ([] when it may just run).
@@ -192,4 +209,4 @@ def ui_reasons(op: dict) -> List[str]:
 # Whether the reviewer must look: anything that changes files, and every
 # system command and step in another app (its rating decides the level).
 def changes_anything(ops: List[dict]) -> bool:
-    return any(op.get('op') in CHANGES or op.get('op') in ('system', 'ui') for op in ops)
+    return any(op.get('op') in CHANGES or op.get('op') in ('system', 'ui', 'drive') for op in ops)

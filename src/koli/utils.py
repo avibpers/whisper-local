@@ -43,6 +43,17 @@ def normalize_spoken(text: str) -> str:
     import re
     return re.sub(r'[^\w\s]', '', (text or '').lower()).strip()
 
+
+# Text read from other apps (UI Automation counts UTF-16 units) can start or
+# end with half of an emoji. Such a string can't be encoded as UTF-8, so
+# OpenAI's request and Whisper's tokenizer both fail on it. A pair that is
+# still whole becomes its real character again; a lone half is dropped.
+def drop_lone_surrogates(text: str) -> str:
+    if not text:
+        return text or ''
+    return text.encode('utf-16', 'surrogatepass').decode('utf-16', 'ignore')
+
+
 def is_installed_package():
     # Check if running from an installed package
     return 'site-packages' in __file__

@@ -403,6 +403,41 @@ class PolicyTests(AgentTestCase):
         ops = [{'op': 'move', 'source': str(self.downloads / 'a'), 'target_dir': str(self.pictures), 'weight': 1}]
         self.assertEqual(policy.level(ops, self.folders()), (policy.RUN, []))
 
+    # A share link always asks; upload and download ask only outside your folders.
+    def test_drive_share_and_outside_transfers_need_the_password(self):
+        from koli.agent import policy
+        share = [{'op': 'drive', 'action': 'share', 'file_id': 'f1', 'name': 'plan.pdf'}]
+        level, reasons = policy.level(share, self.folders())
+        self.assertEqual(level, policy.PASSWORD)
+        self.assertIn('plan.pdf', reasons[0])
+        self.assertTrue(policy.changes_anything(share))
+        own_upload = [{'op': 'drive', 'action': 'upload', 'source': str(self.downloads / 'a.txt'), 'name': 'a.txt'}]
+        self.assertEqual(policy.level(own_upload, self.folders()), (policy.RUN, []))
+        far_upload = [{'op': 'drive', 'action': 'upload', 'source': str(self.home / 'AppData' / 'key.txt'),
+                       'name': 'key.txt'}]
+        self.assertEqual(policy.level(far_upload, self.folders())[0], policy.PASSWORD)
+        own_download = [{'op': 'drive', 'action': 'download', 'file_id': 'f1', 'name': 'x',
+                         'target_dir': str(self.downloads)}]
+        self.assertEqual(policy.level(own_download, self.folders()), (policy.RUN, []))
+        far_download = [{'op': 'drive', 'action': 'download', 'file_id': 'f1', 'name': 'x',
+                         'target_dir': str(self.home / 'AppData' / 'Startup')}]
+        self.assertEqual(policy.level(far_download, self.folders())[0], policy.PASSWORD)
+
+    # A refusal from agent-desktop is never retried with real mouse and keys.
+    def test_policy_denied_is_not_retried_headed(self):
+        from koli.agent.desktop import _needs_headed_fallback
+        denied = {'ok': False, 'error': {'code': 'POLICY_DENIED', 'message': 'not supported here'}}
+        self.assertFalse(_needs_headed_fallback(denied))
+        unsupported = {'ok': False, 'error': {'code': 'ACTION_NOT_SUPPORTED', 'message': ''}}
+        self.assertTrue(_needs_headed_fallback(unsupported))
+
+    # Drive names become plain file names: no drive, folders or reserved characters.
+    def test_drive_download_names_are_safe(self):
+        from koli.agent.koli_tools import _safe_file_name
+        self.assertEqual(_safe_file_name('C:evil.txt', 'id1'), 'C_evil.txt')
+        self.assertEqual(_safe_file_name('a/b\\c?.pdf', 'id1'), 'a_b_c_.pdf')
+        self.assertEqual(_safe_file_name('...', 'id1'), 'id1')
+
     def test_delete_many_outside_and_mismatch_need_the_password(self):
         from koli.agent import policy
         delete = [{'op': 'delete', 'source': str(self.downloads / 'a'), 'weight': 1}]

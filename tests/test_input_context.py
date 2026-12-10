@@ -139,6 +139,32 @@ class InputContextTests(unittest.TestCase):
         self.assertEqual(sm._input_context, 'Talking about JumboMail\nnext line')
         self.assertEqual(sm.whisper_engine.initial_prompt, 'Talking about JumboMail next line')
 
+    # UI Automation can cut an emoji in half; that half made OpenAI's request
+    # and Whisper's tokenizer fail (2026-12-10), losing the dictation.
+    def test_half_an_emoji_from_the_box_is_dropped(self):
+        from koli.state_manager import StateManager
+        from koli.utils import drop_lone_surrogates
+
+        self.assertEqual(drop_lone_surrogates('\ud83d hi'), ' hi')
+        self.assertEqual(drop_lone_surrogates('ok \U0001F600'), 'ok \U0001F600')
+        self.assertEqual(drop_lone_surrogates('\ud83d\ude00'), '\U0001F600')
+
+        sm = StateManager.__new__(StateManager)
+        sm.logger = MagicMock()
+        sm.app_rules = MagicMock()
+        sm.app_rules.match_for_foreground.return_value = {}
+        sm.profile_layer = None
+        sm.config_manager = MagicMock()
+        sm.config_manager.get_whisper_config.return_value = {
+            'initial_prompt': '', 'language': 'auto', 'task': 'transcribe',
+            'prompt_from_input': True, 'prompt_from_selection': False,
+        }
+        sm.whisper_engine = MagicMock()
+        with patch('koli.platform.input_watch.read_text_before_cursor', return_value='\ude00 thanks'):
+            sm._apply_recording_context()
+        sm.whisper_engine.initial_prompt.encode('utf-8')   # raised before the fix
+        self.assertEqual(sm.whisper_engine.initial_prompt, 'thanks')
+
 
 if __name__ == '__main__':
     unittest.main()

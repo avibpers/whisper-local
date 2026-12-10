@@ -575,4 +575,5 @@ def probe_focused() -> dict:
 # Text immediately before the cursor in the focused editable field (never
 # password or read-only controls), or '' when unavailable.
 def read_text_before_cursor(max_chars: int = 300) -> str:
-    return _thread_probe().text_before_cursor(max_chars)
+    from ...utils import drop_lone_surrogates   # the slice may cut an emoji in half
+    return drop_lone_surrogates(_thread_probe().text_before_cursor(max_chars))

@@ -35,7 +35,7 @@ from .delayed_send import count_words, wait_seconds, window_identity
 from .system_tray import SystemTray
 from .config_manager import ConfigManager
 from .audio_feedback import AudioFeedback
-from .utils import OptionalComponent, get_user_app_data_path
+from .utils import OptionalComponent, drop_lone_surrogates, get_user_app_data_path
 from .voice_activity_detection import VadEvent, VadManager
 from .voice_commands import VoiceCommandManager
 from .profiles import ProfileManager, ProfileLayer
@@ -1437,7 +1437,8 @@ class StateManager:
                 prompt_parts.append(sel)
                 self.logger.info(f"Selection seed applied ({len(sel)} chars)")
 
-        combined_prompt = ' '.join(prompt_parts).strip()
+        # Half an emoji from another app's text would fail both OpenAI and Whisper.
+        combined_prompt = drop_lone_surrogates(' '.join(prompt_parts).strip())
         try:
             self.whisper_engine.initial_prompt = combined_prompt or None
             self.whisper_engine.language = None if language == 'auto' else language
@@ -1448,7 +1449,7 @@ class StateManager:
     def _grab_input_context(self, max_chars: int = 300) -> str:
         try:
             from .platform import input_watch
-            return (input_watch.read_text_before_cursor(max_chars) or '').strip()
+            return drop_lone_surrogates(input_watch.read_text_before_cursor(max_chars) or '').strip()
         except Exception as e:
             self.logger.debug(f"Input context grab failed: {e}")
             return ''

@@ -110,15 +110,25 @@ def drive_upload(local_path: str, folder: str = '') -> dict:
 
 
 # Downloads a Drive file by ID into `target_dir`, returning the saved local path.
+# A Drive file's name as a plain Windows file name: no folder parts, no drive
+# ("C:x"), none of <>:"/\\|?* or control characters, no trailing dot or space.
+def _safe_file_name(name: str, fallback: str) -> str:
+    import re
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip().rstrip('. ')
+    return cleaned if cleaned.strip('_') else (re.sub(r'[^\w.-]', '_', fallback) or 'drive-file')
+
+
 def drive_download(file_id: str, target_dir: str) -> str:
     _require_drive()
     from ..drive import api
     meta = api.info(file_id)
-    name = str(meta.get('name') or file_id).replace('/', '_').replace('\\', '_')
+    name = _safe_file_name(str(meta.get('name') or ''), file_id)
     mime = str(meta.get('mimeType') or '')
     if mime in api.EXPORT_AS and '.' not in name:
         name += '.csv' if api.EXPORT_AS[mime] == 'text/csv' else '.txt'
     dest = Path(target_dir) / name
+    if dest.resolve().parent != Path(target_dir).resolve():
+        raise ValueError(f"Won't save “{name}” outside {target_dir}")
     # Never overwrite an existing file.
     if dest.exists():
         stem, suffix = dest.stem, dest.suffix

@@ -378,7 +378,11 @@ def _needs_headed_fallback(envelope: dict) -> bool:
     error = error_of(envelope)
     code = str(error.get('code') or '').upper()
     msg = str(error.get('message') or '').lower()
-    if code in ('ACTION_NOT_SUPPORTED', 'NOT_ACTIONABLE', 'ELEMENT_NOT_ACTIONABLE', 'POLICY_DENIED'):
+    # POLICY_DENIED is deliberately not here: a refusal is never retried
+    # with real mouse and keyboard input.
+    if code == 'POLICY_DENIED':
+        return False
+    if code in ('ACTION_NOT_SUPPORTED', 'NOT_ACTIONABLE', 'ELEMENT_NOT_ACTIONABLE'):
         return True
     return any(hint in msg for hint in (
         'not actionable', 'not available', 'not supported', 'requires --headed', 'zero-sized',
