@@ -1412,6 +1412,32 @@ class AppStepsTests(AgentTestCase):
         self.assertEqual(self.apps.done, [('click', 'Spotify', 'Daily Mix 6')])
         self.assertIn('left for after a new look', self.rounds_seen[1]['content'])
 
+    # A request finished by the step-by-step loop is the "explore" speed.
+    def test_an_app_request_reports_the_explore_speed(self):
+        runner = self.stepper([{'steps': [('click', 'Daily Mix 6', {'risk': 'read'})]},
+                               {'steps': [('click', 'Play Daily Mix 6', {'risk': 'read'})], 'final': 'Playing'}])
+        runner.handle('Play Daily Mix 6 on Spotify.')
+        self.assertEqual(self.events[-1]['speed'], 'explore')
+        self.assertEqual(runner.speed, 'explore')
+
+    # Waiting for your password or click is your time: it never counts as `act`.
+    def test_an_approval_wait_is_not_act_time(self):
+        from unittest import mock
+        from koli.agent.runner import RAN
+        from koli.agent.stopwatch import Stopwatch
+        now = [0.0]
+        runner = self.stepper([{'steps': [('click', 'Send feedback', {'risk': 'read'})], 'final': 'Sent'}])
+
+        def approve_after_a_long_wait(lines, reasons, detail=''):
+            now[0] += 30.0
+            return True
+        runner._approved = approve_after_a_long_wait
+        with mock.patch('koli.agent.runner.Stopwatch', lambda: Stopwatch(clock=lambda: now[0])):
+            self.assertEqual(runner.handle('send feedback in spotify'), RAN)
+        self.assertEqual(self.apps.done, [('click', 'Spotify', 'Send feedback')])
+        self.assertEqual(runner.watch.seconds['act'], 0.0)
+        self.assertEqual(runner.watch.line('explore'), 'AI action timing: explore · total 30.0s')
+
     def test_a_risky_step_waits_for_the_password(self):
         from koli.agent.runner import CANCELLED
         runner = self.stepper([{'steps': [('click', 'Send feedback', {'risk': 'read'})]}],

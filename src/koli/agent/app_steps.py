@@ -81,8 +81,7 @@ class AppSteps:
         self.trail: List[str] = []          # "Click “Daily Mix 6” in Spotify: done", for the next round
         recipe = self.memory.recipe(app, sentence)
         if recipe:
-            with self.watch.stage('act'):
-                ended = self._replay(recipe)
+            ended = self._replay(recipe)
             if ended is not None:
                 return ended
             logger.info("AI action: the remembered steps didn't all happen; looking at the app")
@@ -129,8 +128,7 @@ class AppSteps:
                     return self._end(RAN, step['done'])
                 return self._end(FAILED, step['stuck'] or 'The AI gave no step', learned=bool(step['stuck']))
             before = len(self.ops)
-            with self.watch.stage('act'):
-                ran_all = self._round(view, step)
+            ran_all = self._round(view, step)
             if ran_all == CANCELLED:
                 return self._end(CANCELLED, '', told=True)
             if ran_all and step['final']:
@@ -296,7 +294,10 @@ class AppSteps:
             return CANCELLED
         self.say('working', doing or line, lines=[line])
         headed = bool(getattr(self.backend, 'headed_enabled', lambda: False)())
-        status, detail = desktop.perform(op, self.backend.desktop, headed=headed)
+        # Only the machine's work counts as 'act': waiting for your password or
+        # click (above) is your time, not Koli's.
+        with self.watch.stage('act'):
+            status, detail = desktop.perform(op, self.backend.desktop, headed=headed)
         entry = {'op': 'ui', 'status': status, 'detail': detail, 'undo': None}
         if status == 'done':
             entry['undo'] = actions._ui_undo(op)
