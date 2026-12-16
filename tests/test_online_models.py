@@ -347,6 +347,26 @@ class EngineTests(_Isolated):
         self.assertEqual(self._run(fake, language='ru'), 'Привет')
         self.assertEqual(told, ['ru'])
 
+    def test_gemini_transcription_model_is_heard_again_by_a_model_that_reads(self):
+        from koli.online_stt import engine as online
+        self.engine = online.OnlineEngine('gemini/gemini-3.5-transcribe', lambda: self.local, feature='dictation')
+        self.local.allowed_languages = ['he', 'en']
+        asked = []
+
+        def fake(key, model, wav, language='', prompt='', timeout=0, speaks=()):
+            asked.append((model, language, speaks))
+            text = 'בודك את זה.' if model == 'gemini-3.5-transcribe' else 'בודק את זה.'
+            return text, {'language': '', 'segments': [], 'audio_tokens': 0, 'tokens_in': 0,
+                          'tokens_out': 0, 'billed_seconds': 1.0}
+
+        with mock.patch.dict('koli.online_stt.engine.TRANSPORTS', {'gemini': fake}), \
+                mock.patch('koli.llm.providers.Gemini.key', lambda self: 'k', create=True):
+            text = self.engine.transcribe_audio(self.audio, chat_language='he')
+        self.assertEqual(text, 'בודק את זה.')
+        self.assertEqual(asked, [('gemini-3.5-transcribe', '', ('he', 'en')), ('gemini-3.8-flash', '', ('he', 'en'))])
+        # The second call is counted under the model that made it.
+        self.assertIn('gemini/gemini-3.8-flash', ledger.session()['by_feature']['dictation'])
+
     def test_quick_checks_stay_local(self):
         with mock.patch.dict('koli.online_stt.engine.TRANSPORTS', {'openai': None}):
             self.assertEqual(self.engine.transcribe_audio(self.audio, quiet=True), 'local text')

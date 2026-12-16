@@ -24,6 +24,17 @@ def _json_mode(model: str) -> bool:
     return 'transcribe' not in model
 
 
+# The model that hears a clip again when the transcription model's answer
+# isn't in your languages: asked the same again it answers the same, while
+# this one reads the instruction ("בודק את זה" where the transcription model
+# wrote "בודك", replayed 2026-12-16). None when `model` reads it itself.
+RETRY_MODEL = 'gemini-3.8-flash'
+
+
+def retry_model(model: str):
+    return None if _json_mode(model) else RETRY_MODEL
+
+
 def transcribe(key: str, model: str, wav: bytes, language: str = '', prompt: str = '',
                timeout: float = 60, speaks: tuple = ()) -> tuple:
     json_mode = _json_mode(model)
@@ -36,7 +47,8 @@ def transcribe(key: str, model: str, wav: bytes, language: str = '', prompt: str
         # language made English come back in Hebrew letters. So: neutral.
         names = ' or '.join(language_name(code) for code in speaks)
         instruction += (f" The speaker speaks {names}, sometimes both in one sentence. Write each word in "
-                        "the alphabet of the language it was spoken in; never transliterate.")
+                        "the alphabet of the language it was spoken in; never transliterate. Never write "
+                        "any other language or alphabet.")
     if prompt:
         instruction += f" Words and names that may come up, spelled this way: {prompt[:800]}"
     config = {'temperature': 0, **({'responseMimeType': 'application/json'} if json_mode else {})}

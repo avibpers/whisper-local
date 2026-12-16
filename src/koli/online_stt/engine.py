@@ -111,10 +111,15 @@ class OnlineEngine:
         yours = [] if forced else [str(c) for c in (getattr(local, 'allowed_languages', None) or [])]
         why = outside_languages(text, info.get('language') or '', yours)
         if why:
-            told = chat_language if chat_language in yours else yours[0]
-            logger.info(f"Online answer isn't in your languages ({why}): asked again in {told}")
+            # Gemini's transcription model answers the same when asked again:
+            # a model that reads the instruction hears it, told your languages.
+            # Others are told the chat's language or your first one.
+            model = gemini.retry_model(self.model) if self.provider_id == 'gemini' else None
+            told = '' if model else (chat_language if chat_language in yours else yours[0])
+            logger.info(f"Online answer isn't in your languages ({why}): asked again "
+                        + (f"with {model}" if model else f"in {told}"))
             try:
-                text, info, elapsed, cost = self._ask(local, audio, told, prompt)
+                text, info, elapsed, cost = self._ask(local, audio, told, prompt, model=model)
             except Exception as e:
                 return self._fall_back(local, audio, language, use_prompt, e, chat_language)
             why = outside_languages(text, info.get('language') or '', yours)
@@ -136,24 +141,26 @@ class OnlineEngine:
 
     # One call to the provider in `language` ('' = not told), written to the
     # usage ledger and the console: (text, info, seconds taken, cost).
-    def _ask(self, local, audio: np.ndarray, language: str, prompt: str) -> tuple:
+    def _ask(self, local, audio: np.ndarray, language: str, prompt: str, model: Optional[str] = None) -> tuple:
+        model = model or self.model
+        spec = f"{self.provider_id}/{model}"
         seconds = len(audio) / RATE
         started = time.monotonic()
         text, info = TRANSPORTS[self.provider_id](
-            PROVIDERS[self.provider_id].key(), self.model, to_wav(audio), language=language,
+            PROVIDERS[self.provider_id].key(), model, to_wav(audio), language=language,
             prompt=prompt, timeout=max(self.timeout, seconds),
             speaks=tuple(getattr(local, 'allowed_languages', None) or ()))
         elapsed = time.monotonic() - started
-        rec = ledger.record(self.feature, self.spec, seconds=info.get('billed_seconds') or seconds,
+        rec = ledger.record(self.feature, spec, seconds=info.get('billed_seconds') or seconds,
                             tokens_in=info['tokens_in'], tokens_out=info['tokens_out'],
                             audio_tokens=info['audio_tokens'])
         cost = rec.get('cost')
         # The console shows the words, like local Whisper; app.log only when
         # logging.log_transcriptions allows (whisper_engine.py does the same).
-        print(f"   ✓ {self.spec} transcribed in {elapsed:.1f} s" + (f" · ${cost:.4f}" if cost is not None else ''))
+        print(f"   ✓ {spec} transcribed in {elapsed:.1f} s" + (f" · ${cost:.4f}" if cost is not None else ''))
         if text:
             print(f"   ✓ Transcribed: '{text}'")
-        logger.info(f"Online {self.feature}: {self.spec} in {elapsed:.2f}s, {seconds:.1f} s audio, "
+        logger.info(f"Online {self.feature}: {spec} in {elapsed:.2f}s, {seconds:.1f} s audio, "
                     f"{info['audio_tokens']} audio + {info['tokens_in']} text → {info['tokens_out']} tokens, "
                     f"cost {cost if cost is not None else 'unknown'}")
         return text, info, elapsed, cost

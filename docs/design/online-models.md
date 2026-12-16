@@ -106,7 +106,11 @@ Only your languages: with "Languages I speak" set and Language on
 Auto-detect, an answer written in a script none of them uses (Hindi for
 he/en), or that the provider says is another language, is asked once more,
 told the chat's language or your first one; still outside them, nothing is
-written (`online_stt/audio.py` `outside_languages`). The local listening model
+written (`online_stt/audio.py` `outside_languages`). Gemini's transcription model
+(gemini-3.5-transcribe) doesn't read the text instruction at all, so your
+languages go in its `audioTranscriptionConfig.languageCodes`; asked again it
+answers the same, so its retry goes to `gemini-3.8-flash`, which reads the
+instruction. The local listening model
 can't take over here: it is often English-only. An online second model's
 answer outside your languages goes to the local main model instead.
 
