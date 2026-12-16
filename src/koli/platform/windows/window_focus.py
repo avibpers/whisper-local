@@ -126,6 +126,15 @@ def _is_app_window(hwnd, every_desktop: bool = False) -> bool:
     return not cloaked.value or (every_desktop and not _on_current_desktop(hwnd))
 
 
+# A window's class name ('' when Windows can't say).
+def _class_of(hwnd) -> str:
+    name = ctypes.create_unicode_buffer(256)
+    try:
+        return name.value if _user32.GetClassNameW(hwnd, name, 256) else ''
+    except Exception:
+        return ''
+
+
 # Every app window as (hwnd, exe, title), the most recently used first.
 def _app_windows(every_desktop: bool = False) -> list:
     found = []
@@ -435,7 +444,8 @@ def desktops() -> tuple:
 
 
 # Every app window of every desktop, the most recently used first, as
-# {'hwnd', 'exe', 'title', 'desktop' (1-based, None when unknown), 'minimized', 'front'}.
+# {'hwnd', 'exe', 'title', 'desktop' (1-based, None when unknown), 'minimized', 'front',
+# 'class' (the window class: a command line's is known whatever hosts it)}.
 # Koli's own windows are left out.
 def windows() -> list:
     try:
@@ -457,7 +467,8 @@ def windows() -> list:
             except Exception:
                 desktop = None
         found.append({'hwnd': int(hwnd), 'exe': exe, 'title': title, 'desktop': desktop,
-                      'minimized': bool(_user32.IsIconic(hwnd)), 'front': hwnd == front})
+                      'minimized': bool(_user32.IsIconic(hwnd)), 'front': hwnd == front,
+                      'class': _class_of(hwnd)})
     return found
 
 

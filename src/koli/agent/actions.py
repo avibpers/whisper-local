@@ -763,7 +763,7 @@ class Recorder:
         if found is None:
             raise ActionError(reason[:1].upper() + reason[1:])
         self._target = {'name': name, 'hwnd': found['hwnd'], 'title': found['title'], 'exe': found['exe'],
-                        'score': found['score']}
+                        'score': found['score'], 'window_class': found.get('class') or ''}
         self.ops.append({'op': 'window', **self._target})
 
     # `which`: a desktop's number (1 is the first), 'next' or 'previous';
@@ -803,8 +803,15 @@ class Recorder:
         from .policy import own_words
         window, exe = self._write_target('write there')
         own = bool(self._target) and own_words(text, self.sentence, self._target['name'])
-        self.ops.append({'op': 'paste', 'text': text[:MAX_TEXT], 'app': exe, 'window': window, 'own_words': own,
-                         'named_window': bool(self._target)})
+        op = {'op': 'paste', 'text': text[:MAX_TEXT], 'app': exe, 'window': window, 'own_words': own,
+              'named_window': bool(self._target)}
+        self.ops.append(self._with_class(op))
+
+    # The target window's class (a console's is known even under another exe).
+    def _with_class(self, op: dict) -> dict:
+        if self._target and self._target.get('window_class'):
+            op['window_class'] = self._target['window_class']
+        return op
 
     # Presses Enter in the target window. Free only when what it sends is
     # your words alone: the one text written there since the last Enter, by
@@ -822,14 +829,16 @@ class Recorder:
             if op['op'] in ('paste', 'ui', 'run_command'):
                 since.append(op)
         last = self.ops[-1] if self.ops else {}
+        # One free Enter per request: a second one asks.
         own = (len(since) == 1 and since[0] is last and last.get('window') == window
-               and bool(last.get('own_words')))
+               and bool(last.get('own_words'))
+               and not any(op['op'] == 'send' and op.get('own_words') for op in self.ops))
         op = {'op': 'send', 'window': window, 'app': exe, 'own_words': own}
         if last.get('op') == 'paste' and last.get('window') == window:
             op['text'] = last['text']     # what this Enter sends, shown on the bubble whole
         if own and self._target and self._target['score'] < SCORE_MAIN_OR_APP:
             op.update(own_words=False, ask_reason=WEAK_WINDOW)
-        self.ops.append(op)
+        self.ops.append(self._with_class(op))
 
     # ── Other apps (agent/desktop.py) ──
     # Looking runs for real and only reads: which apps are open, which

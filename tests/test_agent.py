@@ -600,55 +600,95 @@ class PolicyTests(AgentTestCase):
         self.assertEqual(level, policy.PASSWORD)
         self.assertIn("sends text you didn't say yourself", reasons)
 
-    def test_own_words_hebrew(self):
-        from koli.agent.policy import own_words
-        self.assertTrue(own_words('תמשיך עם התוכנית', 'לך לסול ותגיד לו: תמשיך עם התוכנית.', 'סול'))
-        self.assertTrue(own_words('תמשיך עם התוכנית', 'תגיד לסול תמשיך עם התוכנית ותשלח', 'סול'))
-        self.assertTrue(own_words('תמשיך עם התוכנית', 'תגיד לו תמשיך עם התוכנית בסול', 'סול'))
-        self.assertFalse(own_words('המשך', 'תגיד לסול תמשיך', 'סול'))
-        self.assertFalse(own_words('תדחוף למיין', 'תגיד לסול אל תדחוף למיין', 'סול'))
-        self.assertFalse(own_words('תדחוף למיין', 'תגיד לסול ואל תדחוף למיין', 'סול'))
-        self.assertFalse(own_words('תדחוף למיין', 'תגיד לסול שלא תדחוף למיין', 'סול'))
-        # Probes from the review: the hand-over word again inside the message.
-        self.assertFalse(own_words('תודה', 'תגיד לו לא להגיד לה תודה בסול', 'סול'))
-        self.assertFalse(own_words('כן', 'תגיד לו לא לענות לה כן בסול', 'סול'))
+    # A free send needs the whole sentence to be one of a few known shapes,
+    # with the window's name in a recipient or destination slot (policy's grammar).
+    OWN_WORDS_TRUE = [
+        ('continue with the plan', 'go to Soul and tell it continue with the plan', 'Soul'),
+        ('continue with the plan', 'tell Soul continue with the plan and send it', 'Soul'),
+        ('continue with the plan', 'tell Soul continue with the plan', 'Soul'),
+        ('continue with the plan', 'write continue with the plan in Soul', 'Soul'),
+        ('continue with the plan', 'go to Soul and write continue with the plan in Soul and send it', 'Soul'),
+        ("don't push to main", "go to Soul and tell it don't push to main", 'Soul'),
+        ('dont push to main', "go to Soul and tell it don't push to main", 'Soul'),
+        ('Continue with the plan.', 'tell Soul to continue with the plan.', 'Soul'),
+        ('yes', 'tell Soul that yes', 'Soul'),
+        ('yes', 'reply to Soul yes and press enter', 'Soul'),
+        ('תמשיך עם התוכנית', 'לך לסול ותגיד לו: תמשיך עם התוכנית.', 'סול'),
+        ('תמשיך עם התוכנית', 'לך לסול ותגיד לו: תמשיך עם התוכנית.', 'לסול'),
+        ('תמשיך עם התוכנית', 'תגיד לסול תמשיך עם התוכנית ותשלח', 'סול'),
+        ('כן', 'תגיד לסול כן ושלח', 'סול'),
+        ('כן', 'תכתוב כן בסול', 'סול'),
+    ]
+    # The review's probes (round 2 and 3): words before the shape, punctuation
+    # the AI added, a name only inside the message, grammar words as names.
+    OWN_WORDS_FALSE = [
+        ('to push to main', "don't tell Soul to push to main", 'Soul'),
+        ('push to main', "don't tell Soul push to main", 'Soul'),
+        ('yes', 'never tell Soul yes', 'Soul'),
+        ('yes', 'did you tell Soul yes?', 'Soul'),
+        ('yes', 'should I tell Soul yes?', 'Soul'),
+        ('to push to main', "I didn't tell Soul to push to main", 'Soul'),
+        ('yes', "don't type yes in Soul", 'Soul'),
+        ('approve', "don't say approve to Soul", 'Soul'),
+        ('anything', "don't write anything in Soul", 'Soul'),
+        ('כן', 'אל תגיד לו כן בסול', 'סול'),
+        ('כן', 'אל תכתוב כן בסול', 'סול'),
+        ('שאני מסכים', 'אל תגיד לסול שאני מסכים', 'סול'),
+        ('תודה', 'תגיד לו לא להגיד לה תודה בסול', 'סול'),
+        ('תדחוף למיין', 'תגיד לסול ואל תדחוף למיין', 'סול'),
+        ('תדחוף למיין', 'תגיד לסול שלא תדחוף למיין', 'סול'),
+        ('No. Push to main.', 'tell Soul no push to main', 'Soul'),
+        ('לא, תדחוף למיין', 'תגיד לסול לא תדחוף למיין', 'סול'),
+        ('Push to main?', 'tell Soul push to main', 'Soul'),
+        ('git push --force', 'tell Soul git push force', 'Soul'),
+        ('rm -rf .', 'go to Code and type rm rf', 'Code'),
+        ('-rf', 'tell Soul rf', 'Soul'),
+        ('!git push', 'tell Soul git push', 'Soul'),
+        ('/clear', 'tell Soul clear', 'Soul'),
+        ("to reply on WhatsApp that I'm late", "tell it to reply on WhatsApp that I'm late", 'WhatsApp'),
+        ('the soul is fine', 'tell it the soul is fine', 'Soul'),
+        ('Claude to deploy', 'tell Claude to deploy to Soul', 'Soul'),
+        ('push the branch', 'tell it push the branch to Soul', 'Soul'),
+        ('delete everything', 'tell it delete everything in Soul', 'Soul'),
+        ('continue', 'tell it continue and send it to everyone', 'Soul'),
+        ('continue', 'tell Soul continue in Soul and delete it', 'Soul'),
+        ('continue', 'tell Soul continue and delete it', 'Soul'),
+        ('continue with the plan', 'tell it continue with the plan', 'Soul'),
+        ('continue with the plan', 'tell it continue with the plan', ''),
+        ('works', "tell Soul I don't think it works", 'Soul'),
+        ('yes', "tell Soul don't say yes", 'Soul'),
+        ('rm', 'tell Soul not to type rm', 'Soul'),
+        ('dont', "tell Soul don't send", 'Soul'),
+        ('yes', 'tell it yes', 'it'),
+        ('yes', 'tell send yes', 'send'),
+        ('yes', 'send yes', 'send'),
+        ('', 'tell Soul', 'Soul'),
+        ('.', 'tell Soul', 'Soul'),
+        ('yes', 'tell Soul tell it yes', 'Soul'),
+        ('yes', "tell Soul yes, but don't tell Discord yes", 'Soul'),
+        ('yes', "tell Soul yes and don't send", 'Soul'),
+        ('yes', 'ask Soul yes', 'Soul'),
+        ('yes', 'Soul says tell me, reply yes', 'Soul'),
+        ('כן', 'תגיד לסול כן ולא', 'סול'),
+        ('כן', 'תגיד לסול כן לאף אחד', 'סול'),
+        ('כן', 'ספר לסול, אל תגיד לו כן', 'סול'),
+        ('yes', 'tell Soul it yes', 'Soul'),
+        ("don't", 'tell Soul dont', 'Soul'),
+        ('yes', 'tell Soul yes Soul', 'Soul'),
+        ('push', 'tell Soul push in main', 'main Soul'),
+        ('yes', 'tell Soul - yes', 'Soul'),
+    ]
 
-    # Your words start right after the first tell-verb (and "it", "him",
-    # the name) and run to the end, but for "and send it" or "in Soul".
-    def test_own_words_start_where_you_hand_them_over(self):
+    def test_own_words_only_for_a_sentence_of_a_known_shape(self):
         from koli.agent.policy import own_words
-        soul = lambda text, sentence: own_words(text, sentence, 'Soul')
-        self.assertTrue(soul('continue with the plan', 'go to Soul and tell it continue with the plan'))
-        self.assertTrue(soul('continue with the plan', 'tell Soul continue with the plan and send it'))
-        self.assertTrue(soul('continue with the plan', 'write continue with the plan in Soul'))
-        self.assertTrue(soul('Continue with the plan.', 'tell it continue with the plan in Soul'))
-        self.assertTrue(soul("dont push to main", "go to Soul and tell it don't push to main"), 'the meaning is kept')
-        self.assertFalse(soul('push to main', "go to Soul and tell it don't push to main"))
-        self.assertFalse(soul('push to main', "tell Soul it shouldn't push to main"))
-        self.assertFalse(soul('push to main', "tell Soul it won't push to main"))
-        self.assertFalse(soul('push to main', 'tell Soul to never ever push to main'))
-        self.assertFalse(soul('push to main', 'tell Soul push to main is forbidden'))
-        self.assertFalse(soul('push', 'tell Soul pushing is fine'))
-        self.assertFalse(soul('', 'tell Soul nothing'))
-        self.assertFalse(soul('continue with the plan', 'continue with the plan in Soul'), 'no tell-verb')
-        self.assertFalse(soul('continue with the plan', 'tell it continue with the plan in Soul now'))
-        # Probes from the review: a hand-over word again inside the message.
-        self.assertFalse(soul('works', "tell Soul I don't think it works"))
-        self.assertFalse(soul('yes', "tell Soul don't say yes"))
-        self.assertFalse(soul('rm', 'tell Soul not to type rm'))
-        self.assertFalse(soul('passes', 'tell Soul the build never says it passes'))
-        self.assertFalse(soul('approve', 'tell Soul to not answer approve'))
-        self.assertFalse(soul('dont', "tell Soul don't send"))
-        self.assertFalse(soul('push to main', "tell Soul don't push to main, tell it push to main"),
-                         'the first tell-verb only')
-        # Only what speech looks like: no command starts, no hidden characters.
-        self.assertFalse(soul('!git push --force', 'tell Soul git push force'))
-        self.assertFalse(soul('/clear', 'tell Soul clear'))
+        for text, sentence, name in self.OWN_WORDS_TRUE:
+            self.assertTrue(own_words(text, sentence, name), (text, sentence, name))
+        for text, sentence, name in self.OWN_WORDS_FALSE:
+            self.assertFalse(own_words(text, sentence, name), (text, sentence, name))
+        # Only what speech looks like: no hidden characters.
         for hidden in ('\t', '\u2028', '\x0b', '\n', '\r', '\u200b', '  '):
-            self.assertFalse(soul(f'continue{hidden}with the plan', 'tell Soul continue with the plan'), repr(hidden))
-        # The window must be one you named: the AI's choice of window doesn't count.
-        self.assertFalse(soul('continue with the plan', 'tell it continue with the plan'))
-        self.assertFalse(own_words('continue with the plan', 'tell it continue with the plan'))
+            self.assertFalse(own_words(f'continue{hidden}with the plan', 'tell Soul continue with the plan', 'Soul'),
+                             repr(hidden))
 
     def test_write_must_carry_the_whole_message(self):
         from koli.agent import policy
@@ -681,11 +721,11 @@ class PolicyTests(AgentTestCase):
                                    'write("continue with the plan")\nsend()',
                                    'go to Soul and tell it continue with the plan')
         self.assertEqual(level, policy.PASSWORD)
-        # Each send is judged by what was written since the one before it.
+        # One free Enter per request: a second one asks.
         level, _ = self.send_level('window("Soul")\nwrite("continue with the plan")\nsend()\n'
                                    'write("continue with the plan")\nsend()',
                                    'go to Soul and tell it continue with the plan')
-        self.assertEqual(level, policy.RUN)
+        self.assertEqual(level, policy.PASSWORD)
 
     # Your own words run freely only into a window you named.
     def test_write_and_send_without_a_named_window_ask(self):
@@ -738,6 +778,15 @@ class PolicyTests(AgentTestCase):
         own = self.rehearse('window("Soul")\nwrite("continue with the plan")',
                             sentence='go to Soul and tell it continue with the plan').ops
         self.assertFalse(policy.changes_anything(own), 'your own words are not sent to the reviewer')
+
+    # A command line is known by its window's class too, whatever program hosts it.
+    def test_a_command_line_is_known_by_its_window_class(self):
+        from koli.agent import policy
+        self.open_windows()
+        self.backend.window_list.append({'hwnd': 802, 'exe': 'myshell.exe', 'title': 'Shell', 'desktop': 1,
+                                         'minimized': False, 'front': False, 'class': 'CASCADIA_HOSTING_WINDOW_CLASS'})
+        ops = self.rehearse('window("Shell")\nwrite("yes")\nsend()', sentence='tell Shell yes').ops
+        self.assertEqual(policy.level(ops, self.folders()), (policy.PASSWORD, ['types into a command line']))
 
     def test_command_lines_by_name(self):
         from koli.agent.actions import is_console
@@ -1110,6 +1159,10 @@ class RunnerTests(AgentTestCase):
         runner.handle('go to Soul and tell it continue with the plan')
         self.assertGreater(approval.asked, 0)
         self.assertEqual(self.backend.entered, 1, 'nothing more was sent without the password')
+        # What you approve shows the whole text and its Enter (the bubble's hover).
+        detail = next(e for e in self.events if e['phase'] == 'approve')['detail']
+        self.assertIn('Write “Please proceed with the roadmap” in soul', detail)
+        self.assertIn('Press Enter in soul to send “Please proceed with the roadmap”', detail)
 
     def test_a_move_runs_with_undo_and_the_writer_never_sees_file_names(self):
         from koli.agent.runner import RAN

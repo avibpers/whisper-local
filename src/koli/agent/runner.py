@@ -331,8 +331,12 @@ class AgentRunner:
         if level == policy.PASSWORD:
             logger.info(f"AI action needs approval: {'; '.join(reasons)}")
             # The exact commands are on the bubble (on hover) for you to read.
+            # Every text written in a window and every Enter is shown whole
+            # too: the password approves exactly what goes out.
+            shown = [op for op in ops if any(op is c for c in commands) or op['op'] == 'send'
+                     or (op['op'] == 'paste' and 'own_words' in op)]
             detail = '\n'.join(op['command'] if op['op'] == 'system' else actions.ui_line(op) if op['op'] == 'ui'
-                               else actions.describe([op])[0] for op in commands)
+                               else actions.describe([op])[0] for op in shown)
             if not self._approved(lines, reasons, detail=detail):
                 return CANCELLED
         self._say('working', 'Working…', lines=lines)
