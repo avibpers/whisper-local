@@ -814,11 +814,13 @@ def _perform_clipboard(op: dict, call) -> tuple:
 def _unchecked_real_name(op: dict, control: dict) -> Optional[str]:
     if op.get('seen') is not False:
         return None
-    from .policy import ui_dangers
+    from .policy import NOT_HARMLESS_LABELS, ui_dangers
     planned, real = str(op.get('name') or ''), str(control.get('name') or '')
     if ' '.join(real.lower().split()) == ' '.join(planned.lower().split()):
         return None
-    return real if ui_dangers(real) or not op.get('risk') else None
+    # A real name that leaves, unsubscribes or archives wasn't what was rated either.
+    risky = ui_dangers(real) or any(label.search(real) for label in NOT_HARMLESS_LABELS)
+    return real if risky or not op.get('risk') else None
 
 
 # Runs one recorded step ({'op': 'ui', 'action', 'app', 'name', 'role', 'ref',

@@ -444,7 +444,9 @@ def ui_reasons(op: dict) -> List[str]:
         return [f"{what}: {', '.join(found)}"]
     risk = op.get('risk')
     if op.get('live'):
-        return [f"{what}: the AI rated it risky"] if risk == 'danger' else []
+        # A recipe's value on the danger list, or typed into a command line,
+        # carries its own reason (`danger_reason`); else the AI rated it.
+        return [f"{what}: {op.get('danger_reason') or 'the AI rated it risky'}"] if risk == 'danger' else []
     # A switch, or a field whose old text Koli kept, can be put back: like a
     # move in your folders, it runs with Undo even when it changes something.
     undoable = op.get('action') == 'toggle' \
@@ -490,10 +492,17 @@ NOT_HARMLESS_LABELS = [re.compile(p, re.IGNORECASE) for p in (
 # and whose name, option, drop target and what lies under it carry no danger
 # word. A control planned unseen is judged by its real name only when it runs,
 # and one with no name can't be judged by it: never harmless here.
-def harmless(op: dict) -> bool:
+# `sentence`: what you said. A press (click, expand, collapse) is harmless only
+# on a control your request names a word of, and an address only on a site you
+# named whose query words are all yours: a page or a plan can't slip a
+# button or an address carrying data past the reviewer. No sentence: neither.
+PRESSES = ('click', 'expand', 'collapse')
+
+
+def harmless(op: dict, sentence: str = '') -> bool:
     kind = op.get('op')
     if kind == 'open':
-        return str(op.get('url') or '').lower().startswith('https://')
+        return _named_address(str(op.get('url') or ''), sentence)
     if kind in ('open_app', 'desktop'):
         return True
     if kind == 'window':
@@ -504,8 +513,152 @@ def harmless(op: dict) -> bool:
         words = f"{op.get('name', '')} {op.get('option', '')} {op.get('to_name', '')} {op.get('under', '')}"
         return (op.get('seen') is True and bool(str(op.get('name') or '').strip())
                 and op.get('action') in HARMLESS_UI and not ui_dangers(words)
-                and not any(label.search(words) for label in NOT_HARMLESS_LABELS))
+                and not any(label.search(words) for label in NOT_HARMLESS_LABELS)
+                and (op.get('action') not in PRESSES or _shares_a_word(op.get('name') or '', sentence)))
     return False
+
+
+# Hebrew one-letter prefixes stripped once when words are compared ("לסול").
+WORD_PREFIXES = 'והבלש'
+
+# ── Requests that only go somewhere ──
+
+# Words that ask only to bring a window, a desktop or an address up: the
+# grammar's openers, then "show me the next desktop" and its Hebrew ("עבור
+# לשולחן העבודה הבא"). "and", "it" and "close" are left out on purpose: they
+# start another part of the request; so is "אל", which also means "don't".
+ROUTING_WORDS = (frozenset({w for opener in EN_OPENERS for w in opener}) | HE_OPENERS
+                 | frozenset({'show', 'me', 'the', 'a', 'my', 'please', 'window', 'app', 'desktop', 'virtual',
+                              'number', 'next', 'previous', 'one', 'two', 'three', 'four', 'five', 'six', 'seven',
+                              'eight', 'nine', 'ten', 'first', 'second', 'third', 'fourth', 'fifth',
+                              'תביא', 'הבא', 'הקודם', 'שולחן', 'עבודה', 'מספר', 'בבקשה', 'תראה', 'לי', 'את',
+                              'חלון', 'אחד', 'אחת', 'שתיים', 'שניים', 'שתים', 'שלוש', 'ארבע', 'חמש'}))
+
+# Words that join another part to a request or turn it around ("and email it",
+# "don't write"): a value read into a recipe's blank never holds one
+# (app_memory.values_from_pattern). Whole words, as spoken text is compared
+# after normalize_spoken ("don't" → "dont"); Hebrew ones whole too, since a
+# ו- prefix alone is on too many plain words.
+JOINING_WORDS = frozenset({'and', 'then', 'but', 'also', 'plus', 'dont', 'not', 'never',
+                           'וגם', 'ואז', 'אבל', 'אל', 'לא'})
+
+# The number words of ROUTING_WORDS and their numbers, so "desktop two" can be
+# checked against the desktop a call goes to.
+NUMBER_WORDS = {'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6, 'seven': 7, 'eight': 8,
+                'nine': 9, 'ten': 10, 'first': 1, 'second': 2, 'third': 3, 'fourth': 4, 'fifth': 5,
+                'אחד': 1, 'אחת': 1, 'שתיים': 2, 'שניים': 2, 'שתים': 2, 'שלוש': 3, 'ארבע': 4, 'חמש': 5}
+
+
+# A spoken word and the word under its Hebrew prefix ("לשולחן" → "שולחן").
+def _with_prefix_cut(word: str) -> set:
+    return {word, word[1:]} if len(word) > 1 and word[0] in WORD_PREFIXES else {word}
+
+
+# Whether every number said (a digit, or a number word when a desktop call
+# goes to a number) is the number of a desktop call. Numbers that are part of
+# a named window or address ("Notepad 2") don't count. No desktop call: True.
+def _numbers_said_match_desktops(calls: List[dict], said: List[set], named: set) -> bool:
+    desktops = [call.get('which') for call in calls if call.get('do') == 'desktop']
+    if not desktops:
+        return True
+    numbered = {int(str(which).strip()) for which in desktops
+                if not isinstance(which, bool) and str(which).strip().isdecimal()}
+    for forms in said:
+        if forms & named:
+            continue
+        for form in forms:
+            if form.isdecimal():
+                number = int(form)
+            elif numbered and form in NUMBER_WORDS:
+                number = NUMBER_WORDS[form]
+            else:
+                continue
+            if number not in numbered:
+                return False
+    return True
+
+
+# Whether reflex calls that only bring things up (window, desktop, open)
+# cover the whole sentence: every word said is a routing word, a number, or
+# a word of a window or address the calls name, and every named window's
+# words were said. "go to Soul and close it" with only window("Soul") is
+# more than the calls do: False, and the writer takes it. A number said
+# must be the desktop a call goes to ("desktop 2" answered with desktop 3 is
+# False too).
+def routing_only(calls: List[dict], sentence: str) -> bool:
+    from ..utils import normalize_spoken
+    said = [_with_prefix_cut(word) for word in normalize_spoken(sentence).split()]
+    said_forms = set().union(*said) if said else set()
+    named = set()
+    for call in calls:
+        if call.get('do') == 'window':
+            words = normalize_spoken(str(call.get('name') or '')).split()
+            if not words or not set(words) <= said_forms:
+                return False
+            named |= set(words)
+        elif call.get('do') == 'open':
+            named |= set(re.findall(r'\w+', str(call.get('url') or '').lower()))
+        elif call.get('do') != 'desktop':
+            return False
+    if not _numbers_said_match_desktops(calls, said, named):
+        return False
+    return bool(said) and all(forms & (ROUTING_WORDS | named) or any(form.isdigit() for form in forms)
+                              for forms in said)
+MIN_SHARED_WORD = 3            # letters
+# Words every sentence has, so they never make a control "named": the function
+# words of app_steps' NOT_A_SITE_NAME and _COMMON (kept here, as app_steps
+# imports this module) and a few more. Words that name a control ("open",
+# "search", "new", "tab") are left out on purpose: "press Open" names it.
+STOP_WORDS = {
+    'the', 'and', 'for', 'with', 'from', 'into', 'this', 'that', 'please', 'you', 'all', 'now', 'can', 'its',
+    'your', 'my', 'our', 'ok', 'okay', 'yes', 'no', 'not', 'are', 'was', 'will', 'just', 'then', 'them', 'they',
+    'there', 'here', 'what', 'some', 'out', 'too', 'also',
+    'את', 'של', 'עם', 'על', 'לי', 'אל', 'זה', 'זו', 'גם', 'או', 'כל', 'הכל', 'אני', 'אתה', 'שלי', 'שלך',
+    'בבקשה', 'עכשיו', 'כן', 'לא', 'אם',
+}
+
+
+# A text's words of MIN_SHARED_WORD letters or more, each also without one
+# Hebrew prefix; a word that is a stop word, with its prefix or without, is dropped.
+def _word_forms(text: str) -> set:
+    from ..utils import normalize_spoken
+    forms = set()
+    for word in normalize_spoken(text or '').split():
+        word_forms = {word}
+        if len(word) > 1 and word[0] in WORD_PREFIXES:
+            word_forms.add(word[1:])
+        if not word_forms & STOP_WORDS:
+            forms |= word_forms
+    return {form for form in forms if len(form) >= MIN_SHARED_WORD}
+
+
+# Whether a control's name and the request share a word ("Play" in "press play").
+def _shares_a_word(name: str, sentence: str) -> bool:
+    return bool(_word_forms(name) & _word_forms(sentence))
+
+
+# Whether an address is one you asked for: https, its site named in what you
+# said (app_steps.site_named), shaped as the loop's own addresses must be
+# (app_steps.address_shape_allowed: usual port and subdomains, no fragment, a
+# short path without "%"), and every word of every query value and of every
+# query key left blank ("?SECRET") yours ("weather tel aviv" in "search google
+# for weather tel aviv").
+def _named_address(url: str, sentence: str) -> bool:
+    import urllib.parse
+    from ..utils import normalize_spoken
+    from .app_steps import address_shape_allowed, site_named     # here: app_steps imports this module
+    from .planner import web_address
+    clean = web_address(url) if url.lower().startswith('https://') else None
+    if not clean or not site_named(clean, sentence) or not address_shape_allowed(clean):
+        return False
+    parts = urllib.parse.urlsplit(clean)
+    try:
+        pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    except ValueError:
+        return False
+    texts = [value if value else key for key, value in pairs]
+    said = set(normalize_spoken(sentence).split())
+    return all(word in said for text in texts for word in normalize_spoken(text).split())
 
 
 # What a plan acts on, as one key: two runs with the same fingerprint would

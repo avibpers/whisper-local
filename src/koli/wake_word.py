@@ -1281,6 +1281,10 @@ class WakeListener:
         self._retry_left = True
         self.logger.info("Wake word heard")
         try:
+            self.sm.prepare_agent()
+        except Exception as e:
+            self.logger.debug(f"Wake word: the AI couldn't get ready ({e})")
+        try:
             self._play_sound()
         except Exception:
             pass

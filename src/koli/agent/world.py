@@ -5,6 +5,7 @@
 
 import logging
 import re
+import threading
 import time
 from typing import Callable, List, Optional
 
@@ -16,6 +17,18 @@ logger = logging.getLogger(__name__)
 # windows takes milliseconds, so there is no background thread: it is read
 # on demand, and at the wake word.
 STALE_S = 2.0
+
+# A picture taken at the wake word (`prepare`) is used by the first read even
+# when it is older than STALE_S, if it is younger than this: the request
+# follows the wake word within seconds, and the writer should not wait for a
+# listing that was just made. Then it is read again in the background.
+PREPARED_S = 15.0
+
+
+# Runs `work` on a daemon thread, so a read in the background never holds the
+# program up.
+def _spawn_daemon(work: Callable[[], None]) -> None:
+    threading.Thread(target=work, daemon=True, name='world-refresh').start()
 
 
 # A name or title as words: no punctuation, one space between words ("Foo & Bar"
@@ -40,13 +53,17 @@ class World:
                  list_desktops: Callable[[], tuple] = lambda: (1, 1),
                  probe: Callable[[], dict] = lambda: {},
                  clock: Callable[[], float] = time.monotonic,
-                 names_of: Optional[Callable[[str, str], list]] = None):
+                 names_of: Optional[Callable[[str, str], list]] = None,
+                 spawn: Callable[[Callable[[], None]], None] = _spawn_daemon):
         self._list_windows = list_windows
         self._list_desktops = list_desktops
         self._probe = probe
         self._clock = clock
         self._names_of = names_of
+        self._spawn = spawn
         self._picture: Optional[dict] = None
+        self._prepared: Optional[dict] = None    # the picture `prepare` took, until its first read
+        self._prepared_lock = threading.Lock()
 
     # ── The picture ──
 
@@ -72,9 +89,27 @@ class World:
         self._picture = {'windows': windows, 'desktop': current, 'desktops': count,
                          'text_field': text_field, 'at': self._clock()}
 
-    # The picture, read again first when it is older than STALE_S.
+    # Reads the picture ahead of a request (the wake word was heard) and keeps
+    # it for the first read, which then takes it without waiting.
+    def prepare(self) -> None:
+        self.refresh()
+        with self._prepared_lock:
+            self._prepared = self._picture
+
+    # True once for the picture `prepare` took, while it is under PREPARED_S old.
+    def _take_prepared(self) -> bool:
+        with self._prepared_lock:
+            prepared, self._prepared = self._prepared, None
+        return prepared is not None and prepared is self._picture and self._clock() - prepared['at'] <= PREPARED_S
+
+    # The picture, read again first when it is older than STALE_S. The first
+    # read after `prepare` uses the prepared picture as it is and reads the
+    # windows again in the background.
     def snapshot(self) -> dict:
-        if self._picture is None or self._clock() - self._picture['at'] > STALE_S:
+        if self._take_prepared():
+            if self._clock() - self._picture['at'] > STALE_S:
+                self._spawn(self.refresh)
+        elif self._picture is None or self._clock() - self._picture['at'] > STALE_S:
             self.refresh()
         picture = self._picture
         return {**picture, 'windows': [dict(window) for window in picture['windows']]}

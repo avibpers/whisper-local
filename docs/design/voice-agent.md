@@ -69,22 +69,60 @@ timing line of the log (`agent/stopwatch.py`):
   run with no AI call. When it
   no longer fits (its window is gone, nothing to do) it is forgotten and the
   writer takes the request; nothing was done.
+- **Reflex, by the small model**: a short request ("go to Soul and tell it
+  continue") goes first to a small model on this PC (`agent/reflex.py`). It is
+  **on by default** (`ai.reflex.model: ollama/gemma4:e4b`); to turn it off,
+  empty Settings › AI › AI actions › "Quick actions with" (`ai.reflex.model:
+  ''`). Warm, it answers in about 0.3–0.6 s; a cold model can take up to the
+  2 s limit (`ai.reflex.timeout`) and then the writer takes the request, which
+  is why the wake word loads it ahead (below). It is asked only for a sentence
+  of at most 25 words that names an open window (a word of its program or
+  title), a desktop, an address to open, or has the exact shape of one of your
+  recipes (`reflex.worth_asking`); anything else goes straight to the writer.
+  It answers a few calls (`window`, `desktop`, `write`, `send`, `open`,
+  `recipe`), turned into a script of Koli's own actions and run with no writer
+  and no reviewer. Unsure, slow, an unreadable answer, a window that isn't
+  listed, anything the reviewer would look at or the password guards: nothing
+  runs and the writer takes the request. Its text is only the words you said.
+  Calls that only bring something up (`window`, `desktop`, `open`, no `write`
+  or `send`) settle the request only when every word of it is a routing word
+  (go, to, switch, bring up, open, show, desktop, next, a number, the, please,
+  and their Hebrew: לך, עבור, פתח, שולחן העבודה, הבא...) or a word of the
+  window or address named, and the window's name was said
+  (`policy.routing_only`): "go to Soul and close it" answered with only
+  `window("Soul")` goes to the writer, and so does "switch to desktop 2"
+  answered with `desktop(3)`: a number said must be the desktop a call goes to.
 - **Plan**: the writer's one script, with the open windows' titles, run as a
   batch, then the plan's own check (a window in front, a text in an app).
 - **Explore**: step by step in an app (`agent/app_steps.py`), only when the
   plan hands an app over, a step in an app didn't happen, or the check failed
   and nothing was written, sent or changed.
 
+**Ready at the wake word.** When "Hey Koli" is heard (not on the command
+hotkey: there the sentence is already spoken) `AgentRunner.prepare()` starts a
+daemon thread that reads the windows (`World.prepare()`) and loads the reflex
+model without waiting (`llm.warm` with the reflex call's own options, so
+Ollama keeps one loaded copy; a model already loaded answers in milliseconds).
+The request's first read of the windows takes that picture even when it is
+older than 2 s, if it is under 15 s old (`world.PREPARED_S`), and reads them
+again in the background. Nothing happens while a request runs, with no reflex
+model set no model is touched, and a failure is logged and never reaches the
+wake word.
+
 **What the reviewer rates.** The policy code rates these alone
-(`policy.harmless`), so a plan made only of them needs no reviewer: an
-`https://` address opened, an app started, a window brought up (not a command
-line), a desktop, your own words written into the window you named and their
-Enter (`own_words`), and a named control seen in the rehearsal whose action is a
-click, focus, hover, scroll, expand, collapse, wait or a window move, with no
-danger word in its name, option, drop target or what lies under it (rated
-"read"). A control planned unseen, typing, a key press, a point, closing an
-app, every system command and every file change are reviewed as before. The
-reviewer is shown the harmless steps as "checked" and rates the others.
+(`policy.harmless(op, sentence)`), so a plan made only of them needs no
+reviewer: an `https://` address whose site your request names and whose
+query words are all yours, an app started, a window brought up (not a
+command line), a desktop, your own words written into the window you named
+and their Enter (`own_words`), and a named control seen in the rehearsal
+with no danger word (nor a word like unsubscribe, archive, leave:
+`NOT_HARMLESS_LABELS`) in its name, option, drop target or what lies under
+it, whose action is a focus, hover, scroll, wait or window move, or a
+click, expand or collapse on a control your request names a word of (rated
+"read"). Anything else, an address or a press your request didn't name
+included, is reviewed as before. The reviewer is shown the harmless steps
+as "checked" and rates the others. A control planned unseen whose real name
+differs is not pressed when that name is on either list.
 
 **Rated once.** A request is stored after a run where every step was done and
 confirmed, the check held, the reviewer agreed (or wasn't needed), no
@@ -436,6 +474,44 @@ from the steps so far what did. A run with any step at a point is no recipe
 (points of one picture mean nothing on the next): the next "draw a house" looks
 again.
 
+**Skills.** How an app works ("a new tab is ctrl+t") is written once in a
+short Markdown file (`agent/skills/*.md`, yours in `<data>/agent/skills/`;
+`agent/skills.py`) and given to the writer and the step loop whenever the
+request names that app, so neither researches it again.
+
+**Recipes with a blank.** When a run that worked typed or chose something the
+sentence itself says, the memory also keeps it with a blank: "write hello
+world in notepad" is kept as `write {1} in notepad` with the step "write
+`{1}` in Text editor" (`app_memory.with_slots`). A step's text or option of
+three characters or more, a whole-word part of the sentence, becomes a blank;
+a control's name never does, and a run where a fixed step holds a word of a
+blank (search "Dana", then click "Dana Cohen") makes no recipe: that click
+depends on the value. A blank always sits between fixed words: "type good
+night" or "good night in notepad" makes no recipe, since nothing would end the
+value when it is read back. Only a run that did the whole request from the start
+becomes one (no plan's steps before the loop, no app a script opened; the
+entry is marked `whole_request`), since a replay would leave those steps out.
+The small model is shown these ("3: notepad · write {1} in notepad", the 10
+newest worked ones of at most 80 characters, one per pattern) and may answer
+`{"do": "recipe", "id": 3}` as its only call: it only picks the recipe. The
+values are read off the sentence, which must have the pattern's exact shape
+(`app_memory.values_from_pattern`: the fixed words all there, in place,
+nothing before or after, only one way to split the blanks, and no value
+holding one of the pattern's own words or a joining or negating word such as
+"and", "then", "don't", "never", "וגם" or "לא", listed in
+`policy.JOINING_WORDS`), or the writer takes the request: "don't write
+shopping list in notepad", "write X in notepad and email it to Dana", "send hi
+to Avi" and "send good morning to Avi and to Dana" for `send {1} to Dana`
+don't fit. The steps then replay with your words in the blanks, no model call
+after the first, each through the same gate as a step of the loop (the
+window in front, the danger list, your password; text you said that is on the
+danger list, or typed into a command line, asks too, with that reason, and the
+recipe keeps its own risk for the next value). The bubble says "Doing it the
+way that worked last time…" only once the first step happened. A replay that does not complete goes to the writer
+only when nothing was typed or clicked yet; after a change it stops and says
+it couldn't finish, never redoing it (as for a plan). A replay that worked is
+remembered like any run.
+
 **Windows.** Koli works in one window of the app for the whole request: the
 focused one, else the one on top (`desktop._main_window`), chosen before the
 first look, so the controls and the picture always come from the same window
@@ -535,7 +611,9 @@ commands appear among the voice commands as "AI script".
 - `agent/desktop.py`: other apps through agent-desktop (finding the program,
   matching app names, finding controls, a step for real, seeing an app).
 - `agent/app_steps.py`: the step-by-step loop in an app.
-- `agent/app_memory.py`: what worked in each app, and replaying it.
+- `agent/app_memory.py`: what worked in each app, replaying it, and recipes with a blank.
+- `agent/reflex.py`: the small model's calls for a short request, with recipes.
+- `agent/skills.py` and `agent/skills/`: how each app works, written once.
 - `agent/known.py`: requests rated once, run again with no AI call.
 - `llm/images.py`: pictures in a request, for every provider.
 - `platform/*/files.py`: Recycle Bin (`SHFileOperationW` on Windows), Start-menu

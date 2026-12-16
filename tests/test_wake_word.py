@@ -172,6 +172,11 @@ class FakeStateManager:
         self.meetings = None
         self.mic = 'Jabra'
         self.audio_recorder = FakeRecorder()
+        self.agent_prepared = 0
+
+    # The AI gets ready (windows, small model) when the wake word is heard.
+    def prepare_agent(self):
+        self.agent_prepared += 1
 
     def is_idle(self):
         return self.idle
@@ -918,6 +923,12 @@ class PersonalWakeWordTests(ListenerTestCase):
         self.make_personal(self.mine)
         lines = self.printed(lambda: (self.say(4, 2, seconds=0.6), self.quiet(0.8)))
         self.assertTrue(any('koli' in l and 'woke' in l and '1.00' in l for l in lines), lines)
+
+    def test_the_ai_gets_ready_when_the_wake_word_is_heard(self):
+        self.make_personal(self.mine)
+        self.say(4, 2, seconds=0.6)
+        self.quiet(0.8)
+        self.assertEqual(self.sm.agent_prepared, 1)
 
     def test_the_console_shows_a_try_that_almost_sounded_like_you(self):
         almost = np.array([0.40, 0.9165, 0.0], dtype=np.float32)    # 0.40 against 0.45

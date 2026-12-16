@@ -1257,6 +1257,262 @@ class TestWorld(unittest.TestCase):
         self.assertTrue(picture['text_field'])
 
 
+class TestSkills(unittest.TestCase):
+    """Skills: short Markdown files saying how an app works (agent/skills.py)."""
+
+    def folder(self, files: dict) -> str:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__('shutil').rmtree(directory, ignore_errors=True))
+        for name, text in files.items():
+            with open(os.path.join(directory, name), 'w', encoding='utf-8') as handle:
+                handle.write(text)
+        return directory
+
+    CHROME = '---\nname: Chrome\napps: [chrome, msedge]\ntitles: [sketch]\n---\nOpen an address with open().\n'
+
+    def test_a_file_is_read_into_a_skill(self):
+        from src.koli.agent import skills
+        found = skills.load(shipped=self.folder({'chrome.md': self.CHROME}), own=self.folder({}))
+        self.assertEqual(len(found), 1)
+        self.assertEqual((found[0].name, found[0].apps, found[0].titles), ('Chrome', ['chrome', 'msedge'], ['sketch']))
+        self.assertEqual(found[0].text, 'Open an address with open().')
+
+    def test_your_own_file_replaces_the_shipped_one_of_the_same_name(self):
+        from src.koli.agent import skills
+        own = '---\nname: Chrome\napps: [chrome]\n---\nMine.\n'
+        found = skills.load(shipped=self.folder({'chrome.md': self.CHROME, 'orca.md': '---\nname: Orca\napps: [orca]\n---\nX\n'}),
+                            own=self.folder({'chrome.md': own}))
+        self.assertEqual({skill.name: skill.text for skill in found}, {'Chrome': 'Mine.', 'Orca': 'X'})
+
+    def test_a_long_file_is_cut_to_the_line_limit_with_a_warning(self):
+        from src.koli.agent import skills
+        body = '\n'.join(f'line {n}' for n in range(60))
+        folder = self.folder({'long.md': f'---\nname: Long\napps: [long]\n---\n{body}\n'})
+        with self.assertLogs('src.koli.agent.skills', level='WARNING'):
+            found = skills.load(shipped=folder, own=self.folder({}))
+        self.assertEqual(len(found[0].text.splitlines()), skills.MAX_LINES)
+        self.assertEqual(skills.MAX_LINES, 40)
+
+    def test_a_file_with_broken_yaml_is_skipped_with_a_warning(self):
+        from src.koli.agent import skills
+        folder = self.folder({'bad.md': '---\nname: [oops\napps: {\n---\ntext\n', 'nohead.md': 'no header at all',
+                              'chrome.md': self.CHROME})
+        with self.assertLogs('src.koli.agent.skills', level='WARNING') as logged:
+            found = skills.load(shipped=folder, own=self.folder({}))
+        self.assertEqual([skill.name for skill in found], ['Chrome'])
+        self.assertEqual(len(logged.records), 2)
+
+    def test_the_shipped_files_load_and_fit(self):
+        from src.koli.agent import skills
+        found = {skill.name: skill for skill in skills.load(own=self.folder({}))}
+        self.assertEqual(set(found), {'Chrome', 'File Explorer', 'Orca'})
+        self.assertEqual(found['Chrome'].apps, ['chrome', 'msedge', 'brave'])
+        self.assertEqual(found['File Explorer'].apps, ['explorer'])
+        self.assertEqual(found['Orca'].apps, ['orca'])
+
+    def test_a_request_gets_the_skill_of_the_app_it_names(self):
+        from src.koli.agent import skills
+        found = skills.load(shipped=self.folder({'chrome.md': self.CHROME}), own=self.folder({}))
+        text = skills.for_request(found, 'open sketch in chrome', '', [])
+        self.assertTrue(text.startswith('## Chrome\n'))
+        self.assertIn('Open an address with open().', text)
+
+    def test_an_app_in_front_or_picked_by_name_brings_its_skill(self):
+        from src.koli.agent import skills
+        found = skills.load(shipped=self.folder({'chrome.md': self.CHROME}), own=self.folder({}))
+        self.assertIn('## Chrome', skills.for_request(found, 'press play', 'chrome.exe', []))
+        self.assertIn('## Chrome', skills.for_request(found, 'press play', '', ['msedge']))
+        self.assertIn('## Chrome', skills.for_request(found, 'press play', 'soul.exe', ['Sketch - Brave']))
+
+    def test_no_skilled_app_gives_nothing(self):
+        from src.koli.agent import skills
+        found = skills.load(shipped=self.folder({'chrome.md': self.CHROME}), own=self.folder({}))
+        self.assertEqual(skills.for_request(found, 'what time is it', 'soul.exe', []), '')
+        self.assertEqual(skills.for_request(found, 'what time is it', '', []), '')
+
+    def test_the_limit_keeps_the_first_skills(self):
+        from src.koli.agent import skills
+        files = {f'a{n}.md': f'---\nname: App{n}\napps: [app{n}]\n---\nText {n}\n' for n in range(5)}
+        found = skills.load(shipped=self.folder(files), own=self.folder({}))
+        text = skills.for_request(found, 'use app0 app1 app2 app3 app4', '', [], limit=3)
+        self.assertEqual(text.count('## '), 3)
+
+    def test_the_runner_hands_skills_to_the_writer(self):
+        from src.koli.agent import skills
+        seen = []
+
+        def complete(feature, messages, json=False, web=False):
+            seen.append(messages)
+            return llm.Result(text='{"understood": false, "reply": "no"}')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = _FakeBackend(tmp)
+            backend.window_list = [{'hwnd': 1, 'exe': 'chrome.exe', 'title': 'Home', 'front': True, 'desktop': 1}]
+            agent = runner.AgentRunner(
+                complete=complete, publish=lambda p: None,
+                approval=Approval(listen=lambda s: None, transcribe=lambda a: ''),
+                backend=backend, journal=Journal(os.path.join(tmp, 'h.jsonl')),
+                skills=skills.load(own=self.folder({})))
+            agent.handle('press play')
+        self.assertIn('How these apps work:', seen[0][1]['content'])
+        self.assertIn('## Chrome', seen[0][1]['content'])
+
+    def test_the_loop_hands_the_app_its_skill(self):
+        from src.koli.agent import app_memory, app_steps, skills
+        seen = []
+
+        def complete(feature, messages, json=False):
+            seen.append(messages[1]['content'])
+            return llm.Result(text='{"steps": [], "done": "ok"}')
+
+        def see(call, app, words=(), picture=True, window=None, surfaces=True, order=None):
+            return {'app': app, 'window': 'w-1', 'controls': [], 'image': None, 'geometry': None, 'hits': []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            loop = app_steps.AppSteps(complete, _FakeBackend(tmp), app_memory.AppMemory(os.path.join(tmp, 'm')),
+                                      say=lambda *a, **k: None, approve=lambda *a: True, cancel=threading.Event(),
+                                      skills=skills.load(own=self.folder({})))
+            with patch.object(desktop, 'see', see), patch.object(desktop, 'displays', lambda call: []), \
+                    patch.object(desktop, '_main_window', lambda *a, **k: None):
+                loop.run('press play', 'chrome')
+        self.assertIn('How this app works:\n## Chrome', seen[0])
+
+    def test_the_step_messages_carry_the_skills(self):
+        view = {'app': 'chrome', 'controls': []}
+        messages = planner.step_messages('press play', view, [], [], 1, 6, skills='## Chrome\nA tip.')
+        self.assertIn('How this app works', messages[1]['content'])
+        self.assertIn('A tip.', messages[1]['content'])
+        plain = planner.step_messages('press play', view, [], [], 1, 6)
+        self.assertNotIn('How this app works', plain[1]['content'])
+
+
+class RecipeSlotTests(unittest.TestCase):
+    TYPE = {'action': 'set_text', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world', 'risk': 'change'}
+
+    def test_the_text_of_a_step_in_the_sentence_becomes_a_blank(self):
+        from src.koli.agent import app_memory
+        slots = app_memory.with_slots('write hello world in notepad', [self.TYPE])
+        self.assertEqual(slots['pattern'], 'write {1} in notepad')
+        self.assertEqual(slots['steps'], [{**self.TYPE, 'text': '{1}'}])
+        self.assertEqual(self.TYPE['text'], 'hello world', 'the original step stays')
+        # Case, a trailing full stop and whole words only.
+        self.assertEqual(app_memory.with_slots('Write Hello World in Notepad.', [self.TYPE])['pattern'],
+                         'Write {1} in Notepad')
+        self.assertIsNone(app_memory.with_slots('write hello worlds in notepad', [self.TYPE]))
+
+    def test_no_blank_without_the_input_in_the_sentence(self):
+        from src.koli.agent import app_memory
+        click = [{'action': 'click', 'name': 'Daily Mix 6', 'role': 'link'},
+                 {'action': 'click', 'name': 'Play Daily Mix 6', 'role': 'button'}]
+        self.assertIsNone(app_memory.with_slots('play daily mix 6 on spotify', click), 'a name is never a slot')
+        self.assertIsNone(app_memory.with_slots('save it in notepad', [self.TYPE]))
+        short = [{**self.TYPE, 'text': 'hi'}]
+        self.assertIsNone(app_memory.with_slots('write hi in notepad', short), 'under 3 characters')
+        self.assertIsNone(app_memory.with_slots('hello world', [self.TYPE]), 'a sentence of only blanks')
+
+    def test_an_option_and_two_blanks_are_numbered_in_the_sentence_order(self):
+        from src.koli.agent import app_memory
+        steps = [{'action': 'select', 'name': 'Font', 'role': 'combobox', 'option': 'Arial'},
+                 {'action': 'set_text', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world'}]
+        slots = app_memory.with_slots('write hello world in notepad with arial font', steps)
+        self.assertEqual(slots['pattern'], 'write {1} in notepad with {2} font')
+        self.assertEqual([step.get('option') or step.get('text') for step in slots['steps']], ['{2}', '{1}'])
+        entry = {'slots': slots}
+        self.assertEqual(app_memory.slot_count(entry), 2)
+        filled = app_memory.fill(entry, ['good night', 'Calibri'])
+        self.assertEqual([step.get('option') or step.get('text') for step in filled], ['Calibri', 'good night'])
+        self.assertEqual(slots['steps'][1]['text'], '{1}', 'the recipe itself is not changed')
+        with self.assertRaises(ValueError):
+            app_memory.fill(entry, ['only one'])
+
+    def test_memory_keeps_the_recipe_and_lists_it(self):
+        from src.koli.agent import app_memory
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = app_memory.AppMemory(os.path.join(tmp, 'agent'))
+            memory.add('Notepad', 'write hello world in notepad', [self.TYPE], worked=True, whole_request=True)
+            memory.add('Notepad', 'write good night in notepad', [{**self.TYPE, 'text': 'good night'}], worked=True,
+                       whole_request=True)
+            memory.add('Notepad', 'write stuck in notepad', [{**self.TYPE, 'text': 'stuck'}], worked=False, stuck='x',
+                       whole_request=True)
+            memory.add('Spotify', 'play daily mix 6 on spotify', [{'action': 'click', 'name': 'Daily Mix 6'}],
+                       worked=True, whole_request=True)
+            self.assertEqual(memory.slotted(), [{'id': 1, 'app': 'Notepad', 'pattern': 'write {1} in notepad'}],
+                             'one per pattern, the newest; none stuck or without a blank')
+            self.assertEqual(memory.slot_entry(1, 'write {1} in notepad', 'Notepad')['said'], 'write good night in notepad')
+            self.assertIsNone(memory.slot_entry(1, 'something else', 'Notepad'))
+            self.assertIsNone(memory.slot_entry(9, 'write {1} in notepad', 'Notepad'))
+            self.assertIsNone(memory.slot_entry(1, 'write {1} in notepad', 'Spotify'), 'another app: the ids shifted')
+            self.assertTrue(memory.recipe('Notepad', 'write hello world in notepad'), 'the exact request still replays')
+
+    # A run that went on from earlier steps (a plan before it, an app it
+    # opened) recorded only its own part: its steps are no recipe with a blank.
+    # Nor is an entry written before the mark existed.
+    def test_only_a_run_of_the_whole_request_becomes_a_recipe_with_a_blank(self):
+        from src.koli.agent import app_memory
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = app_memory.AppMemory(os.path.join(tmp, 'agent'))
+            memory.add('Notepad', 'write hello world in notepad', [self.TYPE], worked=True)
+            self.assertEqual(memory.slotted(), [])
+            self.assertIsNone(memory.slot_entry(0, 'write {1} in notepad', 'Notepad'))
+            self.assertTrue(memory.recipe('Notepad', 'write hello world in notepad'), 'the exact request still replays')
+            entries = memory.entries()
+            entries[0]['slots'] = app_memory.with_slots('write hello world in notepad', [self.TYPE])
+            memory.path.write_text(json.dumps(entries), encoding='utf-8')
+            self.assertEqual(memory.slotted(), [], 'an entry with no mark of a whole run')
+
+    # Search "Dana", then click "Dana Cohen": the click depends on the value,
+    # so `send {1} to {2}` with "Dana Cohen" fixed would message the wrong person.
+    def test_a_fixed_step_that_holds_a_blank_value_makes_no_recipe(self):
+        from src.koli.agent import app_memory
+        steps = [{'action': 'set_text', 'name': 'Search', 'role': 'textfield', 'text': 'Dana'},
+                 {'action': 'click', 'name': 'Dana Cohen', 'role': 'listitem'},
+                 {'action': 'set_text', 'name': 'Message', 'role': 'textfield', 'text': 'good morning'}]
+        self.assertIsNone(app_memory.with_slots('send good morning to Dana', steps))
+        # A fixed text that holds a blank's word counts too.
+        steps = [{'action': 'set_text', 'name': 'Message', 'role': 'textfield', 'text': 'good morning'},
+                 {'action': 'set_text', 'name': 'Subject', 'role': 'textfield', 'text': 'morning note'}]
+        self.assertIsNone(app_memory.with_slots('write good morning in mail', steps))
+
+    # The values come from the sentence matched against the whole pattern: the
+    # fixed words must all be there, in place, with nothing before or after.
+    def test_values_come_from_the_sentence_matching_the_whole_pattern(self):
+        from src.koli.agent import app_memory
+        self.assertEqual(app_memory.values_from_pattern('write {1} in notepad', 'Write Shopping List, in Notepad!'),
+                         ['Shopping List'])
+        self.assertEqual(app_memory.values_from_pattern('write {1} in notepad with {2} font',
+                                                        'write good night in notepad with Calibri font.'),
+                         ['good night', 'Calibri'])
+        self.assertIsNone(app_memory.values_from_pattern('write {1} in notepad with {2}',
+                                                         'write good night in notepad with Calibri.'), 'a blank at the end')
+        for pattern, sentence in (
+                ('write {1} in notepad', "don't write shopping list in notepad"),                 # negation
+                ('write {1} in notepad', 'write shopping list in notepad and email it to Dana'),  # an extra part
+                ('send {1} to Dana in whatsapp', 'send good morning to Avi in whatsapp'),         # another person
+                ('write {1} in notepad', 'write in notepad'),                                     # an empty blank
+                ('send {1} to {2}', 'send go to the shop to Dana'),                                # two ways to split
+                ('write {1} in notepad', ''),
+                # A blank at an edge, or a value holding a joining word or the pattern's own words.
+                ('in notepad write {1}', 'in notepad write milk and email it to Dana'),
+                ('type {1}', 'type good night in Word'),
+                ('{1} in notepad', "don't write hello in notepad"),
+                ('send {1} to Dana', 'send good morning to Avi and to Dana'),
+                ('write {1} in notepad', 'write milk and eggs in notepad'),
+                ('write {1} in notepad', 'write never mind in notepad'),
+                ('write {1} in notepad', 'write אבל in notepad')):
+            self.assertIsNone(app_memory.values_from_pattern(pattern, sentence), sentence)
+
+    # A blank with no fixed word on one side has nothing to end it when the
+    # value is read back, so such a run makes no recipe.
+    def test_a_blank_at_an_edge_of_the_sentence_makes_no_recipe(self):
+        from src.koli.agent import app_memory
+        type_step = lambda text: [{'action': 'set_text', 'name': 'Text editor', 'role': 'textfield', 'text': text}]
+        self.assertIsNone(app_memory.with_slots('type good night', type_step('good night')))
+        self.assertIsNone(app_memory.with_slots('good night in notepad', type_step('good night')))
+        self.assertIsNone(app_memory.with_slots('in notepad write milk', type_step('milk')))
+        self.assertEqual(app_memory.with_slots('write good night in notepad', type_step('good night'))['pattern'],
+                         'write {1} in notepad')
+
+
 def app_steps_module():
     from src.koli.agent import app_steps
     return app_steps

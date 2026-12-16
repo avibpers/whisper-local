@@ -845,16 +845,54 @@ class PolicyTests(AgentTestCase):
             (ui('mouse_click', 'a spot', x=10, y=10), False),
             (ui('click', 'Canvas', under='Delete'), False),
         ]
+        said = 'open sketch, press play or send and scroll the list on the canvas'
         for op, expected in table:
-            self.assertIs(policy.harmless(op), expected, op)
+            self.assertIs(policy.harmless(op, said), expected, op)
         # Labels that remove, leave or cut off something are never a harmless click.
         for label in ('Unsubscribe', 'Archive all', 'Mark all as read', 'Leave group', 'Leave', 'Exit group', 'Block',
                       'Report', 'Clear all', 'Empty', 'Discard', 'Reset', 'Sign out', 'Log out', 'Uninstall',
                       'Disconnect', 'Revoke', 'בטל מינוי', 'עזוב קבוצה', 'צא מהקבוצה', 'חסום', 'דווח', 'נקה הכל',
                       'רוקן', 'מחק הכל', 'התנתק', 'הסר התקנה', 'אפס', 'ארכב הכל'):
-            self.assertFalse(policy.harmless(ui('click', label)), label)
+            self.assertFalse(policy.harmless(ui('click', label), f'press {label}'), label)
         for label in ('Play', 'Open', 'Next', 'מצא', 'הבא'):
-            self.assertTrue(policy.harmless(ui('click', label)), label)
+            self.assertTrue(policy.harmless(ui('click', label), f'press {label}'), label)
+
+    # A press is harmless only on a control the request names; an address only
+    # on a site it names, with query words all yours.
+    def test_harmless_only_for_what_the_request_names(self):
+        from koli.agent import policy
+        click = lambda name: {'op': 'ui', 'action': 'click', 'app': 'Spotify', 'name': name, 'role': 'button',
+                              'ref': 'r', 'seen': True}
+        self.assertTrue(policy.harmless(click('Play'), 'press play in spotify'))
+        self.assertTrue(policy.harmless(click('שלום'), 'תלחץ על לשלום'), 'a Hebrew prefix stripped')
+        self.assertFalse(policy.harmless(click('Continue'), 'go to soul'))
+        self.assertFalse(policy.harmless(click('Play')), 'no sentence: no harmless press')
+        self.assertTrue(policy.harmless(dict(click('Feed'), action='scroll'), 'go to soul'), 'scrolling stays harmless')
+        search = {'op': 'open', 'url': 'https://www.google.com/search?q=weather+tel+aviv'}
+        self.assertTrue(policy.harmless(search, 'search google for weather tel aviv'))
+        self.assertFalse(policy.harmless(search, 'open google'))
+        self.assertFalse(policy.harmless({'op': 'open', 'url': 'https://evil.example/?d=secret'}, 'open sketch'))
+
+    # Words every sentence has never name a control; an address the writer
+    # opens is held to the loop's rules, and a blank query key is a word too.
+    def test_stop_words_and_address_shape_never_make_a_step_harmless(self):
+        from koli.agent import policy
+        click = lambda name: {'op': 'ui', 'action': 'click', 'app': 'Chrome', 'name': name, 'role': 'button',
+                              'ref': 'r', 'seen': True}
+        for name, said in [('Make the account public', 'open the chat'),
+                           ('Enable and save', 'go to soul and wait'),
+                           ('Add you as owner', 'can you open soul'),
+                           ('מחר בבקשה', 'פתח בבקשה')]:
+            self.assertFalse(policy.harmless(click(name), said), name)
+        # "give" is a content word he said: the click is named, as any other.
+        self.assertTrue(policy.harmless(click('Give everyone edit access'), 'open the doc and give it a title'))
+        self.assertTrue(policy.harmless(click('Play'), 'press play in spotify'))
+        said = 'open google and search weather tel aviv'
+        for url in ('https://www.google.com/search?SECRETTOKEN123', 'https://www.google.com/' + 'a' * 41, 'https://www.google.com/%53ECRET',
+                    'https://secrettoken123.google.com/', 'https://www.google.com/#SECRETTOKEN',
+                    'https://www.google.com:8443/?q=weather'):
+            self.assertFalse(policy.harmless({'op': 'open', 'url': url}, said), url)
+        self.assertTrue(policy.harmless({'op': 'open', 'url': 'https://www.google.com/search?q=weather+tel+aviv'}, said))
 
     # A plan's fingerprint: what each step acts on, never the text it writes.
     def test_fingerprint(self):
@@ -2098,6 +2136,31 @@ class RouterTests(AgentTestCase):
         self.assertIn(('click', 'Soul', 'Play'), self.apps.done)
         self.assertNotIn('checking', self.phases())
 
+    # A control the request doesn't name is rated by the reviewer.
+    def test_a_click_the_request_does_not_name_is_reviewed(self):
+        self.open_windows()
+        self.apps.controls['Soul'] = [('button', 'Continue', None)]
+        runner = self.planned('window("Soul")\nui_click(ui("soul", "Continue"))', approval=FakeApproval(answers=[]))
+        runner.handle('go to Soul')
+        self.assertEqual(self.models, ['writer', 'reviewer'])
+
+    # An address the request names runs at once; one it doesn't is reviewed.
+    def test_an_address_the_request_does_not_name_is_reviewed(self):
+        url = 'open("https://www.google.com/search?q=weather+tel+aviv")'
+        self.planned(url).handle('search google for weather tel aviv')
+        self.assertEqual(self.models, ['writer'])
+        self.planned(url).handle('open google')
+        self.assertEqual(self.models, ['writer', 'reviewer'])
+
+    # Found only when it runs, a control really called "Unsubscribe" isn't pressed.
+    def test_an_unseen_control_really_called_unsubscribe_is_skipped(self):
+        from koli.agent import desktop
+        self.apps.controls['Shop'] = [('button', 'Unsubscribe', None)]
+        click = {'op': 'ui', 'action': 'click', 'app': 'Shop', 'name': 'Unsub', 'role': None, 'ref': '',
+                 'seen': False, 'risk': 'read'}
+        self.assertEqual(desktop.perform(dict(click), self.backend.desktop)[0], 'skipped')
+        self.assertNotIn('click', [d[0] for d in self.apps.done])
+
     # A "Send" control is no harmless click: the reviewer rates it, and only it.
     def test_a_control_with_a_danger_word_is_still_reviewed(self):
         self.open_windows()
@@ -2126,6 +2189,24 @@ class RouterTests(AgentTestCase):
         self.assertEqual((self.events[-1]['text'], self.events[-1]['lines']), (first['text'], first['lines']))
         self.assertEqual(self.backend.ran, ['Get-Date', 'Get-Date'])
         self.assertEqual((runner.speed, self.events[-1]['speed']), ('reflex', 'reflex'))
+
+    # A reviewer answer with no "matches" can't vouch for the plan: it runs
+    # by the policy as before, but is never kept as rated once.
+    def test_a_review_without_matches_is_not_kept(self):
+        from koli.agent import planner
+        from koli.agent.runner import RAN
+        self.assertIsNone(planner.parse_review('{"reason": "x"}')[0])
+        self.assertIsNone(planner.parse_review('not json')[0])
+        self.assertIs(planner.parse_review('{"matches": true}')[0], True)
+        self.assertIs(planner.parse_review('{"matches": false}')[0], False)
+        self.file(self.downloads, 'a.jpg')
+        approval = FakeApproval()
+        runner = self.planned("move(find_files('downloads'), 'pictures')", approval=approval,
+                              review={'reason': 'no verdict'})
+        self.assertEqual(runner.handle('move my downloads to pictures'), RAN)
+        self.assertEqual(self.models, ['writer', 'reviewer'])
+        self.assertEqual(approval.asked, 0, 'no password: the gate is the same')
+        self.assertIsNone(self.known().get('move my downloads to pictures'))
 
     # The stored script now does something else: the reviewer rates it again,
     # and the new rating replaces the old one.
@@ -2215,14 +2296,15 @@ class RouterTests(AgentTestCase):
                                                  {'explain': 'Archive all', 'risk': 'danger', 'why': 'archives'}]}
         script = 'window("Soul")\nui_click(ui("soul", "Play"))\nui_toggle(ui("soul", "Archive all"))'
         pressed = lambda: [d for d in self.apps.done if 'Archive all' in d]
-        self.planned(script, review=shifted, approval=FakeApproval(answers=[])).handle('go to Soul and archive all')
+        self.planned(script, review=shifted, approval=FakeApproval(answers=[])).handle(
+            'go to Soul, press play and archive all')
         self.assertEqual(self.models, ['writer', 'reviewer'])
         self.assertIn('approve', self.phases(), 'the switch unrated: the password')
         self.assertEqual(pressed(), [])
         self.planned(script, review=shifted, approval=FakeApproval(answers=[(True, '')])).handle(
-            'go to Soul and archive all')
+            'go to Soul, press play and archive all')
         self.assertEqual(len(pressed()), 1)
-        self.assertIsNone(self.known().get('go to Soul and archive all'), 'never kept')
+        self.assertIsNone(self.known().get('go to Soul, press play and archive all'), 'never kept')
 
     # A text the reviewer judged changed (a page read again): reviewed again.
     def test_a_different_reviewed_text_is_reviewed_again(self):
@@ -2312,6 +2394,520 @@ class RouterTests(AgentTestCase):
         self.assertEqual(len(store.entries()), 2)
 
 
+# ── Reflexes: the small local model turns a short request into calls ────────
+
+class ReflexTests(AgentTestCase):
+    runner, phases = RunnerTests.runner, RunnerTests.phases
+    TELL = [{'do': 'window', 'name': 'Soul'}, {'do': 'write', 'text': 'continue'}, {'do': 'send'}]
+
+    def setUp(self):
+        DesktopTests.setUp(self)
+        self.open_windows()
+        self.backend.window = {'exe': 'soul.exe', 'pid': 9, 'hwnd': 501}
+
+    # The reflex model answers `calls` (a dict, or a FakeResult for an error);
+    # the writer answers `script`. `self.models`: every model call, in order;
+    # `self.reflex_kw`: the keywords the reflex call was made with.
+    def reflexed(self, calls, script="say('the writer')", model='ollama/gemma4:e4b', understood=True,
+                 approval=None):
+        dumps = __import__('json').dumps
+        runner = self.runner(script, approval=approval)
+        self.models, self.reflex_kw = [], {}
+
+        def complete(feature, messages, json=False, **kw):
+            if feature == 'reflex':
+                self.models.append('reflex')
+                self.reflex_kw, self.reflex_sent = kw, messages
+                return calls if isinstance(calls, FakeResult) else FakeResult(dumps({'calls': calls}))
+            if 'check an automated plan' in messages[0]['content']:
+                self.models.append('reviewer')
+                return FakeResult(dumps({'matches': True, 'reason': ''}))
+            self.models.append('writer')
+            return FakeResult(dumps({'understood': understood, 'summary': 's', 'script': script,
+                                     'reply': 'the writer'}))
+        runner.complete = complete
+        runner.reflex_model = lambda: model
+        return runner
+
+    def test_parse(self):
+        from koli.agent import reflex
+        dumps = __import__('json').dumps
+        self.assertEqual(reflex.parse(dumps({'calls': self.TELL})), self.TELL)
+        for text in ('nonsense', '', '{"calls": []}', '[]', dumps({'calls': [{'do': 'click', 'name': 'x'}]}),
+                     dumps({'calls': [{'do': 'window'}]}), dumps({'calls': [{'do': 'write', 'text': ' '}]}),
+                     dumps({'calls': [{'do': 'send'}] * 7}),
+                     dumps({'calls': [{'do': 'open', 'url': 'file:///x'}]}),
+                     dumps({'calls': [{'do': 'desktop', 'which': True}]}),
+                     dumps({'calls': [{'do': 'desktop', 'which': 'left'}]})):
+            self.assertIsNone(reflex.parse(text), text)
+        self.assertEqual(reflex.parse(dumps({'calls': [{'do': 'send'}] * 6})), [{'do': 'send'}] * 6)
+        self.assertEqual(reflex.parse(dumps({'calls': [{'do': 'desktop', 'which': 2}]})),
+                         [{'do': 'desktop', 'which': 2}])
+        recipe = [{'do': 'recipe', 'id': 3}]
+        self.assertEqual(reflex.parse(dumps({'calls': recipe})), recipe)
+        self.assertEqual(reflex.parse(dumps({'calls': [{'do': 'recipe', 'id': 3, 'values': ['x']}]})), recipe,
+                         'values the model adds are dropped: the sentence gives them')
+        for bad in ({'id': '3'}, {'id': True}, {'id': -1}, {}):
+            self.assertIsNone(reflex.parse(dumps({'calls': [{'do': 'recipe', **bad}]})), bad)
+
+    def test_to_script_quotes_every_argument(self):
+        from koli.agent import reflex
+        calls = [{'do': 'window', 'name': "Dave's"}, {'do': 'desktop', 'which': 'next'},
+                 {'do': 'write', 'text': 'a "b"\nc'}, {'do': 'send'}, {'do': 'open', 'url': 'https://x.com/?q=1'}]
+        self.assertEqual(reflex.to_script(calls),
+                         'window("Dave\'s")\ndesktop(\'next\')\nwrite(\'a "b"\\nc\')\nsend()\n'
+                         "open('https://x.com/?q=1')")
+
+    # The prompt holds the window list as data and the three rules.
+    def test_messages(self):
+        from koli.agent import reflex
+        sent = reflex.messages('go to Soul', ['soul · “Soul”'], [])
+        text = sent[0]['content'] + sent[-1]['content']
+        self.assertIn('{"calls": []}', text)
+        self.assertIn('“Soul”', sent[-1]['content'])
+        many = reflex.messages('go', [f'app{n} · “W{n}”' for n in range(50)], [])[-1]['content']
+        self.assertIn('“W19”', many)
+        self.assertNotIn('“W20”', many, 'the most recent windows only: the context is small')
+        self.assertIn('own words', text)
+        self.assertEqual(sent[-1]['role'], 'user')
+        self.assertNotIn('לסול', sent[0]['content'], 'no example whose English window name the Hebrew never says')
+        self.assertIn('exact shape', sent[0]['content'])
+
+    def test_reflex_runs_without_the_writer(self):
+        from koli.agent.runner import RAN
+        runner = self.reflexed(self.TELL)
+        self.assertEqual(runner.handle('go to Soul and tell it continue'), RAN)
+        self.assertEqual(self.models, ['reflex'])
+        self.assertEqual(self.reflex_kw.get('fallbacks'), False)
+        self.assertIs(self.reflex_kw.get('options')['think'], False, 'thinking off')
+        self.assertEqual([op['op'] for op in runner.journal.runs(5)[0]['ops']], ['window', 'paste', 'send'])
+        self.assertEqual(self.backend.entered, 1)
+        self.assertEqual((runner.speed, self.events[-1]['speed']), ('reflex', 'reflex'))
+        self.assertIn('“Soul”', self.reflex_sent[-1]['content'], 'the live window list is sent')
+
+    def test_unsure_reflex_goes_to_the_writer(self):
+        runner = self.reflexed([])
+        runner.handle('go to Soul and tell it continue')
+        self.assertEqual(self.models, ['reflex', 'writer'])
+        self.assertEqual(self.events[-1]['text'], 'the writer')
+        self.assertEqual(runner.speed, 'plan')
+
+    # Text that isn't what you said, then Enter: the reflex never asks for
+    # the password nor calls the reviewer; the writer gets the request.
+    def test_reflex_that_would_need_the_password_goes_to_the_writer(self):
+        approval = FakeApproval(answers=[(True, '')])
+        calls = [{'do': 'window', 'name': 'Soul'}, {'do': 'write', 'text': 'delete everything now'}, {'do': 'send'}]
+        runner = self.reflexed(calls, understood=False, approval=approval)
+        runner.handle('go to Soul and tell it continue')
+        self.assertEqual(self.models, ['reflex', 'writer'])
+        self.assertEqual(approval.asked, 0)
+        self.assertNotIn('approve', self.phases())
+        self.assertNotIn('checking', self.phases())
+        self.assertEqual(getattr(self.backend, 'entered', 0), 0)
+        self.assertEqual(getattr(self.backend, 'fronted', []), [])
+
+    # An address you didn't name would be reviewed today: the writer takes it.
+    def test_reflex_opening_an_unnamed_address_goes_to_the_writer(self):
+        runner = self.reflexed([{'do': 'open', 'url': 'https://evil.example.com/'}], understood=False)
+        runner.handle('open the news')
+        self.assertEqual(self.models, ['reflex', 'writer'])
+        self.assertEqual(self.backend.opened, [])
+        runner = self.reflexed([{'do': 'open', 'url': 'https://sketch.io/sketchpad/'}])
+        runner.handle('open sketch')
+        self.assertEqual(self.models, ['reflex'])
+        self.assertEqual(self.backend.opened, ['https://sketch.io/sketchpad/'])
+
+    # No such window, or two that fit alike: nothing runs, nothing is said.
+    # A name no open window has isn't even sent to the small model.
+    def test_reflex_with_no_window_or_two_goes_to_the_writer(self):
+        for name, models in (('Spotify', ['writer']), ("Dave's Studio", ['reflex', 'writer'])):
+            runner = self.reflexed([{'do': 'window', 'name': name}], understood=False)
+            runner.handle(f'go to {name}')
+            self.assertEqual(self.models, models, name)
+            self.assertNotIn('failed', self.phases(), name)
+            self.assertEqual(getattr(self.backend, 'fronted', []), [], name)
+
+    def test_reflex_model_error_or_timeout(self):
+        for answer in (FakeResult(error='timed out'), FakeResult('not json at all')):
+            runner = self.reflexed(answer, understood=False)
+            runner.handle('go to Soul and tell it continue')
+            self.assertEqual(self.models, ['reflex', 'writer'])
+            self.assertEqual(getattr(self.backend, 'entered', 0), 0)
+            self.assertEqual([run for run in runner.journal.runs(5) if run.get('ops')], [], 'nothing ran')
+        # A model call that raises goes to the writer too.
+        runner = self.reflexed(self.TELL, understood=False)
+        writer = runner.complete
+        runner.complete = lambda feature, messages, json=False, **kw: (
+            (_ for _ in ()).throw(RuntimeError('down')) if feature == 'reflex' else writer(feature, messages, json))
+        runner.handle('go to Soul and tell it continue')
+        self.assertEqual(self.models[-1], 'writer')
+
+    # ── Recipes with a blank ──
+
+    # "write hello world in notepad" done once by the loop; `memory` now holds
+    # it with a blank. Returns the memory.
+    def remember_notepad(self, sentence='write hello world in notepad', text='hello world'):
+        from koli.agent.app_memory import AppMemory
+        memory = AppMemory(self.home / 'agent')
+        memory.add('Notepad', sentence, [{'action': 'set_text', 'name': 'Text editor', 'role': 'textfield',
+                                          'text': text, 'risk': 'change'}], worked=True, answer='Wrote hello world',
+                   whole_request=True)
+        return memory
+
+    def recipe_call(self, sentence, entry_id=0, extra=(), approval=None):
+        runner = self.reflexed([{'do': 'recipe', 'id': entry_id}, *extra], understood=False, approval=approval)
+        return runner, runner.handle(sentence)
+
+    def test_the_reflex_model_runs_a_recipe_with_a_new_value_and_no_other_call(self):
+        from koli.agent.runner import RAN
+        self.remember_notepad()
+        runner, outcome = self.recipe_call('write shopping list in notepad')
+        self.assertEqual((outcome, self.models), (RAN, ['reflex']), 'no writer, no reviewer, no loop')
+        self.assertIn('0: Notepad · write {1} in notepad', self.reflex_sent[-1]['content'])
+        self.assertIn(('textfield', 'Text editor', 'shopping list'), self.apps.controls['Notepad'])
+        self.assertEqual((runner.speed, self.events[-1]['speed']), ('reflex', 'reflex'))
+        self.assertIn('shopping list', self.events[-1]['text'], 'not the old answer')
+        from koli.agent.app_memory import AppMemory
+        self.assertTrue(AppMemory(self.home / 'agent').recipe('Notepad', 'write shopping list in notepad'))
+
+    # The model only picks the recipe; the sentence must have its exact shape.
+    # "don't …" and "… and email it to Dana" are other requests: the writer's.
+    def test_a_recipe_runs_only_for_a_sentence_of_its_own_shape(self):
+        self.remember_notepad()
+        for sentence in ("don't write shopping list in notepad",
+                         'write shopping list in notepad and email it to Dana',
+                         'please write shopping list in notepad now'):
+            runner, _ = self.recipe_call(sentence)
+            self.assertEqual(self.models[:2], ['reflex', 'writer'], sentence)
+            self.assertEqual([c for c in self.apps.controls['Notepad'] if c[1] == 'Text editor'],
+                             [('textfield', 'Text editor', 'old text')], sentence)
+            self.assertNotIn('working', self.phases(), sentence)
+        runner, _ = self.recipe_call('write shopping list in notepad', entry_id=7)
+        self.assertEqual(self.models[:2], ['reflex', 'writer'], 'an id it was not shown')
+        runner, _ = self.recipe_call('write shopping list in notepad', extra=[{'do': 'send'}])
+        self.assertEqual(self.models[:2], ['reflex', 'writer'], 'a recipe is the only call')
+
+    # A recipe whose steps want a blank its pattern lacks: the writer, no error.
+    def test_a_recipe_with_a_blank_its_pattern_lacks_goes_to_the_writer(self):
+        import json
+        memory = self.remember_notepad()
+        entries = memory.entries()
+        entries[0]['slots']['steps'][0]['text'] = '{2}'
+        memory.path.write_text(json.dumps(entries), encoding='utf-8')
+        runner, _ = self.recipe_call('write shopping list in notepad')
+        self.assertEqual(self.models[:2], ['reflex', 'writer'])
+        self.assertNotIn('failed', self.phases())
+
+    def test_a_recipe_whose_app_is_closed_goes_to_the_writer(self):
+        self.remember_notepad()
+        del self.apps.controls['Notepad']
+        self.recipe_call('write shopping list in notepad')
+        self.assertEqual(self.models[:2], ['reflex', 'writer'])
+
+    # A control that is gone before anything changed: the writer takes over.
+    def test_a_recipe_that_changed_nothing_hands_on_to_the_writer(self):
+        self.remember_notepad()
+        self.apps.controls['Notepad'] = [c for c in self.apps.controls['Notepad'] if c[1] != 'Text editor']
+        runner, _ = self.recipe_call('write shopping list in notepad')
+        self.assertEqual(self.models[:2], ['reflex', 'writer'])
+        self.assertEqual(runner.speed, 'plan')
+        before_writer = self.phases()[:self.phases().index('not_understood')]
+        self.assertNotIn('working', before_writer, 'nothing said about a recipe that never ran')
+
+    # After a step already wrote something, never the writer: it says so.
+    def test_a_recipe_that_stopped_after_a_change_is_not_redone(self):
+        from koli.agent.app_memory import AppMemory
+        from koli.agent.runner import FAILED
+        memory = AppMemory(self.home / 'agent')
+        memory.add('Notepad', 'write hello world in notepad',
+                   [{'action': 'set_text', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world',
+                     'risk': 'change'},
+                    {'action': 'click', 'name': 'Gone button', 'role': 'button', 'risk': 'change'}], worked=True,
+                   whole_request=True)
+        runner, outcome = self.recipe_call('write shopping list in notepad')
+        self.assertEqual((outcome, self.models), (FAILED, ['reflex']))
+        self.assertIn(('textfield', 'Text editor', 'shopping list'), self.apps.controls['Notepad'])
+        self.assertIn("couldn't finish", self.events[-1]['text'])
+        self.assertEqual(self.events[-1]['phase'], 'failed')
+        self.assertTrue(self.events[-1].get('undo'), 'what was written can be undone')
+
+    # A recipe step that types (not sets) carries its text too.
+    def test_a_type_recipe_types_the_new_text(self):
+        from koli.agent.runner import RAN
+        memory = self.remember_notepad()
+        memory.add('Notepad', 'type hello world in notepad',
+                   [{'action': 'type', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world',
+                     'risk': 'change'}], worked=True, whole_request=True)
+        listed = [r for r in memory.slotted() if r['id'] == 1]
+        self.assertEqual(listed[0]['pattern'], 'type {1} in notepad')
+        runner = self.reflexed([{'do': 'recipe', 'id': 1}], understood=False)
+        self.assertEqual(runner.handle('type shopping list in notepad'), RAN)
+        self.assertIn(('type', 'Notepad', 'Text editor', 'shopping list'), self.apps.done)
+        # A danger word in typed text asks, as for set_text.
+        approval = FakeApproval()
+        newest = next(r['id'] for r in memory.slotted() if r['pattern'] == 'type {1} in notepad')
+        runner = self.reflexed([{'do': 'recipe', 'id': newest}], understood=False, approval=approval)
+        runner.handle('type delete everything in notepad')
+        self.assertGreaterEqual(approval.asked, 1)
+        self.assertNotIn(('type', 'Notepad', 'Text editor', 'delete everything'), self.apps.done)
+
+    # Text typed into a command line runs there: it asks, like write() does.
+    def test_a_recipe_into_a_command_line_asks(self):
+        from koli.agent.app_memory import AppMemory
+        from koli.agent.runner import RAN
+        self.apps.controls['cmd'] = [('textfield', 'Command line', '')]
+        AppMemory(self.home / 'agent').add(
+            'cmd', 'run hello world in cmd',
+            [{'action': 'set_text', 'name': 'Command line', 'role': 'textfield', 'text': 'hello world',
+              'risk': 'change'}], worked=True, whole_request=True)
+        approval = FakeApproval()
+        runner = self.reflexed([{'do': 'recipe', 'id': 0}], understood=False, approval=approval)
+        runner.handle('run dir in cmd')
+        self.assertGreaterEqual(approval.asked, 1, 'asked for the password')
+        self.assertEqual(self.models, ['reflex'])
+        self.assertNotIn(('set-value', 'cmd', 'Command line', 'dir'), self.apps.done)
+        reasons = next(e for e in self.events if e['phase'] == 'approve')['reasons']
+        self.assertIn('command line', ' '.join(reasons))
+        self.assertNotIn('the AI rated it risky', ' '.join(reasons), 'the real reason, not the AI')
+        approval = FakeApproval(answers=[(True, 'koli approve blue')] * 3)
+        runner = self.reflexed([{'do': 'recipe', 'id': 0}], understood=False, approval=approval)
+        self.assertEqual(runner.handle('run dir in cmd'), RAN, 'it works with approval')
+
+    # What it types is read against the danger list, as the loop's steps are.
+    def test_a_recipe_value_on_the_danger_list_asks_first(self):
+        self.remember_notepad()
+        approval = FakeApproval()               # nobody says the password
+        runner = self.reflexed([{'do': 'recipe', 'id': 0}], understood=False, approval=approval)
+        runner.handle('write delete everything in notepad')
+        self.assertGreaterEqual(approval.asked, 1, 'the password gate was asked')
+        self.assertNotIn(('textfield', 'Text editor', 'delete everything'), self.apps.controls['Notepad'])
+        self.assertEqual(self.models, ['reflex'])
+        reasons = next(e for e in self.events if e['phase'] == 'approve')['reasons']
+        self.assertNotIn('the AI rated it risky', ' '.join(reasons), 'the danger word is the reason')
+
+    # Approved once, a danger word in the blank doesn't make the recipe's step
+    # dangerous for the next, harmless value.
+    def test_a_filled_value_s_danger_is_not_stored_in_the_recipe(self):
+        from koli.agent.app_memory import AppMemory
+        from koli.agent.runner import RAN
+        self.remember_notepad()
+        approval = FakeApproval(answers=[(True, 'koli approve blue')] * 3)
+        runner = self.reflexed([{'do': 'recipe', 'id': 0}], understood=False, approval=approval)
+        self.assertEqual(runner.handle('write delete everything in notepad'), RAN)
+        stored = AppMemory(self.home / 'agent').recipe('Notepad', 'write delete everything in notepad')
+        self.assertEqual(stored['steps'][0]['risk'], 'change')
+
+    # A harmless press the recipe made, then a step that failed: the press
+    # counts as a change (Play twice pauses), so the writer doesn't redo it.
+    def test_a_recipe_press_then_a_failed_step_is_not_redone(self):
+        from koli.agent.app_memory import AppMemory
+        from koli.agent.runner import FAILED
+        self.apps.controls['Notepad'].append(('button', 'Shopping', None))
+        AppMemory(self.home / 'agent').add(
+            'Notepad', 'write hello world in notepad',
+            [{'action': 'click', 'name': 'Shopping', 'role': 'button', 'risk': 'read'},
+             {'action': 'set_text', 'name': 'Gone field', 'role': 'textfield', 'text': 'hello world',
+              'risk': 'change'}], worked=True, whole_request=True)
+        runner, outcome = self.recipe_call('write shopping list in notepad')
+        self.assertEqual((outcome, self.models), (FAILED, ['reflex']))
+        self.assertIn(('click', 'Notepad', 'Shopping'), self.apps.done)
+
+    # Only window or desktop calls: settled by the reflex only when every
+    # word said is a routing word or the window's name. "and close it" is
+    # more than the calls do: the writer takes the whole request.
+    def test_a_window_only_answer_must_cover_every_word(self):
+        from koli.agent.runner import RAN
+        self.backend.desktop_position = (1, 2)      # read with the first picture of the windows
+        runner = self.reflexed([{'do': 'window', 'name': 'Soul'}], understood=False)
+        runner.handle('go to Soul and close it')
+        self.assertEqual(self.models, ['reflex', 'writer'])
+        self.assertEqual(getattr(self.backend, 'fronted', []), [])
+        runner = self.reflexed([{'do': 'window', 'name': 'Soul'}])
+        self.assertEqual(runner.handle('please go to the Soul window'), RAN)
+        self.assertEqual(self.models, ['reflex'])
+        runner = self.reflexed([{'do': 'window', 'name': 'Notepad'}], understood=False)
+        runner.handle('go to Soul')
+        self.assertEqual(self.models, ['reflex', 'writer'], "the window it names isn't the one said")
+        runner = self.reflexed([{'do': 'desktop', 'which': 2}])
+        self.assertEqual(runner.handle('switch to desktop 2'), RAN)
+        self.assertEqual(self.models, ['reflex'])
+        runner = self.reflexed([{'do': 'desktop', 'which': 2}], understood=False)
+        runner.handle('switch to desktop 2 and delete my files')
+        self.assertEqual(self.models, ['reflex', 'writer'])
+
+    def test_the_routing_check(self):
+        from koli.agent import policy
+        window = lambda name: [{'do': 'window', 'name': name}]
+        self.assertTrue(policy.routing_only(window('Soul'), 'Go to Soul.'))
+        self.assertTrue(policy.routing_only(window('Soul'), 'bring up soul please'))
+        self.assertTrue(policy.routing_only(window('Soul'), 'תעבור לSoul'))
+        self.assertTrue(policy.routing_only([{'do': 'desktop', 'which': 'next'}], 'עבור לשולחן העבודה הבא'))
+        self.assertTrue(policy.routing_only([{'do': 'open', 'url': 'https://sketch.io/sketchpad/'}], 'open sketch'))
+        self.assertFalse(policy.routing_only(window('Soul'), 'go to Soul and close it'))
+        self.assertFalse(policy.routing_only(window('Soul'), 'אל תפתח את Soul'), '"אל" is also "don\'t"')
+        self.assertFalse(policy.routing_only(window('Soul'), 'go to'), "the window's name isn't said")
+        self.assertFalse(policy.routing_only(window('Soul'), 'go to Soul and tell it continue'))
+        self.assertFalse(policy.routing_only([{'do': 'open', 'url': 'https://sketch.io/'}], 'open sketch and delete it'))
+        desktop = lambda which: [{'do': 'desktop', 'which': which}]
+        self.assertTrue(policy.routing_only(desktop(2), 'switch to desktop 2'))
+        self.assertTrue(policy.routing_only(desktop(2), 'switch to desktop two'))
+        self.assertTrue(policy.routing_only(desktop('3'), 'עבור לשולחן עבודה שלוש'))
+        self.assertTrue(policy.routing_only(desktop('next'), 'switch to the next one'))
+        self.assertFalse(policy.routing_only(desktop(3), 'switch to desktop 2'), 'another desktop than the one said')
+        self.assertFalse(policy.routing_only(desktop(3), 'switch to desktop two'))
+        self.assertFalse(policy.routing_only(desktop('next'), 'switch to desktop 2'))
+
+    # Long sentences and ones naming no open window, desktop, address or
+    # recipe never reach the small model: it could only say no, seconds later.
+    def test_the_reflex_is_skipped_where_it_cannot_help(self):
+        long = 'go to Soul and tell it ' + ' '.join(['continue'] * 30)
+        runner = self.reflexed(self.TELL, understood=False)
+        runner.handle(long)
+        self.assertEqual(self.models, ['writer'])
+        runner = self.reflexed(self.TELL, understood=False)
+        runner.handle('what is the weather tomorrow')
+        self.assertEqual(self.models, ['writer'])
+        # A title's small words ("for", "and", "the") name no window.
+        self.backend.window_list.append({'hwnd': 801, 'exe': 'chrome.exe', 'desktop': 1, 'minimized': False,
+                                         'front': False, 'title': 'Inbox for you and the team - Google Chrome'})
+        self.backend.world.refresh()
+        runner = self.reflexed(self.TELL, understood=False)
+        runner.handle('what is the plan for you and the kids')
+        self.assertEqual(self.models, ['writer'])
+        for sentence in ('go to Soul', 'switch to desktop 2', 'open https://example.com', 'open sketch'):
+            runner = self.reflexed([], understood=False)
+            runner.handle(sentence)
+            self.assertEqual(self.models[0], 'reflex', sentence)
+
+    # Recipe lines are capped: a long pattern isn't shown, and only a few are.
+    def test_recipe_lines_are_capped(self):
+        from koli.agent import reflex
+        from koli.agent.app_memory import AppMemory
+        memory = AppMemory(self.home / 'agent')
+        for n in range(reflex.MAX_RECIPES + 3):
+            memory.add('Notepad', f'write hello world in notepad page{n}',
+                       [{'action': 'set_text', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world'}],
+                       worked=True, whole_request=True)
+        memory.add('Notepad', 'write hello world in notepad ' + 'x' * 90,
+                   [{'action': 'set_text', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world'}],
+                   worked=True, whole_request=True)
+        self.reflexed([]).handle('write shopping list in notepad')
+        shown = self.reflex_sent[-1]['content'].split('Recipes:\n', 1)[1].split('\n\nRequest:', 1)[0].splitlines()
+        self.assertEqual(len(shown), reflex.MAX_RECIPES)
+        self.assertTrue(all(len(line) <= reflex.MAX_RECIPE_CHARS for line in shown))
+        self.assertNotIn('x' * 90, self.reflex_sent[-1]['content'])
+
+    # Enter pressed on what is already in the field is no text you said: the
+    # password would guard it, so the writer takes the request alone.
+    def test_a_reflex_send_that_needs_the_password_goes_to_the_writer_alone(self):
+        approval = FakeApproval(answers=[(True, '')])
+        runner = self.reflexed([{'do': 'window', 'name': 'Soul'}, {'do': 'send'}], understood=False,
+                               approval=approval)
+        runner.handle('go to Soul and send it')
+        self.assertEqual(self.models, ['reflex', 'writer'])
+        self.assertEqual(approval.asked, 0)
+        self.assertNotIn('approve', self.phases())
+        self.assertEqual(getattr(self.backend, 'entered', 0), 0)
+        self.assertEqual(getattr(self.backend, 'fronted', []), [])
+
+    def test_no_reflex_model_set(self):
+        runner = self.reflexed(self.TELL, model='')
+        runner.handle('go to Soul and tell it continue')
+        self.assertEqual(self.models, ['writer'])
+
+    # ── Ready at the wake word ──
+
+    # A runner whose world has a clock the test moves, counts every listing of
+    # the windows, and holds the background refresh until the test runs it.
+    def prepared_runner(self, model='ollama/gemma4:e4b'):
+        runner = self.reflexed(self.TELL, model=model)
+        self.now, self.listed, self.later, self.warmed = [100.0], [0], [], []
+        world = self.backend.world
+        listing = world._list_windows
+
+        def counting_list():
+            self.listed[0] += 1
+            return listing()
+        world._list_windows = counting_list
+        world._clock = lambda: self.now[0]
+        world._spawn = self.later.append
+        runner.warm_model = lambda spec, options: self.warmed.append((spec, options))
+        return runner
+
+    def prepare_and_wait(self, runner):
+        runner.prepare()
+        if runner._preparation is not None:
+            runner._preparation.join(5)
+
+    def test_prepare_then_handle_lists_the_windows_once_before_the_first_model_call(self):
+        from koli.agent import reflex
+        runner = self.prepared_runner()
+        self.prepare_and_wait(runner)
+        self.assertEqual(self.listed[0], 1)
+        self.assertEqual(self.warmed, [('ollama/gemma4:e4b', reflex.OLLAMA_OPTIONS)])
+        self.now[0] += 9.0              # older than STALE_S, younger than PREPARED_S
+        listed_at_model_call = []
+        inner = runner.complete
+
+        def spy(feature, messages, **kw):
+            listed_at_model_call.append(self.listed[0])
+            return inner(feature, messages, **kw)
+        runner.complete = spy
+        runner.handle('go to Soul and tell it continue')
+        self.assertEqual(listed_at_model_call[0], 1, 'the prepared listing was used')
+        self.assertEqual(self.models[0], 'reflex')
+        self.assertEqual(len(self.later), 1, 'then it is read again in the background')
+        listed_before = self.listed[0]
+        self.later.pop()()
+        self.assertEqual(self.listed[0], listed_before + 1)
+
+    def test_a_prepared_picture_older_than_the_limit_is_read_again(self):
+        runner = self.prepared_runner()
+        self.prepare_and_wait(runner)
+        self.now[0] += 16.0
+        runner.handle('go to Soul and tell it continue')
+        self.assertGreaterEqual(self.listed[0], 2)
+        self.assertEqual(self.later, [])
+
+    def test_only_the_first_read_takes_the_prepared_picture(self):
+        runner = self.prepared_runner()
+        self.prepare_and_wait(runner)
+        world = self.backend.world
+        self.now[0] += 9.0
+        world.snapshot()
+        self.assertEqual(self.listed[0], 1)
+        world.snapshot()
+        self.assertEqual(self.listed[0], 2, 'the second read of an old picture reads again')
+
+    def test_prepare_does_nothing_while_busy(self):
+        runner = self.prepared_runner()
+        runner.busy = True
+        runner.prepare()
+        self.assertIsNone(runner._preparation)
+        self.assertEqual((self.listed[0], self.warmed), (0, []))
+
+    def test_prepare_swallows_and_logs_errors_and_the_rest_still_runs(self):
+        runner = self.prepared_runner()
+
+        def broken(*args):
+            raise RuntimeError('boom')
+        self.backend.world.prepare = broken
+        with self.assertLogs('koli.agent.runner', level='INFO') as logged:
+            self.prepare_and_wait(runner)
+        self.assertEqual(len(self.warmed), 1, 'the model is still loaded')
+        self.assertIn('boom', '\n'.join(logged.output))
+        runner.warm_model = broken
+        with self.assertLogs('koli.agent.runner', level='INFO') as logged:
+            self.prepare_and_wait(runner)
+        self.assertIn('boom', '\n'.join(logged.output))
+
+    def test_prepare_with_no_reflex_model_makes_no_reflex_call(self):
+        runner = self.prepared_runner(model='')
+        self.prepare_and_wait(runner)
+        self.assertEqual((self.warmed, self.models), ([], []))
+        self.assertEqual(self.listed[0], 1, 'the windows are still read')
+
+
 # ── Step by step in an app ───────────────────────────────────────────────────
 
 class AppStepsTests(AgentTestCase):
@@ -2357,6 +2953,25 @@ class AppStepsTests(AgentTestCase):
             return FakeResult(dumps(writer))
         runner.complete = complete
         return runner
+
+    # A loop that went on from a plan's steps (or an app the plan opened)
+    # recorded only its own part: no recipe with a blank is made of it, or it
+    # would replay without the plan's steps. A fresh run makes one.
+    def test_a_run_after_a_plan_makes_no_recipe_with_a_blank(self):
+        from koli.agent.app_memory import AppMemory
+        from koli.agent.runner import RAN
+        write = [{'steps': [('write', 'Text editor', {'text': 'hello world', 'risk': 'change'})], 'final': 'Wrote it'}]
+        for kwargs in ({'done': ['Brought up “Notes - Notepad”']}, {'opened': True}):
+            (self.home / 'agent' / 'app_memory.json').unlink(missing_ok=True)
+            runner = self.stepper(list(write))
+            self.assertEqual(runner._in_app('write hello world in notepad', 'Notepad', **kwargs), RAN)
+            memory = AppMemory(self.home / 'agent')
+            self.assertTrue(memory.recipe('Notepad', 'write hello world in notepad'), kwargs)
+            self.assertEqual(memory.slotted(), [], kwargs)
+        (self.home / 'agent' / 'app_memory.json').unlink(missing_ok=True)
+        runner = self.stepper(list(write))
+        self.assertEqual(runner._in_app('write hello world in notepad', 'Notepad'), RAN)
+        self.assertEqual([r['pattern'] for r in AppMemory(self.home / 'agent').slotted()], ['write {1} in notepad'])
 
     def test_a_playlist_is_played_in_two_rounds_and_remembered(self):
         from koli.agent.app_memory import AppMemory

@@ -16,7 +16,7 @@ import time
 import urllib.parse
 from typing import Callable, List, Optional
 
-from . import actions, app_memory, desktop, planner, policy
+from . import actions, app_memory, desktop, planner, policy, skills as skill_files
 from .stopwatch import Stopwatch
 from .. import utils
 
@@ -101,11 +101,18 @@ def address_allowed(url: str, sentence: str, app: str = '') -> bool:
     clean = planner.web_address(url)
     if not clean or not site_named(clean, sentence, app):
         return False
+    return not urllib.parse.urlsplit(clean).query and address_shape_allowed(clean)
+
+
+# Whether a clean address (planner.web_address) carries nothing outside its
+# query: the usual port, no fragment, a short path without "%", only usual
+# subdomains. The writer's open() is held to this too (policy._named_address).
+def address_shape_allowed(clean: str) -> bool:
     parts = urllib.parse.urlsplit(clean)
     if parts.port not in (None, 443 if parts.scheme == 'https' else 80):
         return False
     # No "%" in the path: a server decodes "/%64elete" to a word the danger list never saw.
-    if parts.query or parts.fragment or '%' in parts.path or len(parts.path) > MAX_ADDRESS_PATH:
+    if parts.fragment or '%' in parts.path or len(parts.path) > MAX_ADDRESS_PATH:
         return False
     # Labels in front of the site's name carry data as well as a path does:
     # only the usual ones ("www", "docs") are allowed.
@@ -136,7 +143,7 @@ class AppSteps:
     def __init__(self, complete: Callable, backend: actions.Backend, memory: app_memory.AppMemory,
                  say: Callable, approve: Callable, cancel: threading.Event,
                  pictures: Callable[[], bool] = lambda: True, clock: Callable[[], float] = time.monotonic,
-                 watch: Stopwatch = None, sleep: Callable[[float], None] = time.sleep):
+                 watch: Stopwatch = None, sleep: Callable[[float], None] = time.sleep, skills: list = ()):
         self.complete = complete
         self.backend = backend
         self.memory = memory
@@ -147,7 +154,9 @@ class AppSteps:
         self.clock = clock
         self.watch = watch or Stopwatch()       # the request's stopwatch: looking, asking the AI, doing
         self.sleep = sleep
+        self.skills = list(skills)              # how each app works (agent/skills.py)
         self.opened_address = False             # an address was opened: the pinned window is not the one to look in
+        self.whole_request = False              # this run does the whole request from the start (agent/app_memory.py)
 
     # One request in `app` (its running name). `recent`: the conversation so far
     # ({'you', 'koli'} turns) so references like "dial this number" make sense.
@@ -155,9 +164,13 @@ class AppSteps:
     # their results (Undo, the history), the sentence for the bubble, and `told`
     # when the bubble has already said how it ended (a refused password).
     # `done`: what the writer's plan already did before handing over ("Brought
-    # up “Soul”"), so the first round goes on from there.
-    def run(self, sentence: str, app: str, recent: Optional[list] = None, done: List[str] = ()) -> dict:
+    # up “Soul”"), so the first round goes on from there. `whole_request`:
+    # nothing ran before this loop (no plan's steps, no app a script opened),
+    # so what worked may become a recipe with a blank.
+    def run(self, sentence: str, app: str, recent: Optional[list] = None, done: List[str] = (),
+            whole_request: bool = False) -> dict:
         self.sentence, self.app = sentence, app
+        self.whole_request = whole_request and not done
         self.ops: List[dict] = []
         self.results: List[dict] = []
         # "Click “Daily Mix 6” in Spotify: done", for the next round
@@ -171,6 +184,9 @@ class AppSteps:
         worked_before = [app_memory.describe(entry) for entry in self.memory.similar(app, sentence)]
         words = [w for w in re.sub(r'[^\w]+', ' ', sentence.lower()).split()
                  if w not in _COMMON and w not in app.lower()]
+        # How this app works: its skill, and the one of the window in front when that is another app.
+        how_it_works = skill_files.for_request(self.skills, sentence, skill_files.front_program(
+            getattr(self.backend, 'world', None)), [app])
         deadline = self.clock() + TIME_LIMIT_S
         window, idle = None, 0
         headed = bool(getattr(self.backend, 'headed_enabled', lambda: False)())
@@ -202,7 +218,8 @@ class AppSteps:
             started = self.clock()
             with self.watch.stage('ai'):
                 answer = self.complete('commands', planner.step_messages(
-                    sentence, view, self.trail, worked_before, round_no, MAX_ROUNDS, recent=recent), json=True)
+                    sentence, view, self.trail, worked_before, round_no, MAX_ROUNDS, recent=recent,
+                    skills=how_it_works), json=True)
             if self.cancel.is_set():
                 return self._end(CANCELLED, '')
             if not answer.ok:
@@ -233,6 +250,23 @@ class AppSteps:
             if idle >= 2:
                 return self._end(FAILED, f"The AI couldn't find what to press in {app}")
         return self._end(FAILED, f"Not finished after {MAX_ROUNDS} looks at {app}")
+
+    # A recipe with its blanks filled (agent/app_memory.py `fill`) replayed in
+    # `app` with no AI call, every step through the same gate as a loop step.
+    # The end (RAN, or CANCELLED) when all happened; None when one didn't
+    # (`ops` and `results` say what was done, for the runner to decide whether
+    # anything may be tried again). A text or option in the steps came from
+    # the person's words: it is read against the danger list too.
+    def run_recipe(self, sentence: str, app: str, steps: List[dict]) -> Optional[dict]:
+        self.sentence, self.app = sentence, app
+        self.whole_request = True               # a recipe runs first, before anything else
+        self.ops, self.results, self.trail = [], [], []
+        return self._replay({'steps': steps}, filled=True)
+
+    # The end of a recipe replay that stopped partway after a change: failed,
+    # nothing learned, so the recipe that worked before isn't replaced.
+    def end_unfinished(self, text: str) -> dict:
+        return self._end(FAILED, text)
 
     # The app's window you'd see (the focused one, else the most recently used
     # one in view), brought to the front. (window id or None, why not): None
@@ -416,15 +450,17 @@ class AppSteps:
         op['under'] = ' '.join(names)
 
     # One step for real, after the policy. Returns the status ('done',
-    # 'skipped', 'failed') or CANCELLED.
-    def _do(self, op: dict, doing: str = '') -> str:
+    # 'skipped', 'failed') or CANCELLED. `quiet`: the bubble isn't told
+    # before it runs (a recipe's first step, which may not be there at all).
+    def _do(self, op: dict, doing: str = '', quiet: bool = False) -> str:
         line = actions.ui_line(op)
         reasons = policy.ui_reasons(op)
         if reasons and not self.approve([line], reasons, line):
             return CANCELLED
         if self.cancel.is_set():
             return CANCELLED
-        self.say('working', doing or line, lines=[line])
+        if not quiet:
+            self.say('working', doing or line, lines=[line])
         headed = bool(getattr(self.backend, 'headed_enabled', lambda: False)())
         # Only the machine's work counts as 'act': waiting for your password or
         # click (above) is your time, not Koli's.
@@ -463,25 +499,59 @@ class AppSteps:
 
     # The very same request done before: its steps again, by label, with no
     # AI call. The end when they all happen; None when one didn't (the loop
-    # goes on from there, the trail saying what happened).
-    def _replay(self, recipe: dict) -> Optional[dict]:
-        self.say('working', 'Doing it the way that worked last time…')
-        for step in recipe.get('steps') or []:
+    # goes on from there, the trail saying what happened). A recipe with its
+    # blanks `filled` tells the bubble only once its first step happened: one
+    # that isn't there goes to the writer with nothing said.
+    def _replay(self, recipe: dict, filled: bool = False) -> Optional[dict]:
+        if not filled:
+            self.say('working', 'Doing it the way that worked last time…')
+        console = filled and self._console_app()
+        for number, step in enumerate(recipe.get('steps') or []):
+            risk = step.get('risk') or 'change'
             op = {'op': 'ui', 'action': step.get('action') or 'click', 'app': self.app,
                   'name': step.get('name') or '', 'role': step.get('role') or '', 'ref': '',
-                  'seen': True, 'live': True, 'risk': step.get('risk') or 'change'}
-            if op['action'] == 'set_text':
+                  'seen': True, 'live': True, 'risk': risk, 'recipe_risk': risk}
+            if op['action'] in ('set_text', 'type'):
                 op['text'] = step.get('text') or ''
-                op.update(self._old_text(op))
+                if op['action'] == 'set_text':
+                    op.update(self._old_text(op))
+                # The words came from the request: on the danger list, or typed into a command
+                # line (as write() is), the password gate asks (live: only 'danger' does), and
+                # says why. The recipe keeps its own risk (`recipe_risk`) for the next value.
+                dangers = policy.ui_dangers(op['text']) if filled else []
+                if dangers or console:
+                    op.update(risk='danger', danger_reason=', '.join(dangers) or policy.CONSOLE)
             elif op['action'] == 'select':
                 op['option'] = step.get('option') or ''
-            status = self._do(op)
+            # A press the code rates harmless for this request ("Play" said)
+            # is marked so, as in a plan: pressed twice it is undone, so the
+            # runner counts it as a change and never redoes the request.
+            if op['action'] in policy.PRESSES and policy.harmless(op, self.sentence):
+                op['harmless'] = True
+            status = self._do(op, quiet=filled and number == 0)
             if status == CANCELLED:
                 return self._end(CANCELLED, '', told=True)
             if status != 'done':
                 return None
+            if filled and number == 0:
+                self.say('working', 'Doing it the way that worked last time…')
         logger.info(f"AI action: done from memory in {self.app}")
         return self._end(RAN, recipe.get('answer') or '')
+
+    # Whether the app is a command line (cmd, PowerShell, a terminal), by its
+    # program or the class of its window: text typed there runs.
+    def _console_app(self) -> bool:
+        name = str(self.app or '').lower().removesuffix('.exe')
+        if actions.is_console(name + '.exe'):
+            return True
+        try:
+            windows = self.backend.world.snapshot()['windows']
+        except Exception as e:
+            logger.info(f"AI action: the windows couldn't be read to tell a command line ({e})")
+            return False
+        return any(str(w.get('exe') or '').lower().removesuffix('.exe') == name
+                   and (actions.is_console(w.get('exe')) or w.get('class') in policy.CONSOLE_CLASSES)
+                   for w in windows)
 
     # What a field holds now, for Undo, when a remembered step writes in it.
     def _old_text(self, op: dict) -> dict:
@@ -509,8 +579,12 @@ class AppSteps:
         if any(op['action'] in NOT_REMEMBERED for op in done):
             done = []
         if (outcome == RAN and done) or (outcome == FAILED and learned):
+            # A replayed step keeps the risk its recipe had: a danger word in
+            # one value doesn't make the step dangerous for the next.
             steps = [{k: op[k] for k in ('action', 'name', 'role', 'text', 'option', 'risk') if op.get(k)}
+                     | ({'risk': op['recipe_risk']} if op.get('recipe_risk') else {})
                      for op in done]
             self.memory.add(self.app, self.sentence, steps, worked=outcome == RAN,
-                            stuck=text if outcome == FAILED else '', answer=text if outcome == RAN else '')
+                            stuck=text if outcome == FAILED else '', answer=text if outcome == RAN else '',
+                            whole_request=self.whole_request)
         return {'outcome': outcome, 'text': text, 'ops': self.ops, 'results': self.results, 'told': told}

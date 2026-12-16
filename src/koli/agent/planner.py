@@ -357,12 +357,12 @@ def reviewer_messages(sentence: str, lines: list, ops: list, previous: str = '')
     keep = ('op', 'source', 'target_dir', 'name', 'path', 'target', 'url', 'phrase', 'command', 'undo', 'before',
             'action', 'app', 'role', 'text', 'option', 'to_name', 'launch', 'seconds')
     paths = ('source', 'target_dir', 'path', 'target')
-    from .policy import harmless, reviewed_write
+    from .policy import reviewed_write
     shown = [{k: (_short(v) if k in paths else v) for k, v in op.items() if k in keep} for op in ops[:60]]
     for op, seen in zip(ops[:60], shown):
         if reviewed_write(op):
             seen['op'] = 'write'      # rated like typing in an app
-        elif op.get('op') == 'ui' and harmless(op):
+        elif op.get('op') == 'ui' and op.get('harmless'):
             seen['op'] = 'checked'    # rated by the code: no rating, so the ratings line up
     payload = {'request': sentence, 'summary': lines, 'operations': shown,
                'more_operations': max(0, len(ops) - 60)}
@@ -405,9 +405,10 @@ def parse_plan(text: str) -> Optional[dict]:
             'check': _plan_check(data.get('check'))}
 
 
-# (matches, reason, ratings). An answer that can't be read counts as no
-# mismatch: the policy still applies, and the reviewer is a second opinion,
-# not the gate. `ratings`: one {'explain', 'done', 'risk', 'why'} per system
+# (matches, reason, ratings). `matches` is None for an answer that can't be
+# read or has no verdict: no mismatch (the policy still applies, and the
+# reviewer is a second opinion, not the gate), but no vouching either, so
+# the run is never kept as rated once. `ratings`: one {'explain', 'done', 'risk', 'why'} per system
 # command, in order; a command left without one counts as unchecked, and so
 # needs your password.
 RISKS = ('read', 'setting', 'change', 'danger')
@@ -416,7 +417,7 @@ RISKS = ('read', 'setting', 'change', 'danger')
 def parse_review(text: str) -> tuple:
     data = llm.parse_json(text)
     if not isinstance(data, dict) or 'matches' not in data:
-        return True, '', []
+        return None, '', []
     ratings = []
     for item in data.get('commands') or []:
         if not isinstance(item, dict):
@@ -432,10 +433,11 @@ def parse_review(text: str) -> tuple:
 
 # One round in an app. `view`: desktop.see()'s answer (its picture rides on
 # the message when there is one); `done_so_far`: lines like "Click “Daily Mix
-# 6” in Spotify: done"; `worked_before`: app_memory lines. A field's text is
+# 6” in Spotify: done"; `worked_before`: app_memory lines; `skills`: how this
+# app works, written down once (agent/skills.py). A field's text is
 # shown only with the picture: the person chose to show the AI the app.
 def step_messages(sentence: str, view: dict, done_so_far: list, worked_before: list, round_no: int,
-                  rounds: int, recent: Optional[list] = None) -> list:
+                  rounds: int, recent: Optional[list] = None, skills: str = '') -> list:
     from .desktop import to_picture
     picture = view.get('image')
     geometry = view.get('geometry') if view.get('pointing') else None
@@ -464,7 +466,8 @@ def step_messages(sentence: str, view: dict, done_so_far: list, worked_before: l
         context['screens'] = view['screens']
     if recent:
         context['conversation_so_far'] = recent[-MAX_CONVERSATION:]
-    content = (f"Context: {json.dumps(context, ensure_ascii=False)}\n\nControls:\n"
+    how_it_works = f"How this app works:\n{skills}\n\n" if skills else ''
+    content = (f"Context: {json.dumps(context, ensure_ascii=False)}\n\n{how_it_works}Controls:\n"
                + ('\n'.join(lines) or '(none readable)')
                + f"\n\nWrite final, done, stuck and doing in {answer_language(sentence)}.")
     user = {'role': 'user', 'content': content}
