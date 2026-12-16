@@ -894,6 +894,10 @@ class WakeListener:
         if not self.enabled() or self._enrolling:
             return False
         sm = self.sm
+        # The agent waits for your answer or password: that speech is hers
+        # (capture_word), never a new message for the conversation.
+        if getattr(getattr(sm, 'agent', None), 'waiting_for_you', False) is True:
+            return False
         if getattr(sm, 'is_paused', False):
             return False
         commands = getattr(sm, 'voice_command_manager', None)

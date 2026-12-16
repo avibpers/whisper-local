@@ -1963,6 +1963,14 @@ class StateManager:
             self.close_agent_chat('you said stop')
             return True
         matched = self.voice_command_manager.match_command(text, only=only)
+        if matched and working and (matched.get('script') is not None or matched.get('agent') is not None):
+            # A saved AI command (or "undo last action") needs the agent she
+            # is using: it waits its turn in the inbox, after her request stops.
+            from .agent.inbox import Job
+            run = (lambda: self.voice_command_manager.execute_command(matched, use_auto_enter, confirm_runs=True)) \
+                if confirm_runs else (lambda: self.voice_command_manager.execute_command(matched, use_auto_enter))
+            self.agent_inbox.submit(Job(matched.get('trigger') or text, run))
+            return True
         if matched:
             if confirm_runs:
                 self.voice_command_manager.execute_command(matched, use_auto_enter, confirm_runs=True)

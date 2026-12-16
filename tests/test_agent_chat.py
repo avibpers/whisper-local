@@ -470,6 +470,21 @@ class TalkWhileSheWorksTests(unittest.TestCase):
         sm.voice_command_manager.execute_command.assert_called_once()
         self.assertEqual(self.runner.cancels, 0)
 
+    # A saved AI command needs the agent she is using: it waits for her
+    # request to stop and runs alone, never joined, never alongside.
+    def test_a_saved_ai_command_waits_its_turn(self):
+        sm = self._sm()
+        saved = {'trigger': 'photos home', 'script': "move(find_files('downloads'), 'pictures')"}
+        sm.voice_command_manager.match_command = lambda text, only=None: saved if text == 'photos home' else None
+        inside = []
+        sm.voice_command_manager.execute_command = lambda command, *a, **k: inside.append(self.runner.inside)
+        sm._handle_command_transcription('open sketch in chrome', source='personal')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        self.assertTrue(sm._handle_command_transcription('photos home', source='personal'))
+        self.assertTrue(sm.agent_inbox.wait_idle(2))
+        self.assertEqual(inside, [0], 'run once, with no request running')
+        self.assertEqual(self.runner.started, ['open sketch in chrome'], 'the stopped request is not run again')
+
     def test_a_cough_never_stops_her(self):
         sm = self._sm()
         sm._handle_command_transcription('open sketch in chrome', source='personal')

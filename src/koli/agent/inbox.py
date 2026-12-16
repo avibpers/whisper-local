@@ -9,7 +9,7 @@ import logging
 import threading
 from typing import Callable, List, Optional
 
-from .runner import CANCELLED, FAILED
+from .runner import CANCELLED, FAILED, RAN
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,18 @@ def _short(text: str, limit: int = 60) -> str:
     return text if len(text) <= limit else text[:limit] + '…'
 
 
+class Job:
+    # One of your saved AI commands (or "undo last action") said while she
+    # works: it runs on the inbox's thread too, after the stopped request,
+    # alone and never joined with anything. `run()` does it.
+    def __init__(self, label: str, run: Callable[[], object]):
+        self.label = label
+        self.run = run
+
+    def __str__(self):
+        return self.label
+
+
 class AgentInbox:
     # `runner()` and `chat()` return the AgentRunner and the ChatSession (read
     # each time, so a swapped runner is used). `timer` makes the "still
@@ -51,7 +63,7 @@ class AgentInbox:
         self._stop_wait_s = stop_wait_s
         self._timer_factory = timer
         self._lock = threading.Lock()
-        self._pending: List[str] = []          # said and not yet started, in order
+        self._pending: list = []               # said and not yet started, in order (text or a Job)
         self._current: Optional[str] = None    # the request running now
         self._run_id = 0                       # counts the requests started, for the stop watch
         self._interrupted = False              # a new message asked the current request to stop
@@ -66,12 +78,13 @@ class AgentInbox:
         with self._lock:
             return self._worker is not None
 
-    # A request for the agent. Runs now when nothing does; otherwise the
-    # running request is asked to stop and this one waits for it.
-    def submit(self, text: str) -> None:
-        text = (text or '').strip()
-        if not text:
-            return
+    # A request for the agent (text, or a Job). Runs now when nothing does;
+    # otherwise the running request is asked to stop and this one waits for it.
+    def submit(self, text) -> None:
+        if not isinstance(text, Job):
+            text = (text or '').strip()
+            if not text:
+                return
         stopping = None
         with self._lock:
             self._pending.append(text)
@@ -110,29 +123,46 @@ class AgentInbox:
 
     # ── The worker ──────────────────────────────────────────────────────────
 
-    # Takes what waits, as one request, runs it, and decides what the next one
-    # is, until nothing waits.
+    # Takes what waits (the messages up to the next Job, joined, or that Job
+    # alone), runs it, and decides what the next one is, until nothing waits.
     def _work(self) -> None:
         while True:
             with self._lock:
                 if not self._pending:
+                    # Listening again before anyone can see the inbox idle: a
+                    # message just after can't have its run armed with the
+                    # conversation's close timer.
+                    chat = self._chat()
+                    if chat is not None:
+                        try:
+                            chat.listening()
+                        except Exception as e:
+                            logger.debug(f"Agent chat not set to listening: {e}")
                     self._worker = None
                     self._idle.set()
                     break
-                request, self._pending = join_messages(self._pending), []
-                self._current = request
+                request = self._take()
+                self._current = str(request)
                 self._interrupted = False
                 self._run_id += 1
                 runner = self._runner()
                 runner.clear_cancel()
             outcome = self._run(runner, request)
             self._after_run(runner, request, outcome)
-        chat = self._chat()
-        if chat is not None:
-            chat.listening()
 
-    def _run(self, runner, request: str) -> str:
+    # The next request out of the waiting list (under the lock).
+    def _take(self):
+        if isinstance(self._pending[0], Job):
+            return self._pending.pop(0)
+        cut = next((i for i, item in enumerate(self._pending) if isinstance(item, Job)), len(self._pending))
+        messages, self._pending = self._pending[:cut], self._pending[cut:]
+        return join_messages(messages)
+
+    def _run(self, runner, request) -> str:
         try:
+            if isinstance(request, Job):
+                request.run()
+                return RAN
             return runner.handle(request, fresh=False)
         except Exception as e:
             logger.error(f"AI action failed: {e}", exc_info=True)
@@ -142,20 +172,22 @@ class AgentInbox:
     # message joins it, so it can correct or extend it. Stopped after a change,
     # or ended on its own before the stop landed: the message is its own
     # request (the runner's conversation memory gives it the context).
-    def _after_run(self, runner, request: str, outcome: str) -> None:
+    def _after_run(self, runner, request, outcome: str) -> None:
         try:
-            changed = bool(runner.changed_anything())
+            changed = isinstance(request, Job) or bool(runner.changed_anything())
         except Exception:
             changed = True      # can't tell: never do it twice
+        request = str(request)
         with self._lock:
             interrupted, self._interrupted = self._interrupted, False
             self._current = None
             if not interrupted or not self._pending:
                 return
-            joined = outcome == CANCELLED and not changed
+            # A saved command next is never joined: it runs as you saved it.
+            joined = outcome == CANCELLED and not changed and not isinstance(self._pending[0], Job)
             if joined:
                 self._pending.insert(0, request)
-            upcoming = join_messages(self._pending)
+            upcoming = str(self._take_preview())
         if outcome != CANCELLED:
             logger.info(f"AI action interrupted too late: \"{_short(request)}\" ended on its own ({outcome}); "
                         f"next, on its own: \"{_short(upcoming)}\"")
@@ -170,6 +202,13 @@ class AgentInbox:
             chat.koli(f"Stopped: {request} · now: {upcoming}", 'cancelled')
         else:
             chat.koli(f"Stopped: {request} (some of it was already done) · now: {upcoming}", 'cancelled')
+
+    # What runs next, as `_take` will take it, without taking it (under the lock).
+    def _take_preview(self):
+        if isinstance(self._pending[0], Job):
+            return self._pending[0]
+        cut = next((i for i, item in enumerate(self._pending) if isinstance(item, Job)), len(self._pending))
+        return join_messages(self._pending[:cut])
 
     # Says, once, that a stopped request is still running after STOP_WAIT_S.
     def _watch_stop(self, run_id: int) -> None:

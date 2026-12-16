@@ -1077,19 +1077,23 @@ class ChatTests(ListenerTestCase):
         self.quiet(0.5)
         self.assertEqual(listener.state, self.ww.SLEEPING)
 
-    # The agent listens for your answer (capture_word): what you say then is
-    # the answer, never a new message that would stop her request.
+    # The agent waits for your answer or password (between its tries too):
+    # what you say then is hers, never a new message that would stop her.
     def test_an_answer_to_her_question_is_not_a_new_message(self):
+        from types import SimpleNamespace
         listener = self.make_personal(self.mine)
+        self.sm.agent = SimpleNamespace(waiting_for_you=True)
         self.chat_open = True
         listener._enter(self.ww.CHAT)
-        listener._enrolling = True
         self.say(3)
         self.quiet(1.6)
         self.assertEqual(self.runs, [])
-        listener._enrolling = False
+        self.sm.agent.waiting_for_you = False
         self.quiet(0.5)
         self.assertEqual(listener.state, self.ww.CHAT, 'back in the conversation after the answer')
+        self.say(3)
+        self.quiet(1.6)
+        self.assertEqual(len(self.runs), 1, 'heard again once she has your answer')
 
     def test_a_conversation_opened_by_the_hotkey_is_heard(self):
         listener = self.make_personal(self.mine)

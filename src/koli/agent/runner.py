@@ -144,6 +144,10 @@ class AgentRunner:
         # results) of each replayed plan and each step-by-step loop, read
         # whenever asked (a loop's lists grow as it goes, cancelled or not).
         self._did: list = []
+        # True while she waits for your answer, your password or your click:
+        # the wake listener keeps what you say then out of the conversation,
+        # so it is never taken for a new message that would stop her.
+        self.waiting_for_you = False
 
     # A new stopwatch and the default speed for the request that starts now.
     # `speed` is set by whichever path finishes it: 'plan' (the writer's script
@@ -881,6 +885,14 @@ class AgentRunner:
     # ── Approval ──
 
     def _approved(self, lines: List[str], reasons: List[str], detail: str = '') -> bool:
+        self.waiting_for_you = True
+        try:
+            return self._ask_approval(lines, reasons, detail)
+        finally:
+            self.waiting_for_you = False
+
+    # Your password, between and during its tries (or the Approve click).
+    def _ask_approval(self, lines: List[str], reasons: List[str], detail: str) -> bool:
         why = '; '.join(reasons)
         if not self.approval.phrase():
             self._say('needs_password', 'Set an approval password first (Commands › AI actions). Nothing was done.',
@@ -993,6 +1005,13 @@ class AgentRunner:
     # Shows the question and listens for your answer right away (no wake
     # word). None, with the bubble saying so, when you cancel or say nothing.
     def _ask(self, question: str) -> Optional[str]:
+        self.waiting_for_you = True
+        try:
+            return self._ask_and_hear(question)
+        finally:
+            self.waiting_for_you = False
+
+    def _ask_and_hear(self, question: str) -> Optional[str]:
         self._questions += 1
         self._say('ask', question, needs='voice')
         logger.info("AI action: asked you a question")

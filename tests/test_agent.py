@@ -1448,6 +1448,15 @@ class RunnerTests(AgentTestCase):
         self.assertEqual(runner.handle('move them back', fresh=False), CANCELLED)
         self.assertFalse(runner.changed_anything(), 'a new request starts with nothing done')
 
+    # The listener keeps quiet for the whole question, not only while it records.
+    def test_she_waits_for_you_through_a_question(self):
+        seen = []
+        runner = self.runner("make_folder('downloads', 'Docs')", asks=['Which folder?'])
+        runner.hear = lambda stop: seen.append(runner.waiting_for_you) or 'downloads'
+        runner.handle('make a folder')
+        self.assertEqual(seen, [True])
+        self.assertFalse(runner.waiting_for_you)
+
     def test_a_delete_needs_the_password(self):
         from koli.agent.runner import CANCELLED, RAN
         a = self.file(self.downloads, 'a.tmp')

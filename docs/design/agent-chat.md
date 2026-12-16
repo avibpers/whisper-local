@@ -49,7 +49,9 @@ word.
   What you say then:
   - only "stop" (or another stop word): the request stops, and nothing you said
     meanwhile starts;
-  - a fixed command ("music"): it runs, and she goes on with her request;
+  - a fixed command ("music"): it runs, and she goes on with her request; a
+    saved AI command (or "undo last action") stops her request and runs after
+    it, alone, since it needs the agent she is using;
   - anything else: the request is stopped (between its steps: a model call or a
     step already started finishes first), then your message runs. When the
     stopped request had changed nothing yet (bringing up a window or opening an
@@ -62,8 +64,11 @@ word.
   - several messages before the next request starts are joined in order.
   Two requests never run at once: the next waits for the stopped one to end,
   and after 5 s the window says "Still stopping the last request…".
-- **Her question or password comes first.** While she listens for your answer
-  or your password, what you say is that answer, never a new message.
+- **Her question or password comes first.** From the moment she asks until she
+  has your answer, your password (between its tries too) or your click, the
+  listener hears nothing for the conversation (`AgentRunner.waiting_for_you`):
+  what you say is that answer, never a new message. Cancel in the window still
+  stops her.
 - **Dictation waits while she works**, as before: a dictation would type into
   the app she is working in. Noise Whisper wasn't sure of never stops her.
 - **Not in this version:** typing in the window, moving it to a remembered place,
