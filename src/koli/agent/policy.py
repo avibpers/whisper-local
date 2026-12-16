@@ -9,7 +9,8 @@
 # is in it; the reviewer's rating ('risk') is on the operation. A step in
 # another app (agent/desktop.py) is weighed the same way, with Koli's own
 # list of words that mean sending, paying or removing. An Enter after text
-# written into a window runs at once only when the text is your own words.
+# written into a window you named runs at once only when the text is your own
+# words; a command line or text of several lines always asks.
 
 import os
 import re
@@ -85,6 +86,10 @@ def level(ops: List[dict], folders: Folders, mismatch: str = '') -> tuple:
     for op in ops:
         if op.get('op') == 'send':
             reasons.extend(send_reasons(op))
+        elif op.get('op') == 'window':
+            reasons.extend(window_reasons(op))
+        elif op.get('op') == 'paste':
+            reasons.extend(write_reasons(op))
         elif op.get('op') == 'system':
             reasons.extend(system_reasons(op))
         elif op.get('op') == 'ui':
@@ -93,6 +98,7 @@ def level(ops: List[dict], folders: Folders, mismatch: str = '') -> tuple:
             reasons.extend(drive_reasons(op, folders))
     if mismatch:
         reasons.append(f"may not be what you asked: {mismatch}")
+    reasons = list(dict.fromkeys(reasons))      # "types into a command line" once, not per step
     return (PASSWORD if reasons else RUN), reasons
 
 
@@ -101,39 +107,73 @@ def level(ops: List[dict], folders: Folders, mismatch: str = '') -> tuple:
 # window you named, and Enter, runs at once, as dictation with auto-send does.
 # Any other text that would go out with the Enter waits for your password.
 
-# A word right before your words that turns them around ("don't push to main").
-NEGATIONS = frozenset({'dont', 'not', 'never', 'no', 'לא', 'אל', 'אסור', 'בלי'})
+# The word right before your words must be one that hands them over ("tell
+# it …", "תגיד לו …") or the window's name you said ("tell Soul …"): a list
+# of what turns them around ("don't", "shouldn't", "ואל") can never be whole.
+ROUTING_BEFORE = frozenset({'it', 'him', 'her', 'them', 'say', 'write', 'type', 'saying', 'that',
+                            'לו', 'לה', 'להם', 'תגיד', 'תכתוב', 'כתוב', 'תרשום', 'תאמר', 'תענה'})
 # Words that may follow your words in the sentence: they only route them.
 ROUTING_WORDS = frozenset({'and', 'send', 'it', 'then', 'press', 'enter', 'please', 'now',
                            'ו', 'שלח', 'ושלח', 'תשלח', 'ותשלח', 'עכשיו', 'בבקשה'})
 # Why a send whose words were yours still asks: the window was a weak match.
 WEAK_WINDOW = 'the window was found by part of its title'
+# Text typed into a command line runs there: always your password.
+CONSOLE = 'types into a command line'
+MULTI_LINE = 'writes more than one line'
 
 
 # Whether `text` is exactly words you said in `sentence`: one unbroken run of
-# them, not right after a negation, followed by nothing but routing words or
-# the target window's name (`window_words`). Punctuation and case don't count.
-def own_words(text: str, sentence: str, window_words: Iterable[str] = ()) -> bool:
+# them, right after a word that hands them over or the window name you said
+# (`said_name`, window()'s argument), followed by nothing but routing words or
+# that name. Punctuation and case don't count; a line break is never yours.
+def own_words(text: str, sentence: str, said_name: str = '') -> bool:
     from ..utils import normalize_spoken
+    if '\n' in (text or '') or '\r' in (text or ''):
+        return False
     said = normalize_spoken(text).split()
     heard = normalize_spoken(sentence).split()
     if not said:
         return False
-    may_follow = set(ROUTING_WORDS)
-    for name in window_words:
-        may_follow.update(normalize_spoken(str(name or '')).split())
-    for start in range(len(heard) - len(said) + 1):
+    name_words = set(normalize_spoken(str(said_name or '')).split())
+    may_precede = ROUTING_BEFORE | name_words
+    may_follow = ROUTING_WORDS | name_words
+    for start in range(1, len(heard) - len(said) + 1):
         if heard[start:start + len(said)] != said:
             continue
-        if start > 0 and heard[start - 1] in NEGATIONS:
+        if heard[start - 1] not in may_precede:
             continue
         if all(word in may_follow for word in heard[start + len(said):]):
             return True
     return False
 
 
+# Whether this op's app is a command line (cmd, PowerShell, a terminal).
+def _console(op: dict) -> bool:
+    from .actions import CONSOLES
+    return str(op.get('app') or op.get('exe') or '').lower() in CONSOLES
+
+
+# Why bringing up a window needs your password: only a command line.
+def window_reasons(op: dict) -> List[str]:
+    return [CONSOLE] if _console(op) else []
+
+
+# Why text write() puts in a window needs your password ([] for one line in
+# an app that isn't a command line).
+def write_reasons(op: dict) -> List[str]:
+    if 'own_words' not in op:
+        return []                 # paste(): as today
+    reasons = [CONSOLE] if _console(op) else []
+    text = op.get('text') or ''
+    if '\n' in text or '\r' in text:
+        reasons.append(MULTI_LINE)
+    return reasons
+
+
 # Why one Enter needs your password ([] when it sends only your own words).
 def send_reasons(op: dict) -> List[str]:
+    if _console(op):
+        return [CONSOLE]
     if op.get('own_words'):
         return []
     return [op.get('ask_reason') or "sends text you didn't say yourself"]

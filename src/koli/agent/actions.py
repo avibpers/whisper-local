@@ -777,26 +777,25 @@ class Recorder:
         self._desktop = number
         self.ops.append({'op': 'desktop', 'number': number})
 
-    # The window write() and send() work in: window()'s, else the one you are in.
+    # The window write() and send() work in: window()'s, else the one you
+    # are in, as (handle, exe).
     def _write_target(self, doing: str) -> tuple:
         if self._target:
-            target = self._target
-            return target['hwnd'], target['exe'], (target['name'], Path(target['exe']).stem, target['title'])
+            return self._target['hwnd'], self._target['exe']
         info = self._your_window(doing)
-        exe = info.get('exe') or ''
-        return (info.get('hwnd') or info.get('pid'), exe,
-                (Path(exe).stem if exe else '', info.get('title') or ''))
+        return info.get('hwnd') or info.get('pid'), info.get('exe') or ''
 
     # Writes `text` in the target window as paste() does, noting whether it
-    # is words you said yourself.
+    # is words you said yourself. Only into a window you named: the owner
+    # approved your own words into a NAMED window running freely.
     def write(self, text) -> None:
         text = str(text or '')
         if not text.strip():
             raise ActionError('Nothing to write')
         from .policy import own_words
-        window, exe, window_words = self._write_target('write there')
-        self.ops.append({'op': 'paste', 'text': text[:MAX_TEXT], 'app': exe, 'window': window,
-                         'own_words': own_words(text, self.sentence, window_words)})
+        window, exe = self._write_target('write there')
+        own = bool(self._target) and own_words(text, self.sentence, self._target['name'])
+        self.ops.append({'op': 'paste', 'text': text[:MAX_TEXT], 'app': exe, 'window': window, 'own_words': own})
 
     # Presses Enter in the target window. Free only when what it sends is
     # your words alone: the one text written there since the last Enter, by
@@ -804,7 +803,7 @@ class Recorder:
     def send(self) -> None:
         from .policy import WEAK_WINDOW
         from .world import SCORE_MAIN_OR_APP
-        window, exe, _ = self._write_target('press Enter there')
+        window, exe = self._write_target('press Enter there')
         since = []
         for op in reversed(self.ops):
             if op['op'] == 'send':
@@ -815,6 +814,8 @@ class Recorder:
         own = (len(since) == 1 and since[0] is last and last.get('window') == window
                and bool(last.get('own_words')))
         op = {'op': 'send', 'window': window, 'app': exe, 'own_words': own}
+        if last.get('op') == 'paste' and last.get('window') == window:
+            op['text'] = last['text']     # what this Enter sends, shown on the bubble whole
         if own and self._target and self._target['score'] < SCORE_MAIN_OR_APP:
             op.update(own_words=False, ask_reason=WEAK_WINDOW)
         self.ops.append(op)
@@ -1341,8 +1342,7 @@ def describe(ops: List[dict], limit: int = 4, past: bool = False) -> List[str]:
             lines.append(f"Run your command “{a}”")
         elif kind == 'paste' and 'own_words' in group[0]:
             op = group[0]       # by write(): the words are shown, as you'd say them
-            shown = op['text'] if len(op['text']) <= 40 else op['text'][:39] + '…'
-            lines.append(f"Write “{shown}” in {_app_name(op.get('app'))}")
+            lines.append(f"Write “{_whole(op['text'])}” in {_app_name(op.get('app'))}")
         elif kind == 'paste':
             op = group[0]
             lines.append(f"Paste {_chars(op['text'])} in {op.get('app') or 'the app you are in'}")
@@ -1351,7 +1351,9 @@ def describe(ops: List[dict], limit: int = 4, past: bool = False) -> List[str]:
         elif kind == 'desktop':
             lines.append(f"Go to desktop {group[0]['number']}")
         elif kind == 'send':
-            lines.append(f"Press Enter in {_app_name(group[0].get('app'))}")
+            op = group[0]
+            sends = f" to send “{_whole(op['text'])}”" if op.get('text') else ''
+            lines.append(f"Press Enter in {_app_name(op.get('app'))}{sends}")
         elif kind == 'copy_text':
             lines.append(f"Copy {_chars(group[0]['text'])} to the clipboard")
         elif kind == 'drive':
@@ -1381,6 +1383,18 @@ PAST = {'Move ': 'Moved ', 'Copy ': 'Copied ', 'Rename ': 'Renamed ', 'Delete ':
         'Right-click ': 'Right-clicked ', 'Double-click ': 'Double-clicked ', 'Triple-click ': 'Triple-clicked ',
         'Type ': 'Typed ', 'Drag ': 'Dragged ', 'Draw ': 'Drew ', 'Wait ': 'Waited ', 'Read ': 'Read ',
         'Bring up ': 'Brought up ', 'Go to ': 'Went to '}
+
+
+# Text you approve is shown whole up to SHOWN_TEXT characters, and what is
+# left out is counted: never a silent cut.
+SHOWN_TEXT = 500
+
+
+def _whole(text: str) -> str:
+    text = text or ''
+    if len(text) <= SHOWN_TEXT:
+        return text
+    return f"{text[:SHOWN_TEXT]}… (+{len(text) - SHOWN_TEXT} more characters)"
 
 
 # "soul.exe" as the bubble names it: "soul" ("the app you are in" when unknown).

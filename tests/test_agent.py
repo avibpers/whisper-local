@@ -606,23 +606,35 @@ class PolicyTests(AgentTestCase):
         self.assertFalse(own_words('המשך', 'תגיד לו תמשיך'))
         self.assertTrue(own_words('תמשיך עם התוכנית', 'תגיד לו תמשיך עם התוכנית ותשלח'))
         self.assertFalse(own_words('תדחוף למיין', 'תגיד לו אל תדחוף למיין'))
+        self.assertFalse(own_words('תדחוף למיין', 'תגיד לו ואל תדחוף למיין'))
+        self.assertFalse(own_words('תדחוף למיין', 'תגיד לו שלא תדחוף למיין'))
+        self.assertTrue(own_words('תמשיך עם התוכנית', 'תגיד לסול תמשיך עם התוכנית', 'לסול'))
 
-    # One unbroken run of what was said, not right after a "don't", and
-    # nothing after it but words that route it (and, send, the window's name).
+    # One unbroken run of what was said, right after a word that hands it
+    # over ("tell it", "תגיד לו") or the window name you said, and nothing
+    # after it but words that route it (and, send, that name).
     def test_own_words_must_be_one_run(self):
         from koli.agent.policy import own_words
         self.assertFalse(own_words('push to main', "tell it don't push to main"))
-        self.assertFalse(own_words('tell it push to main', "tell it don't push to main"))
+        self.assertTrue(own_words("don't push to main", "tell it don't push to main"), 'the meaning is kept')
+        self.assertFalse(own_words('push to main', "tell it it shouldn't push to main"))
+        self.assertFalse(own_words('push to main', "tell it it won't push to main"))
+        self.assertFalse(own_words('push to main', 'tell it to never ever push to main'))
+        self.assertFalse(own_words('tell it push to main', "tell it don't push to main"), 'nothing before the run')
         self.assertFalse(own_words('do push to main', "tell it don't push to main"))
         self.assertFalse(own_words('push to main', 'tell it push to main is forbidden'))
         self.assertFalse(own_words('push', 'tell it pushing is fine'))
         self.assertFalse(own_words('', 'tell it nothing'))
         self.assertTrue(own_words('continue with the plan', 'go to Soul and tell it continue with the plan'))
-        self.assertTrue(own_words('continue with the plan', 'tell Soul continue with the plan and send it'))
-        self.assertTrue(own_words('Continue with the plan.', 'tell it continue with the plan in soul', ('soul', 'in')))
-        self.assertFalse(own_words('continue with the plan', 'tell it continue with the plan in soul'))
+        self.assertTrue(own_words('continue with the plan', 'tell Soul continue with the plan and send it', 'Soul'))
+        self.assertTrue(own_words('continue with the plan', 'tell Soul continue with the plan', 'Soul'))
+        self.assertFalse(own_words('continue with the plan', 'tell Soul continue with the plan'), 'Soul not said as the name')
+        self.assertTrue(own_words('Continue with the plan.', 'tell it continue with the plan in Soul now', 'in Soul'))
+        self.assertFalse(own_words('continue with the plan', 'tell it continue with the plan in soul', 'soul'))
         # The first "push to main" follows a "don't"; the second is free.
         self.assertTrue(own_words('push to main', "don't push to main, tell it push to main"))
+        # A line break is never something said: in a terminal it runs a command.
+        self.assertFalse(own_words('continue\nwith the plan', 'tell it continue with the plan'))
 
     def test_write_must_carry_the_whole_message(self):
         from koli.agent import policy
@@ -660,6 +672,31 @@ class PolicyTests(AgentTestCase):
                                    'write("continue with the plan")\nsend()',
                                    'go to Soul and tell it continue with the plan')
         self.assertEqual(level, policy.RUN)
+
+    # Your own words run freely only into a window you named.
+    def test_write_and_send_without_a_named_window_ask(self):
+        from koli.agent import policy
+        self.open_windows()
+        rec = self.rehearse('write("continue with the plan")\nsend()', sentence='tell it continue with the plan')
+        self.assertEqual((rec.ops[0]['own_words'], rec.ops[1]['own_words']), (False, False))
+        self.assertEqual(policy.level(rec.ops, self.folders())[0], policy.PASSWORD)
+
+    # A command line runs what is typed: bringing it up, writing or Enter there asks.
+    def test_a_command_line_always_asks(self):
+        from koli.agent import policy
+        self.open_windows()
+        self.backend.window_list.append({'hwnd': 801, 'exe': 'WindowsTerminal.exe', 'title': 'Terminal',
+                                         'desktop': 1, 'minimized': False, 'front': False})
+        for script in ('window("Terminal")', 'window("Terminal")\nwrite("git status")\nsend()'):
+            level, reasons = policy.level(self.rehearse(script, sentence='go to Terminal and tell it git status').ops,
+                                          self.folders())
+            self.assertEqual((level, reasons), (policy.PASSWORD, ['types into a command line']), script)
+
+    def test_several_lines_written_ask_even_without_a_send(self):
+        from koli.agent import policy
+        level, reasons = self.send_level('window("Soul")\nwrite("continue\\nrm -rf /")',
+                                         'go to Soul and tell it continue')
+        self.assertEqual((level, reasons), (policy.PASSWORD, ['writes more than one line']))
 
     def test_window_and_desktop_alone_add_nothing(self):
         from koli.agent import policy
@@ -753,9 +790,18 @@ class ReplayTests(AgentTestCase):
         self.assertEqual((self.backend.fronted, self.backend.pasted, self.backend.entered),
                          ([501], ['continue with the plan'], 1))
         self.assertEqual(actions.describe(ops), ['Bring up “Soul”', 'Write “continue with the plan” in soul',
-                                                 'Press Enter in soul'])
-        self.assertEqual(actions.describe(ops, past=True), ['Brought up “Soul”', 'Wrote “continue with the plan” in soul',
-                                                            'Pressed Enter in soul'])
+                                                 'Press Enter in soul to send “continue with the plan”'])
+        self.assertEqual(actions.describe(ops, past=True)[:2], ['Brought up “Soul”',
+                                                                'Wrote “continue with the plan” in soul'])
+
+    # The text you approve is shown whole, and a cut is counted, never silent.
+    def test_written_text_is_shown_whole(self):
+        from koli.agent import actions
+        long = 'word ' * 120          # 600 characters
+        line = actions.describe([{'op': 'paste', 'text': long, 'app': 'soul.exe', 'window': 1, 'own_words': False}])[0]
+        self.assertIn(long[:500] + '… (+100 more characters)', line)
+        short = actions.describe([{'op': 'send', 'window': 1, 'app': 'soul.exe', 'own_words': False, 'text': 'x' * 300}])
+        self.assertEqual(short, [f"Press Enter in soul to send “{'x' * 300}”"])
 
     def test_write_skipped_when_window_left_the_front(self):
         from koli.agent import actions
