@@ -5,6 +5,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
 ## [Unreleased]
 
 ### Added
+- **Koli uses every control in your apps, the mouse too.** Working in an app, she can now
+  click, drag and draw at any spot she sees in the window's picture, not only on named
+  buttons: a drawing canvas, a map, a game, an icon with no label. "Draw a house" draws
+  it, line by line. She can also triple-click, type without wiping a field, drag one
+  item onto another, click with Ctrl or Shift held, scroll under a spot, wait for a page
+  to load, read and copy the clipboard, move and resize windows, and work in menus and
+  pop-ups that open on top. Needs the keyboard and mouse fallback and "Show the AI the
+  app's screen"; a spot is named after the button under it, so a click on "Delete" by
+  its spot still asks for your password. Apps that aren't in the Start menu (Store
+  apps) open by name.
 - **Koli in the meeting.** While a meeting runs, the panel has a Koli section with a
   mode picker. Insights keeps short notes (the topic now, decisions, tasks, open
   questions) and gives you What now?, What should I answer?, Catch me up and + Task.
@@ -108,6 +118,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
   chat's language when unsure" turns it off (`docs/design/chat-language.md`).
 
 ### Fixed
+- **An AI action that moves or resizes a window works.** It sent agent-desktop the wrong
+  arguments and failed.
 - **The meeting panel's collapse arrow works with the mouse again.** The click that
   collapsed the panel also reached the pill it had just become, which expanded it at once.
 - An AI answer that stopped arriving in time was logged as a crash with a traceback

@@ -152,6 +152,11 @@ class FakeDesktop:
         cmd = args[0]
         if cmd == 'list-apps':
             return {'ok': True, 'data': {'apps': [{'name': f"{a}.exe"} for a in self.controls]}}
+        if cmd == 'list-displays':
+            return {'ok': True, 'data': [{'bounds': {'x': 0, 'y': 0, 'width': 1920, 'height': 1080},
+                                          'is_primary': True, 'scale': 1.0}]}
+        if cmd == 'list-surfaces':
+            return {'ok': True, 'data': {'surfaces': []}}
         opt = lambda flag: args[args.index(flag) + 1] if flag in args else None
         if cmd in ('find', 'snapshot'):
             app = opt('--app')

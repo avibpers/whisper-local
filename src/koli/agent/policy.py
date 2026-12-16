@@ -186,7 +186,8 @@ def ui_reasons(op: dict) -> List[str]:
     what = op.get('explain') or ui_line(op)
     if op.get('action') == 'close_app':
         return [f"{what}: unsaved work there may be lost"]
-    found = ui_dangers(f"{op.get('name', '')} {op.get('option', '')}")
+    # A drag is judged by where it drops too: a file onto "Delete", a card onto "Send".
+    found = ui_dangers(f"{op.get('name', '')} {op.get('option', '')} {op.get('to_name', '')}")
     if op.get('action') == 'set_text' and (op.get('old_length') or 0) > UI_LONG_TEXT:
         found.append('writes over the text already there')
     if found:
