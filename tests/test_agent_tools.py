@@ -4,13 +4,14 @@
 # stats, background browser), expanded agent-desktop controls, window
 # management, notifications, and automatic --headed fallback.
 
+import json
 import os
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from src.koli import llm
-from src.koli.agent import actions, desktop, planner, runner, sandbox
+from src.koli.agent import actions, desktop, planner, policy, runner, sandbox
 from src.koli.agent.approval import Approval
 from src.koli.agent.journal import Journal
 from src.koli.llm.transports import gemini as gemini_wire
@@ -256,6 +257,250 @@ class TestDesktopExpansionAndHeadedFallback(unittest.TestCase):
         )
         self.assertIn('conversation_so_far', msgs[1]['content'])
         self.assertIn('08-931-1200', msgs[1]['content'])
+
+
+class TestEveryControl(unittest.TestCase):
+    # A window as agent-desktop reports it: bounds with Windows' invisible
+    # border (7 px left, right and bottom at 100%), the picture without it.
+    WINDOW = {'x': 929.0, 'y': -1440.0, 'width': 523.0, 'height': 693.0}
+    SHOT = {'width': 509, 'height': 686}
+
+    def geometry(self, sent_width=509):
+        image = {'width': sent_width, 'height': round(686 * sent_width / 509)}
+        return desktop._geometry(self.WINDOW, self.SHOT, image, 'w-1')
+
+    # The picture's top left is the window's corner past the border, and a
+    # point of a shrunken picture scales back to screen pixels.
+    def test_a_point_of_the_picture_is_a_point_of_the_screen(self):
+        geometry = self.geometry()
+        self.assertEqual(desktop.to_screen(geometry, 0, 0), (936, -1440))
+        self.assertEqual(desktop.to_screen(geometry, 100, 50), (1036, -1390))
+        self.assertEqual(desktop.to_screen(geometry, 9999, -5), (936 + 508, -1440), 'kept inside the picture')
+        half = self.geometry(sent_width=254)
+        self.assertEqual(desktop.to_screen(half, 50, 25)[0], round(936 + 50 * 509 / 254))
+
+    # Maximized on a 125% screen: 9 px past every edge, the top too.
+    def test_a_maximized_window_loses_its_border_on_every_side(self):
+        geometry = desktop._geometry({'x': 2549, 'y': -1460, 'width': 2578, 'height': 1398},
+                                     {'width': 2560, 'height': 1380}, {'width': 1280, 'height': 690}, 'w-2')
+        self.assertEqual(desktop.to_screen(geometry, 0, 0), (2558, -1451))
+
+    def test_a_controls_middle_is_shown_as_a_point_of_the_picture(self):
+        geometry = self.geometry()
+        self.assertEqual(desktop.to_picture(geometry, {'x': 1036, 'y': -1400, 'width': 20, 'height': 10}), (110, 45))
+        self.assertIsNone(desktop.to_picture(geometry, {'x': 5000, 'y': 0, 'width': 10, 'height': 10}))
+
+    def test_a_point_is_named_after_the_smallest_control_under_it(self):
+        hits = [{'name': 'Toolbar', 'role': 'group', 'bounds': {'x': 0, 'y': 0, 'width': 500, 'height': 50}},
+                {'name': 'Send', 'role': 'button', 'bounds': {'x': 100, 'y': 10, 'width': 40, 'height': 20}}]
+        self.assertEqual(desktop.control_at(hits, 110, 20)['name'], 'Send')
+        self.assertEqual(desktop.control_at(hits, 300, 20)['name'], 'Toolbar')
+        self.assertIsNone(desktop.control_at(hits, 300, 300))
+
+    def test_parse_step_reads_every_new_step_word(self):
+        parsed = planner.parse_step(json.dumps({'steps': [
+            {'do': 'click_at', 'x': 10, 'y': 20, 'button': 'right', 'count': 2, 'modifiers': ['ctrl'], 'risk': 'read'},
+            {'do': 'drag', 'from': [1, 2], 'to': [3, 4]},
+            {'do': 'drag', 'control': 3, 'to_control': 7},
+            {'do': 'draw', 'strokes': [[[0, 0], [10, 0], [10, 10]], [[5, 5]]]},
+            {'do': 'triple_click', 'control': 2},
+        ]}))
+        self.assertEqual([s['action'] for s in parsed['steps']],
+                         ['mouse_click', 'drag_points', 'drag', 'draw'])
+        click, line, card, drawing = parsed['steps']
+        self.assertEqual((click['button'], click['count'], click['modifiers']), ('right', 2, ['ctrl']))
+        self.assertEqual((line['from'], line['to']), ([1.0, 2.0], [3.0, 4.0]))
+        self.assertEqual(card['to_control'], 7)
+        self.assertEqual(len(drawing['strokes']), 2)
+        more = planner.parse_step(json.dumps({'steps': [
+            {'do': 'type', 'control': 4, 'text': 'hi'}, {'do': 'wait', 'seconds': 3},
+            {'do': 'read_clipboard'}, {'do': 'move_window', 'x': -100, 'y': 0},
+            {'do': 'click_at'}]}))
+        self.assertEqual([s['action'] for s in more['steps']], ['type', 'wait', 'clipboard_get', 'window_move'],
+                         'a click_at without a point is dropped')
+
+    # She is told about points only when she can use them.
+    def test_points_are_offered_only_with_a_picture_and_the_mouse(self):
+        geometry = self.geometry()
+        control = {'n': 1, 'role': 'button', 'name': 'Pen', 'bounds': {'x': 1036, 'y': -1400, 'width': 20, 'height': 10}}
+        view = {'app': 'chrome', 'controls': [control], 'image': {'mime': 'image/jpeg', 'data': 'x'},
+                'geometry': geometry, 'pointing': True}
+        system, user = planner.step_messages('draw a house', view, [], [], 1, 8)
+        self.assertIn('click_at', system['content'])
+        self.assertIn('509×686', system['content'])
+        self.assertIn('1 button: Pen @ 110,45', user['content'])
+        self.assertNotIn("isn't in the list can't be pressed", system['content'])
+        system, user = planner.step_messages('draw a house', {**view, 'pointing': False}, [], [], 1, 8)
+        self.assertNotIn('click_at', system['content'])
+        self.assertNotIn('@ 110,45', user['content'])
+
+    # Raw points name no window: the window comes to the front and must be
+    # where it was, and negative coordinates are written with "=".
+    def test_a_click_at_a_point_checks_the_window_first(self):
+        calls = []
+
+        def call(args):
+            calls.append(list(args))
+            if args[0] == 'list-windows':
+                return {'ok': True, 'data': [{'id': 'w-1', 'bounds': dict(self.WINDOW)}]}
+            return {'ok': True, 'data': {}}
+        op = {'op': 'ui', 'action': 'mouse_click', 'app': 'chrome', 'name': 'a spot', 'x': 1036, 'y': -1390,
+              'button': 'left', 'count': 1, 'modifiers': ['shift'], 'window': 'w-1', 'window_bounds': dict(self.WINDOW)}
+        self.assertEqual(desktop.perform(op, call, headed=True), ('done', ''))
+        self.assertEqual(calls[0], ['focus-window', '--window-id', 'w-1'])
+        self.assertEqual(calls[-1], ['mouse-click', '--headed', '--xy=1036,-1390', '--button', 'left',
+                                     '--count', '1', '--modifiers=shift'])
+        moved = {**self.WINDOW, 'x': 100.0}
+        calls.clear()
+        status, why = desktop.perform(op, lambda a: calls.append(a) or (
+            {'ok': True, 'data': [{'id': 'w-1', 'bounds': moved}]} if a[0] == 'list-windows' else {'ok': True}),
+            headed=True)
+        self.assertEqual((status, why), ('skipped', 'the window moved since Koli looked at it'))
+        self.assertFalse(any(a[0] == 'mouse-click' for a in calls))
+        self.assertEqual(desktop.perform(op, call, headed=False)[0], 'failed', 'no mouse without the fallback')
+
+    # A fake agent-desktop for steps at a point: the window is where it was.
+    def point_call(self, calls, replies=None):
+        def call(args):
+            calls.append(list(args))
+            if args[0] == 'list-windows':
+                return {'ok': True, 'data': [{'id': 'w-1', 'bounds': dict(self.WINDOW)}]}
+            return (replies or {}).get(args[0], {'ok': True, 'data': {}})
+        return call
+
+    PLACE = {'window': 'w-1', 'window_bounds': WINDOW}
+
+    def test_a_drawing_is_short_drags_joined_end_to_end(self):
+        calls = []
+        op = {'op': 'ui', 'action': 'draw', 'app': 'chrome', 'name': 'a spot',
+              'strokes': [[[0, 0], [10, 0], [10, -10]], [[5, 5]]], **self.PLACE}
+        status, _ = desktop.perform(op, self.point_call(calls), headed=True)
+        self.assertEqual(status, 'done')
+        batches = [a for a in calls if a[:2] == ['--headed', 'batch']]
+        self.assertEqual(len(batches), 1, 'one batch')
+        entries = json.loads(batches[0][2])
+        self.assertEqual([(e['command'], e['args'].get('from_xy') or e['args'].get('xy'), e['args'].get('to_xy'))
+                          for e in entries],
+                         [('drag', '0,0', '10,0'), ('drag', '10,0', '10,-10'), ('mouse-click', '5,5', None)])
+        calls.clear()
+        long_stroke = [[[i, 0] for i in range(40)]]
+        desktop.perform({**op, 'strokes': long_stroke}, self.point_call(calls), headed=True)
+        self.assertEqual(sum(a[1:2] == ['batch'] for a in calls), 5, '39 lines go in batches of 8')
+
+    # A batch can answer ok while one of its lines failed: the drawing stops there.
+    def test_a_line_that_failed_inside_a_batch_fails_the_drawing(self):
+        reply = {'ok': True, 'data': {'results': [{'ok': True}, {'ok': False, 'error': {'message': 'occluded'}}],
+                                      'not_started_entries': 0}}
+        op = {'op': 'ui', 'action': 'draw', 'app': 'chrome', 'name': 'a spot',
+              'strokes': [[[0, 0], [10, 0], [20, 0]]], **self.PLACE}
+        self.assertEqual(desktop.perform(op, self.point_call([], {'--headed': reply}), headed=True),
+                         ('failed', 'occluded'))
+
+    # A point that can't be tied to its window is never sent.
+    def test_a_point_without_its_window_is_not_sent(self):
+        calls = []
+        op = {'op': 'ui', 'action': 'mouse_click', 'app': 'chrome', 'name': 'a spot', 'x': 5, 'y': 5}
+        self.assertEqual(desktop.perform(op, lambda a: calls.append(a) or {'ok': True}, headed=True)[0], 'skipped')
+        refused = lambda a: calls.append(a) or ({'ok': False, 'error': {'code': 'X'}} if a[0] == 'focus-window'
+                                                else {'ok': True, 'data': []})
+        self.assertEqual(desktop.perform({**op, **self.PLACE}, refused, headed=True)[0], 'skipped')
+        self.assertFalse(any(a[0] == 'mouse-click' for a in calls))
+
+    # A drop target is judged by the password gate like the control dragged.
+    def test_dragging_onto_delete_asks_for_the_password(self):
+        drag = {'op': 'ui', 'action': 'drag', 'app': 'Explorer', 'name': 'notes.pdf', 'to_name': 'Delete',
+                'live': True, 'risk': 'read'}
+        self.assertTrue(policy.ui_reasons(drag))
+        self.assertEqual(policy.ui_reasons({**drag, 'to_name': 'Archive'}), [])
+
+    # A drag with "to_control" is by numbers even when the answer also echoes points.
+    def test_a_drag_onto_a_control_stays_one_even_with_points_echoed(self):
+        parsed = planner.parse_step(json.dumps({'steps': [
+            {'do': 'drag', 'control': 3, 'to_control': 7, 'from': [0, 0], 'to': [0, 0]}]}))
+        self.assertEqual(parsed['steps'][0]['action'], 'drag')
+
+    # What the clipboard holds reaches the AI's next round, never the history.
+    def test_clipboard_text_goes_to_the_next_round_only(self):
+        import threading
+        from src.koli.agent import app_memory, app_steps
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = _FakeBackend(tmp)
+            backend.desktop_reply = lambda a: ({'ok': True, 'data': {'found': True, 'text': 'secret 4411'}}
+                                               if a[0] == 'clipboard-get' else {'ok': True, 'data': {}})
+            steps = app_steps.AppSteps(lambda *a, **k: None, backend, app_memory.AppMemory(os.path.join(tmp, 'm')),
+                                       say=lambda *a, **k: None, approve=lambda *a: True, cancel=threading.Event())
+            steps.sentence, steps.app, steps.ops, steps.results, steps.trail = 'x', 'chrome', [], [], []
+            op = steps._op({}, None, {'action': 'clipboard_get', 'risk': 'read'})
+            self.assertEqual(steps._do(op), 'done')
+            self.assertIn('secret 4411', steps.trail[-1])
+            self.assertNotIn('secret', json.dumps(steps.ops) + json.dumps(steps.results))
+
+    def test_the_commands_that_were_sent_wrong_now_match_the_program(self):
+        calls = []
+        call = lambda a: calls.append(list(a)) or {'ok': True}
+        desktop.perform({'op': 'ui', 'action': 'window_move', 'app': 'chrome', 'x': -2500, 'y': 10}, call)
+        desktop.perform({'op': 'ui', 'action': 'window_resize', 'app': 'chrome', 'width': 900, 'height': 700}, call)
+        desktop.perform({'op': 'ui', 'action': 'drag', 'app': 'chrome', 'name': 'Card', 'ref': '@s1:e1',
+                         'target_ref': '@s1:e9'}, call, headed=True)
+        desktop.perform({'op': 'ui', 'action': 'mouse_wheel', 'app': 'chrome', 'x': 5, 'y': 6, 'dx': 0, 'dy': -3,
+                         **self.PLACE}, self.point_call(calls), headed=True)
+        self.assertEqual(calls[0], ['move-window', '--app', 'chrome', '--x=-2500', '--y=10'])
+        self.assertEqual(calls[1], ['resize-window', '--app', 'chrome', '--width=900', '--height=700'])
+        self.assertEqual(calls[2][:6], ['drag', '--headed', '--from', '@s1:e1', '--to', '@s1:e9'])
+        self.assertEqual(calls[-1][:6], ['mouse-wheel', '--headed', '--x=5', '--y=6', '--dx=0', '--dy=-3'])
+
+    def test_waiting_and_the_clipboard(self):
+        replies = {'clipboard-get': {'ok': True, 'data': {'found': True, 'type': 'text', 'text': 'order 4411'}}}
+        calls = []
+        call = lambda a: calls.append(list(a)) or replies.get(a[0], {'ok': True})
+        op = {'op': 'ui', 'action': 'clipboard_get', 'app': 'x'}
+        self.assertEqual(desktop.perform(op, call), ('done', 'read 10 characters'))
+        self.assertEqual(op['read_text'], 'order 4411')
+        desktop.perform({'op': 'ui', 'action': 'wait', 'app': 'chrome', 'seconds': 60}, call)
+        self.assertEqual(calls[-1], ['wait', '10000'], 'at most 10 s')
+        desktop.perform({'op': 'ui', 'action': 'wait', 'app': 'chrome', 'text': 'Saved', 'seconds': 4}, call)
+        self.assertEqual(calls[-1], ['wait', '--text', 'Saved', '--app', 'chrome', '--timeout', '4000'])
+
+    # In the loop: a point of the picture becomes a point of the screen, named
+    # after the control it lands on (the password gate reads that), and a run
+    # with points is no recipe for memory.
+    def test_the_loop_turns_points_into_screen_steps_and_remembers_no_recipe(self):
+        import threading
+        from src.koli.agent import app_memory, app_steps
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = app_memory.AppMemory(os.path.join(tmp, 'agent'))
+            steps = app_steps.AppSteps(lambda *a, **k: None, _FakeBackend(tmp), memory, say=lambda *a, **k: None,
+                                       approve=lambda *a: True, cancel=threading.Event())
+            steps.sentence, steps.app, steps.ops, steps.results, steps.trail = 'draw a house', 'chrome', [], [], []
+            view = {'geometry': self.geometry(), 'window': 'w-1', 'pointing': True,
+                    'hits': [{'name': 'Delete all', 'role': 'button',
+                              'bounds': {'x': 1030, 'y': -1400, 'width': 20, 'height': 20}}]}
+            click = steps._op(view, None, {'action': 'mouse_click', 'x': 100, 'y': 45, 'button': 'left',
+                                           'count': 1, 'modifiers': [], 'risk': 'read'})
+            self.assertEqual((click['x'], click['y'], click['name']), (1036, -1395, 'Delete all'))
+            self.assertTrue(policy.ui_reasons({**click, 'live': True}), 'a danger word under the point asks')
+            drawing = steps._op(view, None, {'action': 'draw', 'strokes': [[[0, 0], [10, 0]]], 'risk': 'change'})
+            self.assertEqual(drawing['strokes'], [[[936, -1440], [946, -1440]]])
+            self.assertEqual(drawing['name'], 'a spot')
+            steps.ops, steps.results = [drawing], [{'status': 'done'}]
+            steps._end(app_steps.RAN, 'Drew a house')
+            self.assertIsNone(memory.recipe('chrome', 'draw a house'))
+
+    # An app the Start menu doesn't know is started by its name, never a shell.
+    def test_open_app_starts_an_app_by_name_but_never_a_shell(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = _FakeBackend(tmp, headed=True)
+            backend.desktop_reply = lambda args: (
+                {'ok': True, 'data': {'apps': []}} if args[0] == 'list-apps' else {'ok': True, 'data': {}})
+            backend.apps = lambda: {'google chrome': 'C:/Start/Google Chrome.lnk'}
+            rec = actions.Recorder(backend)
+            sandbox.rehearse('open_app("Netflix")', rec)
+            self.assertEqual(rec.ops, [{'op': 'open_app', 'name': 'Netflix', 'launch': 'Netflix'}])
+            actions.replay(rec.ops, backend)
+            self.assertIn(['launch', '--activate', 'Netflix'], backend.desktop_calls)
+            for refused in ('powershell', 'C:\\\\tools\\\\x.exe', 'run.bat'):
+                with self.assertRaises(Exception, msg=refused):
+                    sandbox.rehearse(f'open_app("{refused}")', actions.Recorder(backend))
 
 
 if __name__ == '__main__':

@@ -29,6 +29,9 @@ MAX_WEIGHT_COUNT = 1000
 # a Chromium app; a ui() whose exact label misses makes two).
 MAX_UI_READS = 24
 MAX_UI_STEPS = 20         # steps in other apps in one request
+# Programs open_app() never starts by name: shells and script hosts.
+NOT_LAUNCHED = {'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'rundll32', 'regsvr32', 'regedit',
+                'python', 'pythonw', 'py', 'node', 'bash', 'wsl', 'sh', 'msiexec', 'schtasks', 'reg'}
 MAX_UNDO_TEXT = 2000      # a field's old text kept so Undo can put it back
 MAX_TEXT = 20000          # characters of selected or clipboard text one request works on
 MAX_AI_CALLS = 3          # ai() calls in one request (translate, then shorten...)
@@ -344,7 +347,7 @@ class Recorder:
             'copy', 'move', 'rename', 'make_folder', 'delete', 'system', 'run_command', 'say',
             'apps_open', 'app_is_open', 'ui', 'ui_find', 'ui_click', 'ui_set_text', 'ui_toggle', 'ui_check', 'ui_select',
             'ui_right_click', 'ui_clear', 'ui_focus', 'ui_expand', 'ui_collapse', 'ui_scroll', 'ui_scroll_to',
-            'ui_press', 'ui_double_click', 'ui_hover',
+            'ui_press', 'ui_double_click', 'ui_hover', 'ui_triple_click', 'ui_type', 'ui_drag', 'ui_wait',
             'window_focus', 'window_minimize', 'window_maximize', 'window_restore', 'window_move', 'window_resize',
             'notifications', 'dismiss_notification', 'notification_action', 'open_surface',
             'close_app', 'selection', 'clipboard', 'ai', 'paste', 'copy_text',
@@ -557,6 +560,17 @@ class Recorder:
                 running = self._running_as(name)
                 if running:
                     self.notes.append(f"{running} is already open")
+                    return
+                # Not in the Start menu by that name (a Store app, an app on
+                # the PATH): agent-desktop starts it by its name, when it can be used.
+                # Never a shell or a script host: those are system() commands,
+                # which the reviewer rates.
+                # Nor a path or a file ("C:\x\tool.exe", "run.bat"): open()
+                # refuses programs, and a name here must not go round that.
+                if Path(wanted).stem in NOT_LAUNCHED or re.search(r'[\\/:]|\.\w{1,4}$', wanted):
+                    raise ActionError(f"Koli doesn't start {name} as an app")
+                if not self.backend.desktop_missing() and str(name or '').strip():
+                    self.ops.append({'op': 'open_app', 'name': str(name).strip(), 'launch': str(name).strip()})
                     return
                 raise ActionError(f"No app called “{name}” in the Start menu")
             wanted, shortcut = match, self._apps[match]
@@ -881,6 +895,35 @@ class Recorder:
     def ui_hover(self, element) -> None:
         self._step('hover', element)
 
+    # Selects a whole line or paragraph, as three clicks do.
+    def ui_triple_click(self, element) -> None:
+        self._step('triple_click', element)
+
+    # Adds text where the cursor is in a field, keeping what is there
+    # (ui_set_text replaces it all).
+    def ui_type(self, element, text) -> None:
+        text = str(text if text is not None else '')
+        if not text:
+            raise ActionError('What should be typed?')
+        if len(text) > 5000:
+            raise ActionError('That text is too long to type in one go')
+        self._step('type', element, text=text)
+
+    # Drags one control onto another (a card to a column, a file to a folder).
+    def ui_drag(self, element, onto) -> None:
+        if not isinstance(onto, Element):
+            raise ActionError('ui_drag() drops onto a control from ui() or ui_find()')
+        self._step('drag', element, target_ref=onto.ref, to_name=onto.name)
+
+    # Waits up to `seconds` (10 at most), or until `text` shows in the app
+    # (a page that loads, "Saved").
+    def ui_wait(self, app, text='', seconds=3) -> None:
+        app, pending = self._app(app)
+        seconds = min(10.0, max(0.1, float(seconds or 3)))
+        self.ops.append({'op': 'ui', 'action': 'wait', 'app': app, 'name': app, 'role': '', 'ref': '',
+                         'text': str(text or '').strip(), 'seconds': seconds, 'seen': not pending,
+                         **({'pending_app': True} if pending else {})})
+
     # Sends a key combo (e.g. "return", "ctrl+l") to `app` (or current focus) using --headed fallback.
     def ui_press(self, keys, app='') -> None:
         keys = str(keys or '').strip()
@@ -1190,7 +1233,17 @@ PAST = {'Move ': 'Moved ', 'Copy ': 'Copied ', 'Rename ': 'Renamed ', 'Delete ':
         'Create ': 'Created ', 'Focus ': 'Focused ', 'Minimize ': 'Minimized ', 'Maximize ': 'Maximized ',
         'Restore ': 'Restored ', 'Resize ': 'Resized ', 'Press ': 'Pressed ', 'Scroll ': 'Scrolled ',
         'Expand ': 'Expanded ', 'Collapse ': 'Collapsed ', 'Dismiss ': 'Dismissed ', 'Hover ': 'Hovered ',
-        'Right-click ': 'Right-clicked ', 'Double-click ': 'Double-clicked '}
+        'Right-click ': 'Right-clicked ', 'Double-click ': 'Double-clicked ', 'Triple-click ': 'Triple-clicked ',
+        'Type ': 'Typed ', 'Drag ': 'Dragged ', 'Draw ': 'Drew ', 'Wait ': 'Waited ', 'Read ': 'Read '}
+
+
+# Where a step at a point lands: "“Send” (at 812, 440)", or "a spot (at …)".
+def _where(name: str, point=None) -> str:
+    named = f"“{name}”" if name and name != 'a spot' else 'a spot'
+    try:
+        return f"{named} (at {int(point[0])}, {int(point[1])})"
+    except (TypeError, ValueError, IndexError):
+        return named
 
 
 # "the text (120 characters)": the bubble names the amount, not the words.
@@ -1229,6 +1282,39 @@ def ui_line(op: dict) -> str:
         return f"Right-click “{name}” in {app}"
     if action == 'double_click':
         return f"Double-click “{name}” in {app}"
+    if action == 'triple_click':
+        return f"Triple-click “{name}” in {app}"
+    if action == 'type':
+        text = op.get('text', '')
+        return f"Type “{text if len(text) <= 40 else text[:39] + '…'}” in “{name}” in {app}"
+    if action == 'drag':
+        return f"Drag “{name}” onto “{op.get('to_name', '')}” in {app}"
+    if action == 'drag_points':
+        return f"Drag from {_where(name, op.get('from'))} to {_where(op.get('to_name', 'a spot'), op.get('to'))} in {app}"
+    if action == 'draw':
+        strokes = op.get('strokes') or []
+        return f"Draw {len(strokes)} stroke{'s' if len(strokes) != 1 else ''} on {_where(name)} in {app}"
+    if action == 'mouse_click':
+        how = {2: 'Double-click', 3: 'Triple-click'}.get(int(op.get('count') or 1), 'Click')
+        if op.get('button') == 'right':
+            how = 'Right-click'
+        held = '+'.join(op.get('modifiers') or [])
+        return f"{how} {_where(name, (op.get('x'), op.get('y')))}{f' with {held} held' if held else ''} in {app}"
+    if action == 'mouse_move':
+        return f"Move the mouse to {_where(name, (op.get('x'), op.get('y')))} in {app}"
+    if action == 'mouse_wheel':
+        return f"Scroll {op.get('direction', 'down')} at {_where(name, (op.get('x'), op.get('y')))} in {app}"
+    if action == 'wait':
+        text = op.get('text')
+        return f"Wait for “{text}” in {app}" if text else f"Wait {op.get('seconds', 2):g} s"
+    if action == 'clipboard_get':
+        return 'Read the clipboard'
+    if action == 'notifications':
+        return 'Read the notifications'
+    if action == 'clipboard_set':
+        return f"Copy {_chars(op.get('text', ''))}"
+    if action == 'launch':
+        return f"Open {name}"
     if action == 'hover':
         return f"Hover over “{name}” in {app}"
     if action == 'clear':
@@ -1333,7 +1419,14 @@ def replay(ops: List[dict], backend: Backend, run_command: Callable[[str], bool]
                     raise ActionError('it is gone or not something Koli opens')
                 backend.open_path(target)
             elif kind == 'open_app':
-                backend.start_app(op['shortcut'])
+                if op.get('launch'):
+                    from . import desktop
+                    status, detail = desktop.perform({'op': 'ui', 'action': 'launch', 'app': op['launch'],
+                                                      'name': op['launch']}, backend.desktop)
+                    if status != 'done':
+                        raise ActionError(detail or f"{op['launch']} didn't start")
+                else:
+                    backend.start_app(op['shortcut'])
             elif kind == 'run_command':
                 if not run_command(op['phrase']):
                     raise ActionError('the command did not run')

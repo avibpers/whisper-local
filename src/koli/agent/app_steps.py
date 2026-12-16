@@ -25,6 +25,11 @@ TIME_LIMIT_S = 120.0         # one request, all rounds
 # request isn't about working in this app (the script writer takes it).
 RAN, FAILED, CANCELLED, NOT_HERE = 'ran', 'failed', 'cancelled', 'not_here'
 
+# Steps a recipe can't replay by label (see _end).
+NOT_REMEMBERED = planner.POINT_STEPS | {'drag', 'window_move', 'window_resize', 'wait', 'clipboard_get',
+                                        'open_surface', 'dismiss_notification', 'notification_action',
+                                        'notifications', 'launch'}
+
 # Words of a request that don't help find a control out of view.
 _COMMON = {'the', 'and', 'on', 'in', 'to', 'of', 'a', 'my', 'it', 'is', 'for', 'with', 'please', 'את', 'של', 'על', 'ב'}
 
@@ -67,6 +72,8 @@ class AppSteps:
                  if w not in _COMMON and w not in app.lower()]
         deadline = self.clock() + TIME_LIMIT_S
         window, idle = None, 0
+        headed = bool(getattr(self.backend, 'headed_enabled', lambda: False)())
+        screens = desktop.displays(self.backend.desktop)
         for round_no in range(1, MAX_ROUNDS + 1):
             if self.cancel.is_set():
                 return self._end(CANCELLED, '')
@@ -78,6 +85,10 @@ class AppSteps:
             except desktop.DesktopError as e:
                 return self._end(FAILED, str(e))
             window = view.get('window') or window
+            # Points of the picture only with a picture whose place on the
+            # screen is known, and real mouse input allowed.
+            view['pointing'] = bool(view.get('geometry')) and headed
+            view['screens'] = screens
             started = self.clock()
             answer = self.complete('commands', planner.step_messages(
                 sentence, view, self.trail, worked_before, round_no, MAX_ROUNDS, recent=recent), json=True)
@@ -117,21 +128,29 @@ class AppSteps:
         by_number = {control['n']: control for control in view['controls']}
         steps = step['steps']
         for i, wanted in enumerate(steps):
-            if wanted['action'] in ('close_app', 'press', 'window_focus', 'window_minimize',
-                                    'window_maximize', 'window_restore'):
+            if wanted['action'] in planner.POINT_STEPS and not view.get('pointing'):
+                self.trail.append('a step at a point needs the picture and the keyboard and mouse fallback: nothing was done')
+                return False
+            if wanted['action'] in planner.NO_CONTROL_ACTIONS:
                 op = self._op(view, None, wanted)
             elif wanted['control'] not in by_number:
                 self.trail.append(f"control {wanted['control']} isn't in the list: nothing was done")
                 return False
+            elif wanted['action'] == 'drag' and wanted.get('to_control') not in by_number:
+                self.trail.append(f"control {wanted.get('to_control')} isn't in the list: nothing was dragged")
+                return False
             else:
                 op = self._op(view, by_number[wanted['control']], wanted)
+                if wanted['action'] == 'drag':
+                    target = by_number[wanted['to_control']]
+                    op.update(target_ref=target['ref'], to_name=target['name'])
             status = self._do(op, step['doing'])
             if status == CANCELLED:
                 return CANCELLED
             if status != 'done':
                 return False
-            # A click, key press, or close may change the screen: look again first.
-            if op['action'] in ('click', 'double_click', 'right_click', 'press', 'close_app') and i < len(steps) - 1:
+            # A click, key press, drag or close may change the screen: look again first.
+            if op['action'] in planner.LOOK_AGAIN and i < len(steps) - 1:
                 self.trail.append('the steps after that step were left for after a new look')
                 return False
         return True
@@ -147,6 +166,28 @@ class AppSteps:
                 op['window'] = view['window']
             if wanted['action'] == 'press':
                 op['keys'] = wanted.get('keys') or wanted.get('text') or ''
+            elif wanted['action'] in planner.POINT_STEPS:
+                self._point_op(op, view, wanted)
+            elif wanted['action'] == 'wait':
+                op.update(seconds=wanted.get('seconds') or 2, text=wanted.get('text') or '')
+            elif wanted['action'] == 'clipboard_set':
+                op['text'] = wanted.get('text') or ''
+            elif wanted['action'] == 'window_move':
+                op.update(x=wanted['x'], y=wanted['y'])
+            elif wanted['action'] == 'window_resize':
+                op.update(width=wanted['width'], height=wanted['height'])
+            elif wanted['action'] == 'launch':
+                op['name'] = wanted['text'].strip()
+            elif wanted['action'] == 'open_surface':
+                op['name'] = wanted['option']
+            elif wanted['action'] in ('dismiss_notification', 'notification_action'):
+                op.update(app='', option=wanted.get('option') or '',
+                          name=f"notification {wanted['index']}" if wanted.get('index') is not None
+                          else 'all notifications')
+                if wanted.get('index') is not None:
+                    op['index'] = wanted['index']
+            elif wanted['action'] == 'notifications':
+                op['name'] = 'the notifications'
             return op
         op.update(name=control['name'], role=control['role'], ref=control['ref'])
         if view.get('window'):
@@ -157,6 +198,8 @@ class AppSteps:
                       old_length=len(old) if isinstance(old, str) else 0)
         elif wanted['action'] == 'select':
             op['option'] = wanted['option']
+        elif wanted['action'] == 'type':
+            op['text'] = wanted['text']
         elif wanted['action'] == 'scroll':
             op['direction'] = wanted.get('direction') or 'down'
             op['amount'] = int(wanted.get('amount') or 3)
@@ -164,6 +207,39 @@ class AppSteps:
             states = control.get('states') or []
             op['was_checked'] = 'checked' in states if control['role'] in actions.TOGGLE_ROLES else None
         return op
+
+    # A step at a point of the picture, made a step at a point of the screen.
+    # It is named after the control it lands on ("Send", "Delete"), so the
+    # password gate judges it like a click on that control; "a spot" when it
+    # lands on nothing named (a canvas). The window's place is kept: the step
+    # doesn't run if the window moved since.
+    def _point_op(self, op: dict, view: dict, wanted: dict) -> None:
+        geometry = view['geometry']
+        at = lambda point: desktop.to_screen(geometry, point[0], point[1])
+        op['window'] = geometry.get('window') or op.get('window')
+        op['window_bounds'] = geometry['bounds']
+        action = wanted['action']
+        if action == 'draw':
+            op['strokes'] = [[list(at(p)) for p in stroke] for stroke in wanted['strokes']]
+            first = op['strokes'][0][0]
+        elif action == 'drag_points':
+            op['from'], op['to'] = list(at(wanted['from'])), list(at(wanted['to']))
+            first = op['from']
+            target = desktop.control_at(view.get('hits'), *op['to'])
+            op['to_name'] = target['name'] if target else 'a spot'
+        else:
+            op['x'], op['y'] = at((wanted['x'], wanted['y']))
+            first = (op['x'], op['y'])
+            if action == 'mouse_click':
+                op.update(button=wanted['button'], count=wanted['count'], modifiers=wanted['modifiers'])
+            elif action == 'mouse_wheel':
+                amount = max(1, min(20, int(wanted.get('amount') or 3)))
+                direction = wanted.get('direction') or 'down'
+                op['dy'] = amount if direction == 'up' else -amount if direction == 'down' else 0
+                op['dx'] = amount if direction == 'right' else -amount if direction == 'left' else 0
+                op['direction'] = direction
+        under = desktop.control_at(view.get('hits'), *first)
+        op['name'], op['role'] = (under['name'], under['role']) if under else ('a spot', '')
 
     # One step for real, after the policy. Returns the status ('done',
     # 'skipped', 'failed') or CANCELLED.
@@ -180,9 +256,13 @@ class AppSteps:
         entry = {'op': 'ui', 'status': status, 'detail': detail, 'undo': None}
         if status == 'done':
             entry['undo'] = actions._ui_undo(op)
+        # Text read off the clipboard is for the AI's next round only: off the
+        # op before it is kept in the history.
+        read = op.pop('read_text', None)
         self.ops.append(op)
         self.results.append(entry)
-        self.trail.append(f"{line}: {status}{f' ({detail})' if detail else ''}")
+        self.trail.append(f"{line}: {status}{f' ({detail})' if detail else ''}"
+                          + (f': “{read}”' if read else ''))
         logger.info(f"AI action: {line}: {status}{f' ({detail})' if detail else ''}")
         return status
 
@@ -229,6 +309,12 @@ class AppSteps:
     # window is no lesson about the app, and would replace a recipe that worked.
     def _end(self, outcome: str, text: str, told: bool = False, learned: bool = False) -> dict:
         done = [op for op, r in zip(self.ops, self.results) if r['status'] == 'done']
+        # A recipe keeps a step's action, label, text and option, which is all
+        # a replay by label can use. Steps at points of a picture, and steps
+        # that need more (where a window goes, what a drag drops on, how long
+        # to wait), make a run no recipe: the next "draw a house" looks again.
+        if any(op['action'] in NOT_REMEMBERED for op in done):
+            done = []
         if (outcome == RAN and done) or (outcome == FAILED and learned):
             steps = [{k: op[k] for k in ('action', 'name', 'role', 'text', 'option', 'risk') if op.get(k)}
                      for op in done]

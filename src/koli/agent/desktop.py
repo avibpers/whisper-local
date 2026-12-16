@@ -6,8 +6,10 @@
 # finding the program, running one command and reading its JSON answer,
 # matching a spoken app name to a running app, finding a control, doing one
 # step for real (with optional --headed keyboard/mouse fallback when headless
-# isn't supported by an app), window management, Windows notifications, system
-# surfaces, and what the AI sees of an app each round of the step-by-step loop.
+# isn't supported by an app), steps at a point of the screen (click, drag,
+# draw, wheel) mapped from the window's picture, waiting, the clipboard,
+# window management, Windows notifications, system surfaces, and what the AI
+# sees of an app each round of the step-by-step loop.
 
 import difflib
 import json
@@ -43,17 +45,35 @@ UNCONFIRMED = "the app didn't confirm it"
 # Only these, and only when the program says nothing was delivered.
 REFIND_CODES = ('STALE_REF', 'SNAPSHOT_NOT_FOUND')
 
-# The step names Koli uses → the program's commands.
+# The step names Koli uses → the program's commands, for steps on a control
+# (a ref). Steps at a point of the screen are in POINT_ACTIONS below.
 COMMANDS = {
     'click': 'click', 'set_text': 'set-value', 'toggle': 'toggle', 'select': 'select',
     'check': 'check', 'uncheck': 'uncheck',
     'right_click': 'right-click', 'clear': 'clear', 'focus': 'focus',
     'expand': 'expand', 'collapse': 'collapse', 'scroll': 'scroll', 'scroll_to': 'scroll-to',
-    'press': 'press', 'double_click': 'double-click', 'hover': 'hover',
-    'drag': 'drag', 'mouse_click': 'mouse-click',
+    'press': 'press', 'double_click': 'double-click', 'triple_click': 'triple-click', 'hover': 'hover',
+    'type': 'type', 'drag': 'drag',
 }
-# Actions that require physical input (--headed).
-HEADED_ONLY = {'press', 'double_click', 'hover', 'drag', 'mouse_click'}
+# Steps at a point of the screen, not on a control: what isn't in the list of
+# controls (a drawing canvas, a game, an icon with no name) is reached by
+# where it is in the picture. Raw points name no window, so the window is
+# brought to the front and checked before each one (_point_window_ready).
+POINT_ACTIONS = {'mouse_click', 'mouse_move', 'mouse_wheel', 'drag_points', 'draw'}
+# Actions that require physical input (--headed). agent-desktop's key-down,
+# key-up, mouse-down and mouse-up are reserved and never deliver input, so a
+# held key is a click's modifiers and a held button is a drag.
+HEADED_ONLY = {'press', 'double_click', 'triple_click', 'hover', 'drag'} | POINT_ACTIONS
+DRAG_MS = 250                 # how long a drag between two points takes
+# One short line of a drawing. Measured on a Chrome canvas 2026-12-16: at 60 ms
+# the release was lost (the next line joined it); 200 ms was straight and released.
+STROKE_MS = 200
+MAX_DRAW_LINES = 300          # short lines in one drawing step
+# Lines a call: about 5 s, far inside RUN_SECONDS, so the program is never
+# stopped in the middle of a drag (which could leave the button held).
+DRAW_BATCH = 8
+WAIT_LIMIT_S = 10.0           # the longest one "wait" step holds (under RUN_SECONDS, the program's own limit)
+MOVED_PX = 3                  # a window moved more than this since Koli looked: its points are stale
 # Window-level actions that target an app/window rather than a control ref.
 WINDOW_COMMANDS = {
     'window_focus': 'focus-window', 'window_minimize': 'minimize',
@@ -177,6 +197,23 @@ def match_app(spoken: str, names: List[str]) -> Optional[str]:
     return keyed[match] if match else None
 
 
+# The screens, for moving a window to one ([{'x', 'y', 'width', 'height',
+# 'main'}] in screen pixels); [] when the program can't say.
+def displays(call: Callable[[List[str]], dict]) -> List[dict]:
+    envelope = call(['list-displays'])
+    if not envelope.get('ok') or not isinstance(envelope.get('data'), list):
+        return []
+    out = []
+    for screen in envelope['data']:
+        b = (screen or {}).get('bounds') or {}
+        try:
+            out.append({**{k: round(float(b[k])) for k in ('x', 'y', 'width', 'height')},
+                        'main': bool(screen.get('is_primary'))})
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
 # ── Controls ─────────────────────────────────────────────────────────────────
 
 # Runs an observation of `app` (`args` without --app). Two windows of the
@@ -250,10 +287,19 @@ def find_control(call, app: str, name: str, role: str = None, window: Optional[s
 # picture of its window. Controls on screen come first; one scrolled out of
 # view is listed only when its label has words of the request ("Daily Mix 6"
 # below the fold), a greyed-out one never. Each is {'n', 'role', 'name', 'ref',
-# 'value', 'states'}; `window` is the window looked at (two Notepads: the
-# focused one), `image` {'mime', 'data'} or None. Reading the controls and
-# taking the picture run side by side: each takes 1.5-3 s in a Chromium app.
+# 'value', 'states', 'bounds'}; `window` is the window looked at (two Notepads:
+# the focused one), `image` {'mime', 'data', 'width', 'height'} or None.
+# `geometry` (with a picture) turns a point of the picture into a point of the
+# screen; `hits` are every named control with where it is, so a step at a point
+# is named after what it lands on (the password gate reads that name). An open
+# menu, pop-up or dialog that is a surface of its own is read too, its controls
+# marked `surface`. Reading the controls and taking the picture run side by
+# side: each takes 1.5-3 s in a Chromium app.
 def see(call, app: str, words: List[str] = (), picture: bool = True, window: Optional[str] = None) -> dict:
+    # One window for the controls and the picture: with fifteen Chrome
+    # windows, "--app chrome" may read one and photograph another, and the
+    # points of the picture would land on the wrong window.
+    window = window or _main_window(call, app)
     shot = {}
 
     def take_picture():
@@ -261,50 +307,107 @@ def see(call, app: str, words: List[str] = (), picture: bool = True, window: Opt
     painter = threading.Thread(target=take_picture, daemon=True) if picture else None
     if painter:
         painter.start()
-    envelope, window = _observe(call, ['snapshot', '-i', '--compact', '--max-depth', str(SEE_DEPTH),
+    envelope, window = _observe(call, ['snapshot', '-i', '--compact', '--include-bounds', '--max-depth', str(SEE_DEPTH),
                                        '--timeout-ms', str(FIND_TIMEOUT_MS)], app, window)
-    controls = _numbered((envelope.get('data') or {}).get('tree'), words)
-    image = None
+    data = envelope.get('data') or {}
+    tree = data.get('tree')
+    window_id = window or (data.get('window') or {}).get('id')
+    hits: List[dict] = []
+    trees = [(tree, '')] + _surfaces(call, app)
+    controls = _numbered(trees, words, hits)
+    image, geometry = None, None
     if painter:
         painter.join(RUN_SECONDS)
         shot_envelope = shot.get('envelope') or {}
         if error_of(shot_envelope).get('code') == 'AMBIGUOUS_TARGET' and window:
             # Two windows: the picture of the one whose controls were read.
             shot_envelope = call(['screenshot', '--window-id', window])
-        image = _small_picture(((shot_envelope.get('data') or {}) if shot_envelope.get('ok') else {}).get('data'))
-    return {'app': app, 'window': window, 'controls': controls, 'image': image}
+        shot_data = (shot_envelope.get('data') or {}) if shot_envelope.get('ok') else {}
+        image = _small_picture(shot_data.get('data'))
+        geometry = _geometry((tree or {}).get('bounds'), shot_data, image, window_id)
+    return {'app': app, 'window': window, 'controls': controls, 'image': image,
+            'geometry': geometry, 'hits': hits}
+
+
+# The app's window to work in: the focused one, else the first open one the
+# program lists (the one on top). None when it can't say (the app is then
+# read by name, as before).
+def _main_window(call, app: str) -> Optional[str]:
+    envelope = call(['list-windows', '--app', app])
+    if not envelope.get('ok') or not isinstance(envelope.get('data'), list):
+        return None
+    windows = [w for w in envelope['data'] if isinstance(w, dict) and w.get('id') and not w.get('minimized')]
+    pick = next((w for w in windows if w.get('is_focused')), windows[0] if windows else None)
+    return pick['id'] if pick else None
+
+
+# Menus, pop-ups and dialogs the app has open as surfaces of their own
+# ([(tree, kind)]): a right-click menu in Explorer isn't inside the window's
+# tree. Nothing when the program can't list them.
+SURFACE_KINDS = ('menu', 'popover', 'alert', 'sheet')
+
+
+def _surfaces(call, app: str) -> List[tuple]:
+    envelope = call(['list-surfaces', '--app', app])
+    if not envelope.get('ok'):
+        return []
+    kinds = []
+    for surface in (envelope.get('data') or {}).get('surfaces') or []:
+        kind = str(surface.get('type') or '')
+        if kind in SURFACE_KINDS and kind not in kinds:
+            kinds.append(kind)
+    out = []
+    for kind in kinds:
+        snap = call(['snapshot', '--app', app, '--surface', kind, '-i', '--compact', '--include-bounds',
+                     '--timeout-ms', str(FIND_TIMEOUT_MS)])
+        if snap.get('ok') and (snap.get('data') or {}).get('tree'):
+            out.append((snap['data']['tree'], kind))
+    return out
 
 
 # Out of view, a label needs two of the request's words (one when it has only
 # one): "Daily Mix 5" for "play daily mix 5", not every card's hidden "Play".
-def _numbered(tree, words) -> List[dict]:
+# `trees`: [(tree, surface kind or '')]; a surface's controls (an open menu)
+# come first, since that is what the person looks at. `hits` collects every
+# named control on screen with its bounds, listed or not.
+def _numbered(trees, words, hits: Optional[List[dict]] = None) -> List[dict]:
+    if isinstance(trees, dict) or trees is None:
+        trees = [(trees, '')]
     wanted = list(dict.fromkeys(w for w in (str(w).lower() for w in words) if len(w) >= 3))
     needed = min(2, len(wanted))
-    on_screen, hidden = [], []
+    on_screen, hidden, in_surface = [], [], []
 
-    def walk(node):
+    def walk(node, surface):
         if not isinstance(node, dict):
             return
         name = ' '.join(str(node.get('name') or '').split())[:100]
         if node.get('ref_id') and name and node.get('role') not in WRAPPER_ROLES:
             entry = {'role': node.get('role') or 'control', 'name': name, 'ref': node['ref_id'],
                      'value': node.get('value'), 'states': node.get('states') or []}
+            if node.get('bounds'):
+                entry['bounds'] = node['bounds']
+            if surface:
+                entry['surface'] = surface
             if _usable(node):
-                on_screen.append(entry)
+                (in_surface if surface else on_screen).append(entry)
+                if hits is not None and entry.get('bounds'):
+                    hits.append(entry)
             elif needed and 'disabled' not in entry['states'] \
                     and sum(w in name.lower() for w in wanted) >= needed:
                 hidden.append(entry)
         for child in node.get('children') or []:
-            walk(child)
-    walk(tree)
-    controls = (on_screen + hidden)[:SEE_LIMIT]
+            walk(child, surface)
+    for tree, surface in trees:
+        walk(tree, surface)
+    controls = (in_surface + on_screen + hidden)[:SEE_LIMIT]
     for n, entry in enumerate(controls, 1):
         entry['n'] = n
     return controls
 
 
 # A window's PNG (base64) made small enough to send each round: at most
-# PICTURE_WIDTH wide, as JPEG. The PNG as it is when Pillow can't read it.
+# PICTURE_WIDTH wide, as JPEG, with the size sent (the AI points in it). The
+# PNG as it is when Pillow can't read it.
 def _small_picture(data: Optional[str]) -> Optional[dict]:
     if not data:
         return None
@@ -317,9 +420,73 @@ def _small_picture(data: Optional[str]) -> Optional[dict]:
             picture = picture.resize((PICTURE_WIDTH, round(picture.height * PICTURE_WIDTH / picture.width)))
         out = io.BytesIO()
         picture.save(out, 'JPEG', quality=70)
-        return {'mime': 'image/jpeg', 'data': base64.b64encode(out.getvalue()).decode('ascii')}
+        return {'mime': 'image/jpeg', 'data': base64.b64encode(out.getvalue()).decode('ascii'),
+                'width': picture.width, 'height': picture.height}
     except Exception:
         return {'mime': 'image/png', 'data': data}
+
+
+# ── Points: the picture ↔ the screen ─────────────────────────────────────────
+
+# Where the picture sits on the screen. The window's bounds include Windows'
+# invisible resize border, which the picture leaves out: 7 px left, right and
+# bottom at 100% (none at the top), 9 px on every side of a maximized window
+# at 125%. Both are in real screen pixels, the ones mouse input takes, so the
+# border is half the width difference and the rest of the height difference is
+# the top's. `scale`: screen pixels per pixel of the picture sent. None when
+# the window's bounds or the picture's size are unknown: no pointing then.
+def _geometry(bounds: Optional[dict], shot: dict, image: Optional[dict], window: Optional[str]) -> Optional[dict]:
+    try:
+        x, y, w, h = (float(bounds[k]) for k in ('x', 'y', 'width', 'height'))
+        pw, ph = int(shot['width']), int(shot['height'])
+        sent_w, sent_h = int(image['width']), int(image['height'])
+    except (TypeError, KeyError, ValueError):
+        return None
+    if min(pw, ph, sent_w, sent_h) <= 0:
+        return None
+    border = max(0.0, (w - pw) / 2)
+    top = y + max(0.0, max(0.0, h - ph) - border)
+    return {'left': x + border, 'top': top, 'width': pw, 'height': ph, 'scale': pw / sent_w,
+            'picture': [sent_w, sent_h], 'window': window,
+            'bounds': {'x': x, 'y': y, 'width': w, 'height': h}}
+
+
+# A point of the picture sent → (x, y) on the screen, kept inside the picture.
+def to_screen(geometry: dict, px, py) -> tuple:
+    sent_w, sent_h = geometry['picture']
+    px = min(max(float(px), 0.0), sent_w - 1)
+    py = min(max(float(py), 0.0), sent_h - 1)
+    return round(geometry['left'] + px * geometry['scale']), round(geometry['top'] + py * geometry['scale'])
+
+
+# A control's middle as a point of the picture, or None when it isn't in it.
+def to_picture(geometry: dict, bounds: Optional[dict]) -> Optional[tuple]:
+    try:
+        cx = float(bounds['x']) + float(bounds['width']) / 2
+        cy = float(bounds['y']) + float(bounds['height']) / 2
+    except (TypeError, KeyError, ValueError):
+        return None
+    px = (cx - geometry['left']) / geometry['scale']
+    py = (cy - geometry['top']) / geometry['scale']
+    sent_w, sent_h = geometry['picture']
+    if not (0 <= px < sent_w and 0 <= py < sent_h):
+        return None
+    return round(px), round(py)
+
+
+# The smallest named control under a point of the screen (the button, not the
+# toolbar around it), or None.
+def control_at(hits: List[dict], x: int, y: int) -> Optional[dict]:
+    under = []
+    for control in hits or []:
+        b = control.get('bounds') or {}
+        try:
+            bx, by, bw, bh = (float(b[k]) for k in ('x', 'y', 'width', 'height'))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if bw > 0 and bh > 0 and bx <= x < bx + bw and by <= y < by + bh:
+            under.append((bw * bh, control))
+    return min(under, key=lambda item: item[0])[1] if under else None
 
 
 # Other names some apps go by when spoken ("edge" is the process "msedge").
@@ -401,22 +568,164 @@ def _ref_extra(action: str, op: dict) -> List[str]:
             direction = 'down'
         amount = max(1, min(20, int(op.get('amount') or 3)))
         return ['--direction', direction, '--amount', str(amount)]
-    if action == 'drag' and op.get('target_ref'):
-        return [op['target_ref']]
+    if action == 'type':
+        return [op.get('text', '')]
     return []
 
 
+# The command for a step on a control: most take the ref as their one
+# argument; drag takes it as --from, with the control it goes to as --to.
+def _ref_command(command: str, flags: List[str], ref: str, extra: List[str], op: dict) -> List[str]:
+    if command == 'drag':
+        return [command, *flags, '--from', ref, '--to', op.get('target_ref') or '',
+                '--duration', str(DRAG_MS)]
+    return [command, *flags, '--', ref, *extra]
+
+
 # Runs a window-level command (focus, minimize, maximize, restore, move, resize).
+# The program takes a negative number only written with "=" (a screen to the
+# left of or above the main one).
 def _perform_window(action: str, op: dict, call) -> tuple:
     cmd = WINDOW_COMMANDS[action]
     target = ['--window-id', op['window']] if op.get('window') else ['--app', op['app']]
     extra: List[str] = []
     if action == 'window_move':
-        extra = [str(int(op.get('x', 0))), str(int(op.get('y', 0)))]
+        extra = [f"--x={int(op.get('x', 0))}", f"--y={int(op.get('y', 0))}"]
     elif action == 'window_resize':
-        extra = [str(int(op.get('width', 800))), str(int(op.get('height', 600)))]
+        extra = [f"--width={max(100, int(op.get('width', 800)))}", f"--height={max(100, int(op.get('height', 600)))}"]
     envelope = call([cmd, *target, *extra])
     return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
+
+
+# ── Steps at a point of the screen ──
+
+def _xy(point) -> str:
+    return f"{int(point[0])},{int(point[1])}"
+
+
+# Before a step at a point: the window it was planned on is brought to the
+# front and must still be where it was when Koli looked, or the point would
+# land on something else (another window, another place). (status, why) when
+# it isn't ready, None when it is.
+def _point_window_ready(op: dict, call) -> Optional[tuple]:
+    window, seen = op.get('window'), op.get('window_bounds')
+    if not window or not seen:
+        # Nothing to check against: a point that names no window isn't sent.
+        return 'skipped', "it isn't known which window the point is in"
+    if not call(['focus-window', '--window-id', window]).get('ok'):
+        return 'skipped', "the window couldn't be brought to the front"
+    envelope = call(['list-windows', '--app', op.get('app', '')])
+    if not envelope.get('ok'):
+        return 'skipped', "the window's place couldn't be checked"
+    now = next((w for w in (envelope.get('data') or []) if isinstance(w, dict) and w.get('id') == window), None)
+    if now is None or now.get('minimized'):
+        return 'skipped', "the window isn't there any more"
+    b = now.get('bounds') or {}
+    if any(abs(float(b.get(k, 0)) - float(seen.get(k, 0))) > MOVED_PX for k in ('x', 'y', 'width', 'height')):
+        return 'skipped', 'the window moved since Koli looked at it'
+    return None
+
+
+# The modifiers a click holds ("ctrl", "shift", "alt", "meta"), each once.
+def _modifier_flags(op: dict) -> List[str]:
+    flags: List[str] = []
+    for key in op.get('modifiers') or []:
+        key = str(key).lower().strip()
+        if key in ('ctrl', 'shift', 'alt', 'meta') and f'--modifiers={key}' not in flags:
+            flags.append(f'--modifiers={key}')
+    return flags
+
+
+# A drawing: each stroke is a list of points joined by short straight drags,
+# one after another, so a line through many points is a curve and a stroke of
+# one point is a dot. The lines go to the program in batches (one start of it
+# for many lines: 0.6 s a line instead of 1 s), each batch well inside its
+# 15 s, and stop at the first that fails.
+def _draw(op: dict, call) -> tuple:
+    entries: List[dict] = []
+    for stroke in op.get('strokes') or []:
+        points = [p for p in stroke if isinstance(p, (list, tuple)) and len(p) == 2]
+        if len(points) == 1:
+            entries.append({'command': 'mouse-click', 'args': {'xy': _xy(points[0])}})
+        for start, end in zip(points, points[1:]):
+            entries.append({'command': 'drag', 'args': {'from_xy': _xy(start), 'to_xy': _xy(end),
+                                                        'duration': STROKE_MS, 'drop_delay': 0}})
+    stopped = len(entries) > MAX_DRAW_LINES
+    entries = entries[:MAX_DRAW_LINES]
+    for first in range(0, len(entries), DRAW_BATCH):
+        envelope = call(['--headed', 'batch', json.dumps(entries[first:first + DRAW_BATCH]), '--stop-on-error'])
+        if not envelope.get('ok'):
+            return 'failed', message_of(envelope)
+        # The batch may answer ok with an entry that failed or never started.
+        data = envelope.get('data') or {}
+        broken = next((r for r in data.get('results') or [] if isinstance(r, dict) and not r.get('ok')), None)
+        if broken is not None or data.get('not_started_entries'):
+            return 'failed', message_of(broken or {}) if broken else 'a line of the drawing was not drawn'
+    return 'done', f'stopped after {MAX_DRAW_LINES} lines' if stopped else ''
+
+
+def _perform_point(op: dict, call) -> tuple:
+    not_ready = _point_window_ready(op, call)
+    if not_ready:
+        return not_ready
+    action = op['action']
+    if action == 'mouse_click':
+        args = ['mouse-click', '--headed', f"--xy={_xy((op['x'], op['y']))}",
+                '--button', str(op.get('button') or 'left'), '--count', str(max(1, min(3, int(op.get('count') or 1)))),
+                *_modifier_flags(op)]
+    elif action == 'mouse_move':
+        args = ['mouse-move', '--headed', f"--xy={_xy((op['x'], op['y']))}"]
+    elif action == 'mouse_wheel':
+        args = ['mouse-wheel', '--headed', f"--x={int(op['x'])}", f"--y={int(op['y'])}",
+                f"--dx={int(op.get('dx') or 0)}", f"--dy={int(op.get('dy') or 0)}", *_modifier_flags(op)]
+    elif action == 'drag_points':
+        args = ['drag', '--headed', f"--from-xy={_xy(op['from'])}", f"--to-xy={_xy(op['to'])}",
+                '--duration', str(DRAG_MS)]
+    else:
+        return _draw(op, call)
+    envelope = call(args)
+    return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
+
+
+# ── Waiting and the clipboard ──
+
+# A pause, or until a text shows in the app (a page that loads, "Saved").
+def _perform_wait(op: dict, call) -> tuple:
+    ms = int(min(WAIT_LIMIT_S, max(0.1, float(op.get('seconds') or 2))) * 1000)
+    text = str(op.get('text') or '').strip()
+    if text:
+        target = ['--window-id', op['window']] if op.get('window') else ['--app', op.get('app', '')]
+        envelope = call(['wait', '--text', text, *target, '--timeout', str(ms)])
+        if envelope.get('ok'):
+            return 'done', f'“{text}” is there'
+        if error_of(envelope).get('code') == 'TIMEOUT':
+            return 'failed', f'“{text}” didn\'t show in {ms / 1000:g} s'
+        return 'failed', message_of(envelope)
+    envelope = call(['wait', str(ms)])
+    return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
+
+
+# What the clipboard holds, read for the next round (the AI copied something
+# in one app to use in another), or text put on it. The text read goes on the
+# op as `read_text`, which the loop takes off before the op is kept: it reaches
+# the AI's next round only, never the history or the log (it may be a password).
+CLIPBOARD_SHOWN = 500
+
+
+def _perform_clipboard(op: dict, call) -> tuple:
+    if op['action'] == 'clipboard_set':
+        envelope = call(['clipboard-set', '--', str(op.get('text') or '')])
+        return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
+    envelope = call(['clipboard-get'])
+    if not envelope.get('ok'):
+        return 'failed', message_of(envelope)
+    data = envelope.get('data') or {}
+    text = str(data.get('text') or '') if data.get('found', True) else ''
+    if not text:
+        return 'done', 'the clipboard has no text'
+    shown = ' '.join(text.split())
+    op['read_text'] = f'{shown[:CLIPBOARD_SHOWN]}{"…" if len(shown) > CLIPBOARD_SHOWN else ""}'
+    return 'done', f'read {len(text)} characters'
 
 
 # Runs one recorded step ({'op': 'ui', 'action', 'app', 'name', 'role', 'ref',
@@ -453,6 +762,24 @@ def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep, headed:
     if action == 'notification_action':
         envelope = call(['notification-action', str(int(op.get('index', 0))), str(op.get('option') or '')])
         return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
+    if action == 'notifications':
+        # Read for the AI's next round only (`read_text`, like the clipboard).
+        try:
+            items = list_notifications(call)
+        except DesktopError as e:
+            return 'failed', str(e)
+        lines = [f"[{i}] {n.get('app') or n.get('title') or 'Notification'}: "
+                 f"{' '.join(str(n.get('body') or n.get('text') or '').split())[:160]}" for i, n in enumerate(items[:20])]
+        if lines:
+            op['read_text'] = ' | '.join(lines)
+        return 'done', f'{len(items)} notification{"s" if len(items) != 1 else ""}'
+    if action == 'wait':
+        return _perform_wait(op, call)
+    if action in ('clipboard_get', 'clipboard_set'):
+        return _perform_clipboard(op, call)
+    if action == 'launch':
+        envelope = call(['launch', '--activate', str(op.get('name') or app)])
+        return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
     if action in HEADED_ONLY and not headed:
         return 'failed', HEADED_OFF_MSG
     if action == 'press':
@@ -462,15 +789,14 @@ def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep, headed:
             call(['focus-window', *target])
         envelope = call(['press', '--headed', str(op.get('keys') or op.get('text') or '')])
         return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
-    if action == 'mouse_click':
-        envelope = call(['mouse-click', '--headed', str(int(op.get('x', 0))), str(int(op.get('y', 0)))])
-        return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
+    if action in POINT_ACTIONS:
+        return _perform_point(op, call)
 
     extra = _ref_extra(action, op)
     command = COMMANDS[action]
     flags = ['--headed'] if action in HEADED_ONLY else []
     ref = op.get('ref')
-    envelope = call([command, *flags, '--', ref, *extra]) if ref else None
+    envelope = call(_ref_command(command, flags, ref, extra, op)) if ref else None
     if envelope is not None and not envelope.get('ok'):
         if error_of(envelope).get('code') in REFIND_CODES and _safe_to_repeat(envelope):
             envelope = None
@@ -481,12 +807,12 @@ def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep, headed:
         if len(found) > 1:
             return 'skipped', f"{len(found)} controls in {app} are called “{op['name']}”"
         ref = found[0]['ref_id']
-        envelope = call([command, *flags, '--', ref, *extra])
+        envelope = call(_ref_command(command, flags, ref, extra, op))
     # Automatic --headed fallback when headless delivery isn't supported by the control.
     if not envelope.get('ok') and headed and action not in HEADED_ONLY and ref and _needs_headed_fallback(envelope):
         if action == 'set_text':
             envelope = call(['type', '--headed', '--', ref, op.get('text', '')])
-        elif action in ('click', 'right_click', 'scroll', 'focus'):
+        elif action in ('click', 'right_click', 'scroll', 'focus', 'type'):
             envelope = call([command, '--headed', '--', ref, *extra])
     if envelope.get('ok'):
         return 'done', ''

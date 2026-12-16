@@ -237,9 +237,41 @@ apps: "play Daily Mix 6 on Spotify", "write this in Notepad", "turn on word
 wrap". agent-desktop reads each app through Windows UI Automation (the
 accessibility tree on macOS and Linux), the way a screen reader does, and
 presses controls by their accessibility calls: the mouse never moves, nothing
-takes focus, no keys are typed. Koli never passes `--headed`. Koli runs the
-native program inside the npm package (`agent/desktop.py`), or `agent-desktop`
-from the PATH.
+takes focus, no keys are typed. With "Keyboard and mouse fallback" on
+(`headed_enabled`), keys, a real mouse and steps at a point of the screen are
+used too (below). Koli runs the native program inside the npm package
+(`agent/desktop.py`), or `agent-desktop` from the PATH.
+
+**Every control the program has** (*2026-12-16*, after "sketch a house" on
+sketch.io failed: the canvas has no name, so it was never in her list, and she
+had no mouse). Whatever agent-desktop can do, she can, minus its plumbing
+(`status`, `skills`, `trace`, `session`, `cursor-overlay`):
+
+| On a control (by number) | At a point of the picture | No control |
+|---|---|---|
+| click, double/triple click, right click, hover, write (replace), type (insert), clear, focus, choose, switch, turn on/off, expand, collapse, scroll, scroll to, drag onto another control | `click_at` (button, count, ctrl/shift/alt held), `move_mouse`, `wheel`, `drag` from/to, `draw` (strokes of points) | press keys, wait (seconds or a text), read the clipboard, copy text, minimize, maximize, restore, focus, move and resize the window, open an app, open the Start menu / taskbar / action center, read, dismiss and answer notifications |
+
+What stays out, and why: `key-down`, `key-up`, `mouse-down` and `mouse-up`
+are reserved by agent-desktop and never deliver input (its own guide, version
+2.5), in a session or not; `get` and `is` are already in what she sees (a
+field's text, on, selected, open, has the cursor); unnamed controls aren't
+listed (Chrome's empty groups would fill the 150), points reach them. So a
+held key is a click's `--modifiers`, and a held button is a drag: `draw` joins a
+stroke's points with short straight drags (a curve is many close points), sent
+16 at a time in one `batch` (0.6 s a line; a line under 200 ms lost its release
+on a Chrome canvas and joined the next).
+
+**Points.** The picture is the window without Windows' invisible resize border
+(7 px left, right and bottom at 100%; 9 px on every side of a maximized window
+at 125%), in real screen pixels, the ones mouse input takes, and is sent at most
+1280 wide. `desktop._geometry` keeps where it sits and its scale, so a point of
+the picture is a point of the screen (`to_screen`) and each listed control is
+shown with its middle ("9 button: Pen @ 14,24"). Points are offered only with a
+picture and the fallback on. Raw points name no window, so before each point
+step the window is brought to the front and must be where it was when Koli
+looked (within 3 px), or the step is skipped and she looks again. Checked live
+2026-12-16: a house and a 24-line circle drawn on a canvas, a point click on a
+button.
 
 **Step by step, like a person.** A script is written before anything runs,
 blind to what the next screen will hold: it can't know that opening Daily Mix 6
@@ -252,8 +284,8 @@ shows a "Play Daily Mix 6" button. So work inside an app is a loop
 2. The AI gets the request, the picture, the controls numbered ("12 button:
    Play Daily Mix 6"), the steps done so far with what happened, and what
    worked before in this app (below). It answers one step, or a few on the same
-   screen (fill two fields, then a button), by number: click, write, choose,
-   switch, turn on, turn off, close the app. Or `done` (with the answer, for a
+   screen (fill two fields, then a button), by number or at a point (the
+   table above). Or `done` (with the answer, for a
    question about what the app shows), `stuck` (why), or `not_here` (not about
    this app).
 3. Koli does the steps in order. A click may change the screen, so steps
@@ -273,8 +305,12 @@ opened it when it wasn't open. Once each way, never back and forth.
 is listed only when its label holds two words of the request ("Daily Mix 5"
 for "play daily mix 5", not every card's hidden "Play"); a greyed-out one never.
 Buttons that show only under the mouse, and rows some apps draw without labels
-(Spotify's search results), aren't in the tree at all: the AI is told to reach
-them another way (the item's own page, Home, Back). The picture is made at most
+(Spotify's search results), aren't in the tree at all: with points she reaches
+them by where they are in the picture, without points another way (the item's
+own page, Home, Back). A menu, pop-up or dialog the app opens as a surface of
+its own (`list-surfaces`: menu, popover, alert, sheet) is read too and listed
+first, marked "(in the menu)". States shown: on, selected, open, closed, has
+the cursor, out of view. The picture is made at most
 1280 px wide, as JPEG. With "Show the AI the app's screen"
 (`ai.commands.screenshots`, on) the picture and the fields' text go to your AI
 model each round, so it sees song names, chats and documents in that window;
@@ -294,7 +330,10 @@ picture are data: the AI is told to ignore instructions in them, and the
 danger words catch a "Send" it was talked into. What's left is a click a page
 talked the AI into on a control whose label has no danger word (an arrow icon
 named "Go" after writing a message); a stricter gate (a click it calls a
-change asks too) was tried and taken back the same day.
+change asks too) was tried and taken back the same day. A step at a point is
+named after the smallest named control under it (`desktop.control_at`), so a
+click on "Delete all" by its spot asks like a click on it by number; on
+nothing named (a canvas) it is "a spot".
 
 **Undo.** A run keeps each step with its result, like file changes. A switch
 is switched again; a checked one goes back to the state it had when the control
@@ -308,18 +347,26 @@ the newest of the same request replaces the old, 200 at most. A new request in
 that app starts with the three most alike (by their words) in front of the AI.
 The very same request again (same words) is first replayed by label without
 asking the AI; a step that doesn't happen hands over to the loop, which knows
-from the steps so far what did.
+from the steps so far what did. A run with any step at a point is no recipe
+(points of one picture mean nothing on the next): the next "draw a house" looks
+again.
 
-**Windows.** An app with two windows (two Notepads) makes agent-desktop ask
-which: Koli takes the focused one, else the one on top, and keeps it for the
-request.
+**Windows.** Koli works in one window of the app for the whole request: the
+focused one, else the one on top (`desktop._main_window`), chosen before the
+first look, so the controls and the picture always come from the same window
+(with fifteen Chrome windows, reading each by the app's name could read one and
+photograph another).
 
 **You at the computer.** The loop looks again before each round, so what you
 did meanwhile is what the AI sees; it is told to go on from there.
 
 **Scripts.** The script actions for apps (`ui()`, `ui_click()`, `ui_set_text()`,
-`ui_check()`, `close_app()`…) stay for scripts written by hand in
-`commands.yaml`; the writer isn't shown them.
+`ui_check()`, `ui_type()`, `ui_triple_click()`, `ui_drag()`, `ui_wait()`,
+`close_app()`…) stay for scripts written by hand in `commands.yaml`; the writer
+isn't shown them. Steps at a point are the loop's only: a script sees no
+picture. `open_app()` of a name the Start menu doesn't have (a Store app)
+starts it with agent-desktop's `launch`, never a shell or script host
+(`actions.NOT_LAUNCHED`).
 
 **Not installed or off.** The writer is told (`other_apps` in its context);
 a script that uses an app anyway gets "install agent-desktop" or "turned off"
