@@ -16,7 +16,7 @@ from ..llm import describe_error, routing
 from ..llm.providers import PROVIDERS
 from ..usage import budget, ledger, prices
 from . import gemini, openai
-from .audio import RATE, to_wav
+from .audio import RATE, outside_languages, to_wav
 
 logger = logging.getLogger(__name__)
 
@@ -99,15 +99,50 @@ class OnlineEngine:
 
         forced = getattr(local, 'language', None) if language is None else (None if language == 'auto' else language)
         seconds = len(audio) / RATE
-        started = time.monotonic()
+        prompt = self._prompt(local) if use_prompt else ''
+        told = forced or ''
         try:
-            text, info = TRANSPORTS[self.provider_id](
-                PROVIDERS[self.provider_id].key(), self.model, to_wav(audio), language=forced or '',
-                prompt=self._prompt(local) if use_prompt else '', timeout=max(self.timeout, seconds),
-                speaks=tuple(getattr(local, 'allowed_languages', None) or ()))
+            text, info, elapsed, cost = self._ask(local, audio, told, prompt)
         except Exception as e:
             return self._fall_back(local, audio, language, use_prompt, e, chat_language)
+        # Only your languages ("Languages I speak", while Language is
+        # Auto-detect): an answer in another one is asked again, told the
+        # chat's language or your first; still outside them, nothing is written.
+        yours = [] if forced else [str(c) for c in (getattr(local, 'allowed_languages', None) or [])]
+        why = outside_languages(text, info.get('language') or '', yours)
+        if why:
+            told = chat_language if chat_language in yours else yours[0]
+            logger.info(f"Online answer isn't in your languages ({why}): asked again in {told}")
+            try:
+                text, info, elapsed, cost = self._ask(local, audio, told, prompt)
+            except Exception as e:
+                return self._fall_back(local, audio, language, use_prompt, e, chat_language)
+            why = outside_languages(text, info.get('language') or '', yours)
+            if why:
+                logger.warning(f"Online answer still isn't in your languages ({why}): nothing written")
+                self.last_info = {'backend': 'online', 'model': self.spec, 'language': '', 'cost': cost,
+                                  'audio_seconds': round(seconds, 2), 'seconds': round(elapsed, 2), 'segments': []}
+                return None
+        if pieces is not None:
+            pieces.extend(info['segments'])
+        self.last_info = {
+            'language': info['language'] or told,
+            'language_probability': None,
+            'audio_seconds': round(seconds, 2), 'seconds': round(elapsed, 2),
+            'model': self.spec, 'backend': 'online', 'device': 'cloud',
+            'segments': info['segments'], 'cost': cost,
+        }
+        return text or None
 
+    # One call to the provider in `language` ('' = not told), written to the
+    # usage ledger and the console: (text, info, seconds taken, cost).
+    def _ask(self, local, audio: np.ndarray, language: str, prompt: str) -> tuple:
+        seconds = len(audio) / RATE
+        started = time.monotonic()
+        text, info = TRANSPORTS[self.provider_id](
+            PROVIDERS[self.provider_id].key(), self.model, to_wav(audio), language=language,
+            prompt=prompt, timeout=max(self.timeout, seconds),
+            speaks=tuple(getattr(local, 'allowed_languages', None) or ()))
         elapsed = time.monotonic() - started
         rec = ledger.record(self.feature, self.spec, seconds=info.get('billed_seconds') or seconds,
                             tokens_in=info['tokens_in'], tokens_out=info['tokens_out'],
@@ -121,16 +156,7 @@ class OnlineEngine:
         logger.info(f"Online {self.feature}: {self.spec} in {elapsed:.2f}s, {seconds:.1f} s audio, "
                     f"{info['audio_tokens']} audio + {info['tokens_in']} text → {info['tokens_out']} tokens, "
                     f"cost {cost if cost is not None else 'unknown'}")
-        if pieces is not None:
-            pieces.extend(info['segments'])
-        self.last_info = {
-            'language': info['language'] or forced or '',
-            'language_probability': None,
-            'audio_seconds': round(seconds, 2), 'seconds': round(elapsed, 2),
-            'model': self.spec, 'backend': 'online', 'device': 'cloud',
-            'segments': info['segments'], 'cost': cost,
-        }
-        return text or None
+        return text, info, elapsed, cost
 
     # The provider failed: say why (once in a while), and use the local model.
     def _fall_back(self, local, audio, language, use_prompt, error: Exception, chat_language: str = '') -> Optional[str]:

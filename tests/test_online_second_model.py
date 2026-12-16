@@ -105,5 +105,25 @@ class TestOnlineSecondModel(unittest.TestCase):
         self.assertEqual(engine.last_info['backend'], 'faster_whisper')
 
 
+    def test_an_answer_outside_your_languages_goes_to_the_local_model(self):
+        engine = _make_engine(('he', 'openai/gpt-4o-transcribe'))
+        engine._load_language_model()
+        engine._detect_on_speech = MagicMock(return_value=('he', 0.95, [('he', 0.95), ('en', 0.02)]))
+        engine._run_decode = lambda fn, sec: fn()
+        fake_provider = MagicMock()
+        fake_provider.key.return_value = 'sk-test'
+        hindi = {'language': 'he', 'tokens_in': 1, 'tokens_out': 1, 'audio_tokens': 1,
+                 'billed_seconds': 1.0, 'segments': []}
+        seg = SimpleNamespace(text='הורה', start=0.0, end=1.0, no_speech_prob=0.01,
+                              avg_logprob=-0.2, compression_ratio=1.0)
+        engine.model.transcribe.return_value = ([seg], SimpleNamespace(language='he', language_probability=0.95))
+        with patch('src.koli.online_stt.engine.TRANSPORTS', {'openai': MagicMock(return_value=('हो रहा है।', hindi))}), \
+             patch('src.koli.llm.providers.PROVIDERS', {'openai': fake_provider}), \
+             patch('src.koli.usage.budget.over', return_value=False), \
+             patch('src.koli.usage.ledger.record', return_value={'cost': 0.0005}):
+            text = engine.transcribe_audio(np.zeros(16000, dtype=np.float32))
+        self.assertEqual(text, 'הורה')
+        self.assertEqual(engine.last_info['backend'], 'faster_whisper')
+
 if __name__ == '__main__':
     unittest.main()

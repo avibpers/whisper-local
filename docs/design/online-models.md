@@ -102,6 +102,14 @@ A new month lifts it by itself; the local model is swapped back when it does.
 Other models give no certainty numbers, so `segments` is empty and the guards
 pass the text through (as for whisper.cpp).
 
+Only your languages: with "Languages I speak" set and Language on
+Auto-detect, an answer written in a script none of them uses (Hindi for
+he/en), or that the provider says is another language, is asked once more,
+told the chat's language or your first one; still outside them, nothing is
+written (`online_stt/audio.py` `outside_languages`). The local listening model
+can't take over here: it is often English-only. An online second model's
+answer outside your languages goes to the local main model instead.
+
 ## Prices
 
 `usage/prices.yaml` ships the list (both providers' pricing pages,
