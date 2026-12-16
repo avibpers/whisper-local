@@ -58,6 +58,49 @@ operations the rehearsal produced and the policy, the reviewer and your
 approval judged. Each operation checks its source still exists; a missing one
 is skipped and reported, never replaced by another file.
 
+## Three speeds
+
+Every request ends at one of three speeds, shown in the chat and in the
+timing line of the log (`agent/stopwatch.py`):
+
+- **Reflex**: the same request worked before. Its stored script
+  (`agent/known.py`, `<data>/agent/known.json`, keyed by the sentence in
+  lower case, words only) is rehearsed again and run with no AI call. When it
+  no longer fits (its window is gone, nothing to do) it is forgotten and the
+  writer takes the request; nothing was done.
+- **Plan**: the writer's one script, with the open windows' titles, run as a
+  batch, then the plan's own check (a window in front, a text in an app).
+- **Explore**: step by step in an app (`agent/app_steps.py`), only when the
+  plan hands an app over, a step in an app didn't happen, or the check failed
+  and nothing was written, sent or changed.
+
+**What the reviewer rates.** The policy code rates these alone
+(`policy.harmless`), so a plan made only of them needs no reviewer: an
+`https://` address opened, an app started, a window brought up (not a command
+line), a desktop, your own words written into the window you named and their
+Enter (`own_words`), and a control seen in the rehearsal whose action is a
+click, focus, hover, scroll, expand, collapse, wait or a window move, with no
+danger word in its name, option, drop target or what lies under it (rated
+"read"). A control planned unseen, typing, a key press, a point, closing an
+app, every system command and every file change are reviewed as before. The
+reviewer is shown the harmless steps as "checked" and rates the others.
+
+**Rated once.** A request is stored after a run where every step was done and
+confirmed, the check held, the reviewer agreed (or wasn't needed), no
+question was asked, and the writer had no web search, no earlier
+conversation and no action to follow on from: a script written from those
+holds what was true then. With it go the plan's fingerprint (`policy.
+fingerprint`: each operation's kind and what it acts on: a command, a
+control, a window's program and title, whether written words were yours;
+never the text written or the files touched) and the reviewer's rating of
+each rated step. The same request again whose operations have the same
+fingerprint gets those ratings and no reviewer; a different fingerprint is
+reviewed again and replaces the entry. The danger level and the password run
+on the operations every time: a step rated "danger" asks every time. A run
+from the store that fails, skips a step or fails its check is forgotten, and
+so is any request you Undo. Saved commands use the same store, by their
+phrase. At most 300 requests, oldest out.
+
 ## Koli's actions (what a script can call)
 
 Paths are plain strings or the file and folder records the actions return.
@@ -82,6 +125,9 @@ Records have `.name`, `.path`, `.ext`, `.size`, `.modified` (ISO date),
 | `say(text)` | A short answer shown in the bubble |
 | `apps_open()`, `ui(app, name, role=)`, `ui_find(app, text=, role=)` | Other apps' controls (see [Other apps](#other-apps)) |
 | `ui_click`, `ui_set_text`, `ui_toggle`, `ui_select`, `close_app` | Steps in other apps |
+| `window(name)` | Brings up an open window by its title or app name; never a guess between two alike |
+| `desktop(which)` | Goes to a virtual desktop: a number, "next" or "previous" |
+| `write(text)`, `send()` | Writes text in the window from `window()` and presses Enter there; your own words run freely, other text is reviewed |
 
 Built-ins: `len`, `range` (up to 1000), `str`, `int`, `min`, `max`, `abs`,
 `round`.
@@ -117,6 +163,7 @@ whether it may run:
 | a system command rated "setting" with an undo (volume, brightness, dark mode, Wi-Fi) | runs, with Undo |
 | a system command rated "setting" without an undo, "change", "danger", or not rated | password |
 | a system command (or its undo or `before`) on the danger list | password, whatever the rating |
+| a stored rating (rated once) | weighed the same, every run |
 
 **The danger list** (`agent/system.py`) is Koli's own, checked with no AI:
 deleting; writing, moving or copying files (the file actions do that, with
@@ -431,7 +478,8 @@ arguments, file lists left out. On the third run with the same signature in
 14 days (not already saved, not declined) the bubble offers to save it, with
 the writer's `command_name`. Saving adds a command with a `script:` action to
 `commands.yaml`, marked `made_by: ai`. Running it skips the writer only: code
-check, rehearsal, policy and approval run every time.
+check, rehearsal, policy and approval run every time; the reviewer rates it
+once (see [Three speeds](#three-speeds)).
 
 ## Bubble
 
@@ -481,6 +529,7 @@ commands appear among the voice commands as "AI script".
   matching app names, finding controls, a step for real, seeing an app).
 - `agent/app_steps.py`: the step-by-step loop in an app.
 - `agent/app_memory.py`: what worked in each app, and replaying it.
+- `agent/known.py`: requests rated once, run again with no AI call.
 - `llm/images.py`: pictures in a request, for every provider.
 - `platform/*/files.py`: Recycle Bin (`SHFileOperationW` on Windows), Start-menu
   apps, opening the Recycle Bin; macOS stubs.

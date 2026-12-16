@@ -10,7 +10,9 @@
 # another app (agent/desktop.py) is weighed the same way, with Koli's own
 # list of words that mean sending, paying or removing. An Enter after text
 # written into a window you named runs at once only when the text is your own
-# words; a command line or text of several lines always asks.
+# words; a command line or text of several lines always asks. What the code
+# rates alone needs no reviewer (harmless), and a plan's fingerprint says
+# when a stored rating still fits (agent/known.py).
 
 import os
 import re
@@ -460,3 +462,60 @@ def ui_reasons(op: dict) -> List[str]:
 def changes_anything(ops: List[dict]) -> bool:
     return any(op.get('op') in CHANGES or op.get('op') in ('system', 'ui', 'drive') or reviewed_write(op)
                for op in ops)
+
+
+# ── What the code rates alone (owner's decision 2026-12-16) ─────────────────
+# The reviewer is a second AI call (about 3 s). It is skipped for a step the
+# rules above already judge on their own; everything else is reviewed as before.
+
+# Steps in an app that press, show or move nothing that sends or removes: with
+# a seen control and no danger word they are rated 'read' by the code.
+HARMLESS_UI = {'click', 'focus', 'hover', 'scroll', 'scroll_to', 'expand', 'collapse', 'wait', 'window_focus',
+               'window_minimize', 'window_maximize', 'window_restore', 'window_move', 'window_resize'}
+
+
+# Whether one operation needs no reviewer: an address opened, an app started,
+# a window brought up (not a command line), a desktop, your own words written
+# and their Enter, or a control seen in the rehearsal whose action is harmless
+# and whose name, option, drop target and what lies under it carry no danger
+# word. A control planned unseen is judged by its real name only when it runs,
+# so it is never harmless here.
+def harmless(op: dict) -> bool:
+    kind = op.get('op')
+    if kind == 'open':
+        return bool(op.get('url'))
+    if kind in ('open_app', 'desktop'):
+        return True
+    if kind == 'window':
+        return not _console(op)
+    if kind in ('paste', 'send'):
+        return op.get('own_words') is True
+    if kind == 'ui':
+        words = f"{op.get('name', '')} {op.get('option', '')} {op.get('to_name', '')} {op.get('under', '')}"
+        return op.get('seen') is True and op.get('action') in HARMLESS_UI and not ui_dangers(words)
+    return False
+
+
+# What a plan acts on, as one key: two runs with the same fingerprint would
+# be rated the same. The text a step writes is left out, and so are the
+# files a file step touches (its kind is enough), so "move today's photos"
+# keeps its rating from day to day; a window's program and title, a
+# command, a control and whether written words were yours are in.
+def fingerprint(ops: List[dict]) -> str:
+    import hashlib
+    import json
+    acts_on = {
+        'system': ('command', 'undo', 'before'),
+        'ui': ('action', 'app', 'name', 'role', 'option', 'to_name', 'seen'),
+        'window': ('exe', 'title'),
+        'paste': ('app', 'named_window', 'own_words'),
+        'send': ('app', 'own_words'),
+        'open': ('url',),
+        'open_app': ('name',),
+        'desktop': ('number',),
+        'run_command': ('phrase',),
+        'drive': ('action',),
+    }
+    parts = [[op.get('op')] + [op.get(key) for key in acts_on.get(op.get('op'), ())] for op in ops]
+    text = json.dumps(parts, ensure_ascii=False, default=str)
+    return hashlib.sha1(text.encode('utf-8')).hexdigest()

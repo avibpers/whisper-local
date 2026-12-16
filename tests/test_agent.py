@@ -810,6 +810,56 @@ class PolicyTests(AgentTestCase):
         level = self.send_level('desktop(2)\nwindow("Soul")', 'go to Soul on desktop 2')
         self.assertEqual(level, (policy.RUN, []))
 
+    # What the policy code rates on its own, with no reviewer: bringing up a
+    # window, a desktop, an address, your own words and their Enter, a seen
+    # control with no danger word. Everything else is reviewed.
+    def test_harmless(self):
+        from koli.agent import policy
+        ui = lambda action, name, **extra: {'op': 'ui', 'action': action, 'app': 'Spotify', 'name': name,
+                                            'role': 'button', 'ref': 'r', 'seen': True, **extra}
+        table = [
+            ({'op': 'open', 'url': 'https://sketch.io'}, True),
+            ({'op': 'open', 'target': 'C:/x.txt'}, False),
+            ({'op': 'open_app', 'name': 'Notepad', 'launch': 'Notepad'}, True),
+            ({'op': 'window', 'name': 'Soul', 'hwnd': 1, 'title': 'Soul', 'exe': 'soul.exe', 'score': 3}, True),
+            ({'op': 'window', 'name': 'Shell', 'hwnd': 2, 'title': 'Shell', 'exe': 'cmd.exe', 'score': 3}, False),
+            ({'op': 'desktop', 'number': 2}, True),
+            ({'op': 'paste', 'text': 'hi', 'own_words': True, 'named_window': True}, True),
+            ({'op': 'paste', 'text': 'hi', 'own_words': False, 'named_window': True}, False),
+            ({'op': 'paste', 'text': 'hi'}, False),
+            ({'op': 'send', 'window': 1, 'own_words': True}, True),
+            ({'op': 'send', 'window': 1, 'own_words': False}, False),
+            ({'op': 'system', 'command': 'Get-Date'}, False),
+            ({'op': 'move', 'source': 'a', 'target_dir': 'b'}, False),
+            (ui('click', 'Play'), True),
+            (ui('click', 'Send'), False),
+            (ui('click', 'Play', seen=False), False),
+            (ui('select', 'Speed', option='Delete all'), False),
+            (ui('scroll', 'List'), True),
+            (ui('set_text', 'Search', text='x'), False),
+            (ui('type', 'Search', text='x'), False),
+            (ui('press', 'enter', keys='enter'), False),
+            (ui('close_app', 'Spotify'), False),
+            (ui('mouse_click', 'a spot', x=10, y=10), False),
+            (ui('click', 'Canvas', under='Delete'), False),
+        ]
+        for op, expected in table:
+            self.assertIs(policy.harmless(op), expected, op)
+
+    # A plan's fingerprint: what each step acts on, never the text it writes.
+    def test_fingerprint(self):
+        from koli.agent import policy
+        window = {'op': 'window', 'name': 'Soul', 'hwnd': 1, 'title': 'Soul', 'exe': 'soul.exe', 'score': 3}
+        write = {'op': 'paste', 'text': 'hello', 'own_words': True, 'named_window': True, 'window': 1}
+        base = policy.fingerprint([window, write])
+        self.assertEqual(base, policy.fingerprint([dict(window, hwnd=9), dict(write, text='other words')]))
+        self.assertNotEqual(base, policy.fingerprint([dict(window, title='Soul 2'), write]))
+        self.assertNotEqual(base, policy.fingerprint([window, dict(write, own_words=False)]))
+        self.assertNotEqual(policy.fingerprint([{'op': 'system', 'command': 'a'}]),
+                            policy.fingerprint([{'op': 'system', 'command': 'b'}]))
+        move = lambda name: {'op': 'move', 'source': name, 'target_dir': 'x', 'name': name}
+        self.assertEqual(policy.fingerprint([move('a.jpg')]), policy.fingerprint([move('b.jpg')]))
+
 
 # ── The real run and undo ────────────────────────────────────────────────────
 
@@ -1163,6 +1213,8 @@ class RunnerTests(AgentTestCase):
         self.assertEqual(runner.handle('go to Soul and tell it continue with the plan'), RAN)
         self.assertEqual((approval.asked, self.backend.pasted, self.backend.entered),
                          (0, ['continue with the plan'], 1))
+        # The same sentence was kept (agent/known.py): this one is the writer's again.
+        runner.known.forget('go to Soul and tell it continue with the plan')
         approval = FakeApproval()
         runner = self.runner('window("Soul")\nwrite("Please proceed with the roadmap")\nsend()', approval=approval)
         runner.handle('go to Soul and tell it continue with the plan')
@@ -1358,6 +1410,7 @@ class RunnerTests(AgentTestCase):
         for n in range(3):
             self.file(self.downloads, f'{n}.png')
             runner = self.runner(script)
+            runner.known.forget('show my newest picture')     # the writer each time, for its command name
             runner.handle('show my newest picture')
         self.assertEqual(self.phases()[-1], 'offer_save')
         self.assertEqual(self.events[-1]['phrase'], 'photos home')
@@ -1771,7 +1824,7 @@ class RouterTests(AgentTestCase):
 
     # The writer answers `script` (with `check` and `app`); the reviewer
     # matches and rates nothing. `self.models`: every model call, in order.
-    def planned(self, script, check=None, app='', approval=None):
+    def planned(self, script, check=None, app='', approval=None, review=None):
         dumps = __import__('json').dumps
         runner = self.runner(script, approval=approval)
         self.models = []
@@ -1780,7 +1833,8 @@ class RouterTests(AgentTestCase):
             system = messages[0]['content']
             if 'check an automated plan' in system:
                 self.models.append('reviewer')
-                return FakeResult(dumps({'matches': True, 'reason': ''}))
+                self.reviewer_sent = messages
+                return FakeResult(dumps(review or {'matches': True, 'reason': ''}))
             self.models.append('writer')
             self.writer_sent = messages
             return FakeResult(dumps({'understood': True, 'summary': 's', 'script': script, 'app': app,
@@ -2005,6 +2059,166 @@ class RouterTests(AgentTestCase):
         self.assertEqual(parse({'text': 'Saved', 'app': 'Notepad'}), {'text': 'Saved', 'app': 'Notepad'})
         self.assertEqual(parse({'text': 'Saved'}), {})
         self.assertEqual(parse('nonsense'), {})
+
+    # ── The reviewer only where it decides; a request rated once ──
+
+    def known(self):
+        from koli.agent.known import Known
+        return Known(self.home / 'agent')
+
+    # The rating a read command gets: no password, its output the answer.
+    READ = {'matches': True, 'commands': [{'explain': 'Read the date', 'done': 'Read the date', 'risk': 'read'}]}
+
+    # Bringing up a window and pressing a seen "Play": the policy rates both
+    # alone, so the writer is the only model call.
+    def test_harmless_plan_skips_the_reviewer(self):
+        from koli.agent.runner import RAN
+        self.open_windows()
+        self.apps.controls['Soul'] = [('button', 'Play', None)]
+        runner = self.planned('window("Soul")\nui_click(ui("soul", "Play"))')
+        self.assertEqual(runner.handle('go to Soul and press play'), RAN)
+        self.assertEqual(self.models, ['writer'])
+        self.assertIn(('click', 'Soul', 'Play'), self.apps.done)
+        self.assertNotIn('checking', self.phases())
+
+    # A "Send" control is no harmless click: the reviewer rates it, and only it.
+    def test_a_control_with_a_danger_word_is_still_reviewed(self):
+        self.open_windows()
+        self.apps.controls['Soul'] = [('button', 'Play', None), ('button', 'Send', None)]
+        runner = self.planned('window("Soul")\nui_click(ui("soul", "Play"))\nui_click(ui("soul", "Send"))',
+                              approval=FakeApproval(answers=[]))
+        runner.handle('go to Soul and press play and send')
+        self.assertEqual(self.models, ['writer', 'reviewer'])
+        shown = __import__('json').loads(self.reviewer_sent[1]['content'])['operations']
+        self.assertEqual([op['op'] for op in shown], ['window', 'checked', 'ui'], 'only Send is rated')
+        self.assertIn('approve', self.phases())
+
+    # The same request again: no model call at all, the same bubble.
+    def test_rated_once(self):
+        from koli.agent.runner import RAN
+        self.backend.outputs = {'Get-Date': (True, 'Tuesday')}
+        runner = self.planned("system('Get-Date')", review=self.READ)
+        self.assertEqual(runner.handle('what day is it'), RAN)
+        self.assertEqual(self.models, ['writer', 'reviewer'])
+        first = self.events[-1]
+        self.assertIsNotNone(self.known().get('What day is it?'))
+        runner = self.planned("system('Get-Date')", review=self.READ)
+        self.events.clear()
+        self.assertEqual(runner.handle('What day is it?'), RAN)
+        self.assertEqual(self.models, [], 'no model call')
+        self.assertEqual((self.events[-1]['text'], self.events[-1]['lines']), (first['text'], first['lines']))
+        self.assertEqual(self.backend.ran, ['Get-Date', 'Get-Date'])
+        self.assertEqual((runner.speed, self.events[-1]['speed']), ('reflex', 'reflex'))
+
+    # The stored script now does something else: the reviewer rates it again,
+    # and the new rating replaces the old one.
+    def test_changed_operations_are_reviewed_again(self):
+        script = "system('Count ' + str(len(find_files('downloads'))))"
+        self.planned(script, review=self.READ).handle('count my downloads')
+        before = self.known().get('count my downloads')['fingerprint']
+        self.file(self.downloads, 'a.jpg')
+        runner = self.planned(script, review=self.READ)
+        runner.handle('count my downloads')
+        self.assertEqual(self.models, ['reviewer'], 'no writer, the reviewer again')
+        self.assertEqual(self.backend.ran, ['Count 0', 'Count 1'])
+        self.assertNotEqual(self.known().get('count my downloads')['fingerprint'], before)
+
+    # A stored "danger" never skips the password: asked on the repeat too.
+    def test_dangerous_rating_asks_every_time(self):
+        danger = {'matches': True, 'commands': [{'explain': 'Stop the job', 'risk': 'danger', 'why': 'stops it'}]}
+        approval = FakeApproval(answers=[(True, ''), (True, '')])
+        self.planned("system('Stop-Job 1')", review=danger, approval=approval).handle('stop the job')
+        self.assertEqual(approval.asked, 1)
+        self.assertIsNotNone(self.known().get('stop the job'))
+        self.planned("system('Stop-Job 1')", review=danger, approval=approval).handle('stop the job')
+        self.assertEqual(self.models, [])
+        self.assertEqual(approval.asked, 2, 'asked again')
+        self.assertEqual(self.backend.ran, ['Stop-Job 1', 'Stop-Job 1'])
+
+    def test_failed_run_is_not_kept(self):
+        self.backend.outputs = {'Get-Date': (False, 'no clock')}
+        self.planned("system('Get-Date')", review=self.READ).handle('what day is it')
+        self.assertIsNone(self.known().get('what day is it'))
+
+    # A script written from a web search holds what was true then.
+    def test_run_after_a_web_search_is_not_kept(self):
+        runner = self.planned("system('Get-Date')", review=self.READ)
+        runner.web_search = lambda: True
+        runner.handle('what day is it')
+        self.assertEqual(self.backend.ran, ['Get-Date'])
+        self.assertIsNone(self.known().get('what day is it'))
+
+    # Written with the conversation before it, or following on from the last
+    # action: the bare sentence must not bring it back.
+    def test_run_inside_a_conversation_is_not_kept(self):
+        self.planned("say('hi')").handle('hello')
+        self.planned("system('Get-Date')", review=self.READ).handle('what day is it')
+        self.assertIn('conversation_so_far', self.writer_sent[-1]['content'])
+        self.assertIsNone(self.known().get('what day is it'))
+
+    # A question asked on the way: not kept either.
+    def test_run_after_a_question_is_not_kept(self):
+        self.file(self.downloads, 'a.jpg')
+        self.runner("move(find_files('downloads'), 'pictures')", asks=['All of them?'], answers=['yes']).handle(
+            'move the pictures')
+        self.assertTrue((self.pictures / 'a.jpg').exists())
+        self.assertIsNone(self.known().get('move the pictures'))
+
+    # A stored script whose window is gone: quietly forgotten, the writer
+    # takes the request.
+    def test_known_script_that_fails_is_forgotten(self):
+        from koli.agent import policy
+        self.known().add('go to soul', 'window("Soul")', {}, policy.fingerprint([]), [])
+        runner = self.planned("say('Soul is not open')")
+        runner.handle('go to Soul')
+        self.assertEqual(self.models, ['writer'])
+        self.assertEqual(self.events[-1]['text'], 'Soul is not open')
+        self.assertIsNone(self.known().get('go to soul'))
+
+    # A stored run that fails its check is forgotten (and not done again by the writer).
+    def test_known_run_that_fails_its_check_is_forgotten(self):
+        self.open_windows()
+        self.backend.window_list[0]['front'] = True
+        self.planned('window("Soul")', check={'window': 'Soul'}).handle('go to Soul')
+        self.assertIsNotNone(self.known().get('go to Soul'))
+        self.explore()
+        self.backend.window_list[0]['front'] = False
+        self.backend.window_list[3]['front'] = True
+        runner = self.planned('window("Soul")', check={'window': 'Soul'})
+        runner.handle('go to Soul')
+        self.assertNotIn('writer', self.models)
+        self.assertIsNone(self.known().get('go to Soul'))
+
+    def test_undo_forgets(self):
+        self.file(self.downloads, 'a.jpg')
+        runner = self.planned("move(find_files('downloads'), 'pictures')")
+        runner.handle('move my downloads to pictures')
+        self.assertIsNotNone(self.known().get('move my downloads to pictures'))
+        runner.undo()
+        self.assertTrue((self.downloads / 'a.jpg').exists())
+        self.assertIsNone(self.known().get('move my downloads to pictures'))
+
+    # A saved command keeps its rating by its phrase too.
+    def test_saved_command_is_rated_once(self):
+        from koli.agent.runner import RAN
+        self.backend.outputs = {'Get-Date': (True, 'Tuesday')}
+        runner = self.planned("say('unused')", review=self.READ)
+        self.assertEqual(runner.run_saved("system('Get-Date')", 'date please'), RAN)
+        self.assertEqual(self.models, ['reviewer'])
+        self.assertEqual(runner.run_saved("system('Get-Date')", 'date please'), RAN)
+        self.assertEqual(self.models, ['reviewer'], 'rated once')
+
+    # At most MAX_ENTRIES, oldest out; the same sentence replaces its entry.
+    def test_the_store_keeps_the_newest(self):
+        from koli.agent import known as known_module
+        store = self.known()
+        with unittest.mock.patch.object(known_module, 'MAX_ENTRIES', 2):
+            for n in range(3):
+                store.add(f'request {n}', "say('x')", {}, 'f', [])
+            store.add('Request 2.', "say('y')", {}, 'g', [])
+        self.assertIsNone(store.get('request 0'))
+        self.assertEqual(store.get('request 2')['script'], "say('y')")
+        self.assertEqual(len(store.entries()), 2)
 
 
 # ── Step by step in an app ───────────────────────────────────────────────────
