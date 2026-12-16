@@ -643,6 +643,11 @@ def _shares_a_word(name: str, sentence: str) -> bool:
 # short path without "%"), and every word of every query value and of every
 # query key left blank ("?SECRET") yours ("weather tel aviv" in "search google
 # for weather tel aviv").
+# Path parts and query keys of a search page, the only address words a person
+# never says ("search google for weather" opens google.com/search?q=weather).
+SEARCH_ADDRESS_WORDS = frozenset({'search', 'results', 'q', 'query', 'search_query', 'k', 'p', 'text'})
+
+
 def _named_address(url: str, sentence: str) -> bool:
     import urllib.parse
     from ..utils import normalize_spoken
@@ -656,9 +661,24 @@ def _named_address(url: str, sentence: str) -> bool:
         pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
     except ValueError:
         return False
-    texts = [value if value else key for key, value in pairs]
+    # Every word the address carries past the site (path parts, query keys and
+    # values) must be one the person said; otherwise the reviewer reads it, so
+    # a page can't smuggle words out through a link the person never spoke.
+    # The search pages' own fixed words (google.com/search?q=, youtube.com/results?search_query=)
+    # are the only ones that need not be said.
+    texts = [key for key, _ in pairs if key.lower() not in SEARCH_ADDRESS_WORDS]
+    texts += [value for _, value in pairs if value]
+    texts += [piece for piece in re.split(r'[/._~-]+', parts.path)
+              if piece and piece.lower() not in SEARCH_ADDRESS_WORDS]
     said = set(normalize_spoken(sentence).split())
-    return all(word in said for text in texts for word in normalize_spoken(text).split())
+
+    # A word counts as said when it was said, or grows by at most three letters
+    # from a said word of three letters or more ("sketch" → sketch.io/sketchpad),
+    # too little room to carry a secret out.
+    def was_said(word: str) -> bool:
+        return word in said or any(len(spoken) >= 3 and word.startswith(spoken) and len(word) <= len(spoken) + 3
+                                   for spoken in said)
+    return all(was_said(word) for text in texts for word in normalize_spoken(text).split())
 
 
 # What a plan acts on, as one key: two runs with the same fingerprint would
