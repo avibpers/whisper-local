@@ -1452,6 +1452,31 @@ class Bridge:
         return self._learning.rollback_trial(str(trial_id))
 
     @_api
+    def learning_lora_setup(self):
+        return self._task('Setting up LoRA trainer',
+                          lambda r: self._learning.lora_setup(on_progress=lambda p, m: r.report(p / 100.0, m)),
+                          kind='lora', ref='setup')
+
+    @_api
+    def learning_lora_train(self, epochs=2):
+        return self._task('Training your voice model',
+                          lambda r: self._learning.lora_train(epochs=int(epochs),
+                                                              on_progress=lambda p, m: r.report(p / 100.0, m)),
+                          kind='lora', ref='train')
+
+    @_api
+    def learning_lora_activate(self, run_id):
+        return self._learning.lora_activate(str(run_id))
+
+    @_api
+    def learning_lora_revert(self):
+        return self._learning.lora_revert()
+
+    @_api
+    def learning_lora_delete(self, run_id):
+        return self._learning.lora_delete(str(run_id))
+
+    @_api
     def learning_open_folder(self):
         from ..utils import open_file
         folder = self._learning.store.folder

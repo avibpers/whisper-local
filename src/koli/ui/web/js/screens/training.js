@@ -159,6 +159,72 @@ function AutoLearn({ al, onChanged }) {
   </section>`;
 }
 
+// ── Phase 5: Your voice model (LoRA) ────────────────────────────────────────
+// Fine-tunes Whisper on your hotkey clips in an isolated PyTorch venv, gates
+// the converted CTranslate2 model on holdout WER, and activates or reverts it.
+
+const fmtWer = (ev) => (ev && typeof ev.wer === 'number' ? `${(ev.wer * 100).toFixed(1)}%` : '—');
+
+function Lora({ lora, onChanged }) {
+  const tasks = useRunningTasks('lora');
+  const busy = tasks.length > 0 || lora.running;
+  const ds = lora.dataset || {};
+  const setup = () => call('learning_lora_setup').then(() => toast('Installing LoRA trainer…'))
+    .catch((e) => toast(e.message, { kind: 'err' }));
+  const train = () => call('learning_lora_train', 2).then(() => toast('Voice model training started'))
+    .catch((e) => toast(e.message, { kind: 'err' }));
+  const activate = (id) => call('learning_lora_activate', id)
+    .then(() => { toast('Switched to your voice model'); onChanged(); })
+    .catch((e) => toast(e.message, { kind: 'err' }));
+  const revert = () => call('learning_lora_revert')
+    .then((m) => { toast(`Reverted to ${m}`); onChanged(); })
+    .catch((e) => toast(e.message, { kind: 'err' }));
+  const remove = async (id) => {
+    if (!(await confirmModal({ title: 'Delete this voice model?',
+      body: 'The converted model files on disk will be deleted.', confirm: 'Delete', danger: true }))) return;
+    call('learning_lora_delete', id).then(() => { toast('Model deleted'); onChanged(); })
+      .catch((e) => toast(e.message, { kind: 'err' }));
+  };
+  useEffect(() => { if (!busy) onChanged(); }, [tasks.length]);
+  return html`<section class="card pad stack" aria-labelledby="h-learn-lora">
+    <div class="row-flex" style="justify-content:space-between;align-items:center;gap:12px">
+      <div><span class="card-title" id="h-learn-lora">Your voice model (LoRA)</span>
+        <p class="small muted" style="margin:2px 0 0">Fine-tunes a local Whisper model on your hotkey clips and gates it on your 30% holdout set.</p></div>
+      <div class="row-flex" style="gap:8px">
+        ${!lora.venv_ready
+          ? html`<button type="button" class="btn sm" disabled=${busy} onClick=${setup}>Set up trainer</button>`
+          : html`<button type="button" class="btn sm" disabled=${busy || !ds.ready} onClick=${train}>Train voice model</button>`}
+        ${lora.active_run && html`<button type="button" class="btn ghost sm" onClick=${revert}>Revert</button>`}
+      </div>
+    </div>
+    ${tasks.map((t) => html`<${TaskProgress} key=${t.id} task=${t} />`)}
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px">
+      ${[[`${(ds.train || 0).toLocaleString()} (${ds.train_minutes || 0}m)`, 'hotkey train clips'],
+        [`${(ds.holdout || 0).toLocaleString()} (${ds.holdout_minutes || 0}m)`, 'holdout test clips'],
+        [lora.venv_ready ? 'Ready' : 'Not installed', 'trainer env'],
+        [lora.active_run ? 'Active' : 'Base model', 'speech model']]
+        .map(([v, l]) => html`<div><div class="stat" style="font-size:17px">${v}</div><div class="small muted">${l}</div></div>`)}
+    </div>
+    ${!lora.venv_ready && html`<p class="small muted" style="margin:0">
+      Trainer installs PyTorch CUDA + PEFT + Transformers in an isolated folder inside your learning directory (~3 GB once).</p>`}
+    ${(lora.runs || []).length > 0 && html`<div class="stack" style="gap:8px">
+      ${lora.runs.map((r) => html`<div class="row-flex small" style="justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px">
+        <div>
+          <strong>${r.id}</strong> · ${r.status === 'passed' ? 'Passed holdout' : 'Did not beat base'}
+          ${r.base_eval && r.lora_eval && html` · WER ${fmtWer(r.base_eval)} → <strong>${fmtWer(r.lora_eval)}</strong>`}
+          <span class="muted"> (${r.train_clips} clips, ${Math.round((r.seconds || 0) / 60)}m)</span>
+        </div>
+        <div class="row-flex" style="gap:6px">
+          ${lora.active_run === r.id
+            ? html`<span class="chip">Active</span>`
+            : html`<button type="button" class="btn sm" onClick=${() => activate(r.id)}>Use</button>
+                   <button type="button" class="btn ghost sm" onClick=${() => remove(r.id)}>Delete</button>`}
+        </div>
+      </div>`)}
+    </div>`}
+  </section>`;
+}
+
 // ── Recent clips: play, and Test with the night model ───────────────────────
 
 const KIND = { hotkey: 'hotkey', auto: 'text field', continuous: 'continuous' };
@@ -315,6 +381,7 @@ export function TrainingScreen() {
       <span>Off. Nothing is kept until you turn it on. Voice commands, meetings and apps you exclude on the Apps screen are never kept.</span></div>`}
     ${st && html`<div class="grid-cards"><${Storage} st=${st} onOpen=${open} /><${Week} w=${st.week} /></div>
       ${st.auto_learn && html`<${AutoLearn} al=${st.auto_learn} onChanged=${load} />`}
+      ${st.lora && html`<${Lora} lora=${st.lora} onChanged=${load} />`}
       ${st.night && html`<${Night} n=${st.night} />`}
       <${RecentClips} refresh=${`${delivered}:${version}`} />
       <${Delete} onDeleted=${deleted} />`}

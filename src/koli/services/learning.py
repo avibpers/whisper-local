@@ -53,6 +53,7 @@ class LearningService:
             'by_language': self._languages(with_audio),
             'night': self._night_status(),
             'auto_learn': self._auto_learn_status(),
+            'lora': self._lora_status(),
         }
 
     # What the night pass has heard; None when it isn't running in this app.
@@ -76,6 +77,32 @@ class LearningService:
         if learner is None:
             raise ValueError("Auto-learning isn't running")
         return learner.rollback_trial(str(trial_id))
+
+    # Phase 5 LoRA voice model status and actions.
+    def _lora_status(self) -> Optional[dict]:
+        lora = getattr(self.recorder, 'lora', None)
+        return lora.status() if lora is not None else None
+
+    def _lora(self):
+        lora = getattr(self.recorder, 'lora', None)
+        if lora is None:
+            raise ValueError("LoRA voice training isn't available")
+        return lora
+
+    def lora_setup(self, on_progress=None) -> dict:
+        return self._lora().setup_venv(on_progress=on_progress)
+
+    def lora_train(self, epochs: int = 2, on_progress=None) -> dict:
+        return self._lora().train(epochs=int(epochs), on_progress=on_progress)
+
+    def lora_activate(self, run_id: str) -> dict:
+        return self._lora().activate(str(run_id))
+
+    def lora_revert(self) -> str:
+        return self._lora().revert()
+
+    def lora_delete(self, run_id: str) -> bool:
+        return self._lora().delete_run(str(run_id))
 
     @staticmethod
     def _week_counts(week: list) -> dict:

@@ -25,7 +25,7 @@ learned from. Uncertain clips are skipped, not guessed.
 | 2 | Night re-listen: idle/locked detection, two teachers per language, agreement → trusted label or skip, dashboard counts. Typed Cloud AI clips are trusted directly and skipped by Night Pass | **Built** |
 | 3 | Auto-learn (`learning/auto_learn.py`): mines favored words & corrections from night-pass agreements and Smart Correction diffs (`train` split only, >= 3 clips, miss-rate & known-vocab protection), gates every candidate on the 30% holdout set, applies for a 7-day trial watching fix rate, auto-rollbacks if fix rate rises, and marks clips `distilled_at` | **Built** |
 | 4 | Smart correction (`smart_correction.py`): fixes misheard words & grammar with your learned correction examples, per-language "how you speak" note, and low-confidence Whisper words | **Built** |
-| 5 | Your voice model: LoRA on the training pool, overnight on the GPU, merged and converted to CTranslate2; gated like phase 3 | Planned |
+| 5 | Your voice model (`learning/lora.py`, `lora_data.py`, `lora_worker.py`): LoRA on the hotkey training pool in an isolated PyTorch CUDA venv, merged and converted to CTranslate2, gated on holdout WER, one-click activate & revert on the Training screen | **Built** |
 
 ## Phase 1 (built)
 

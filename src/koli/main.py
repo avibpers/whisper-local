@@ -531,6 +531,12 @@ def setup_learning(state_manager: StateManager, config_manager: ConfigManager, l
             vocab_provider=learned_vocabulary.get,
             on_vocab_changed=state_manager._wire_learned_vocabulary,
         )
+        # Phase 5 LoRA voice model manager (runs in an isolated training venv).
+        from .learning.lora import LoraManager
+        recorder.lora = LoraManager(
+            recorder,
+            on_switch_model=state_manager.request_model_change,
+        )
         # Hears the kept clips again while nobody is using the PC.
         from .learning.night import NightModel
         from .learning.night_pass import NightPass
