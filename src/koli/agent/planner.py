@@ -357,12 +357,12 @@ def reviewer_messages(sentence: str, lines: list, ops: list, previous: str = '')
     keep = ('op', 'source', 'target_dir', 'name', 'path', 'target', 'url', 'phrase', 'command', 'undo', 'before',
             'action', 'app', 'role', 'text', 'option', 'to_name', 'launch', 'seconds')
     paths = ('source', 'target_dir', 'path', 'target')
-    from .policy import harmless, reviewed_write
+    from .policy import reviewed_write
     shown = [{k: (_short(v) if k in paths else v) for k, v in op.items() if k in keep} for op in ops[:60]]
     for op, seen in zip(ops[:60], shown):
         if reviewed_write(op):
             seen['op'] = 'write'      # rated like typing in an app
-        elif op.get('op') == 'ui' and harmless(op):
+        elif op.get('op') == 'ui' and op.get('harmless'):
             seen['op'] = 'checked'    # rated by the code: no rating, so the ratings line up
     payload = {'request': sentence, 'summary': lines, 'operations': shown,
                'more_operations': max(0, len(ops) - 60)}

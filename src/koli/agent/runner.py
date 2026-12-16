@@ -393,7 +393,7 @@ class AgentRunner:
             if only and op['op'] not in only:
                 continue
             if op['op'] == 'ui' and op.get('risk') == 'read' \
-                    and not (op.get('action') in cls.PRESSES and policy.harmless(op)):
+                    and not (op.get('action') in cls.PRESSES and op.get('harmless')):
                 continue
             return True
         return False
@@ -550,15 +550,19 @@ class AgentRunner:
         mismatch = ''
         # A seen control with a harmless action and no danger word is rated
         # read by the code (policy.harmless): no reviewer for it.
+        # Marked `harmless`, so the reviewer is shown it as checked.
         for op in ops:
-            if op['op'] == 'ui' and policy.harmless(op):
-                op['risk'] = 'read'
+            if op['op'] == 'ui' and policy.harmless(op, sentence):
+                op.update(risk='read', harmless=True)
         # System commands and the other steps in apps: the reviewer rates each.
         # A write() of text that isn't your own words into a named window is
         # rated like typing in an app (policy.reviewed_write).
         commands = [op for op in ops if (op['op'] in ('system', 'ui') or policy.reviewed_write(op))
-                    and not policy.harmless(op)]
-        reviewed = [op for op in ops if not policy.harmless(op)]
+                    and not policy.harmless(op, sentence)]
+        reviewed = [op for op in ops if not policy.harmless(op, sentence)]
+        # An address whose site you didn't name, or whose query holds words
+        # you didn't say, is reviewed like a change.
+        unnamed_address = any(op['op'] == 'open' and op.get('url') for op in reviewed)
         fingerprint = policy.fingerprint(ops)
         self._rated = {'fingerprint': fingerprint, 'ratings': [], 'ok': True}
         stored = (known or {}).get('ratings')
@@ -573,7 +577,7 @@ class AgentRunner:
             logger.info("AI action: rated before; no reviewer")
         # A saved command skips the writer, not the reviewer's rating of its
         # system commands and app steps: what they do is judged until rated once.
-        elif (review and policy.changes_anything(reviewed)) or commands:
+        elif (review and (policy.changes_anything(reviewed) or unnamed_address)) or commands:
             self._say('checking', 'Checking…', lines=lines)
             with self.watch.stage('ai'):
                 answer = self.complete('commands', planner.reviewer_messages(

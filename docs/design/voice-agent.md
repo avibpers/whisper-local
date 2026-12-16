@@ -76,15 +76,19 @@ timing line of the log (`agent/stopwatch.py`):
   and nothing was written, sent or changed.
 
 **What the reviewer rates.** The policy code rates these alone
-(`policy.harmless`), so a plan made only of them needs no reviewer: an
-`https://` address opened, an app started, a window brought up (not a command
-line), a desktop, your own words written into the window you named and their
-Enter (`own_words`), and a named control seen in the rehearsal whose action is a
-click, focus, hover, scroll, expand, collapse, wait or a window move, with no
-danger word in its name, option, drop target or what lies under it (rated
-"read"). A control planned unseen, typing, a key press, a point, closing an
-app, every system command and every file change are reviewed as before. The
-reviewer is shown the harmless steps as "checked" and rates the others.
+(`policy.harmless(op, sentence)`), so a plan made only of them needs no
+reviewer: an `https://` address whose site your request names and whose
+query words are all yours, an app started, a window brought up (not a
+command line), a desktop, your own words written into the window you named
+and their Enter (`own_words`), and a named control seen in the rehearsal
+with no danger word (nor a word like unsubscribe, archive, leave:
+`NOT_HARMLESS_LABELS`) in its name, option, drop target or what lies under
+it, whose action is a focus, hover, scroll, wait or window move, or a
+click, expand or collapse on a control your request names a word of (rated
+"read"). Anything else, an address or a press your request didn't name
+included, is reviewed as before. The reviewer is shown the harmless steps
+as "checked" and rates the others. A control planned unseen whose real name
+differs is not pressed when that name is on either list.
 
 **Rated once.** A request is stored after a run where every step was done and
 confirmed, the check held, the reviewer agreed (or wasn't needed), no

@@ -490,10 +490,17 @@ NOT_HARMLESS_LABELS = [re.compile(p, re.IGNORECASE) for p in (
 # and whose name, option, drop target and what lies under it carry no danger
 # word. A control planned unseen is judged by its real name only when it runs,
 # and one with no name can't be judged by it: never harmless here.
-def harmless(op: dict) -> bool:
+# `sentence`: what you said. A press (click, expand, collapse) is harmless only
+# on a control your request names a word of, and an address only on a site you
+# named whose query words are all yours: a page or a plan can't slip a
+# button or an address carrying data past the reviewer. No sentence: neither.
+PRESSES = ('click', 'expand', 'collapse')
+
+
+def harmless(op: dict, sentence: str = '') -> bool:
     kind = op.get('op')
     if kind == 'open':
-        return str(op.get('url') or '').lower().startswith('https://')
+        return _named_address(str(op.get('url') or ''), sentence)
     if kind in ('open_app', 'desktop'):
         return True
     if kind == 'window':
@@ -504,8 +511,49 @@ def harmless(op: dict) -> bool:
         words = f"{op.get('name', '')} {op.get('option', '')} {op.get('to_name', '')} {op.get('under', '')}"
         return (op.get('seen') is True and bool(str(op.get('name') or '').strip())
                 and op.get('action') in HARMLESS_UI and not ui_dangers(words)
-                and not any(label.search(words) for label in NOT_HARMLESS_LABELS))
+                and not any(label.search(words) for label in NOT_HARMLESS_LABELS)
+                and (op.get('action') not in PRESSES or _shares_a_word(op.get('name') or '', sentence)))
     return False
+
+
+# Hebrew one-letter prefixes stripped once when words are compared ("לסול").
+WORD_PREFIXES = 'והבלש'
+MIN_SHARED_WORD = 3            # letters
+
+
+# A text's words of MIN_SHARED_WORD letters or more, each also without one
+# Hebrew prefix.
+def _word_forms(text: str) -> set:
+    from ..utils import normalize_spoken
+    forms = set()
+    for word in normalize_spoken(text or '').split():
+        forms.add(word)
+        if len(word) > 1 and word[0] in WORD_PREFIXES:
+            forms.add(word[1:])
+    return {form for form in forms if len(form) >= MIN_SHARED_WORD}
+
+
+# Whether a control's name and the request share a word ("Play" in "press play").
+def _shares_a_word(name: str, sentence: str) -> bool:
+    return bool(_word_forms(name) & _word_forms(sentence))
+
+
+# Whether an address is one you asked for: https, its site named in what you
+# said (app_steps.site_named), and every word of every query value yours
+# ("weather tel aviv" in "search google for weather tel aviv").
+def _named_address(url: str, sentence: str) -> bool:
+    import urllib.parse
+    from ..utils import normalize_spoken
+    from .app_steps import site_named          # here: app_steps imports this module
+    if not url.lower().startswith('https://') or not site_named(url, sentence):
+        return False
+    said = set(normalize_spoken(sentence).split())
+    try:
+        values = [value for _, value in urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query,
+                                                               keep_blank_values=True)]
+    except ValueError:
+        return False
+    return all(word in said for value in values for word in normalize_spoken(value).split())
 
 
 # What a plan acts on, as one key: two runs with the same fingerprint would
