@@ -32,6 +32,7 @@ RAN, FAILED, CANCELLED, NOT_HERE = 'ran', 'failed', 'cancelled', 'not_here'
 NOT_REMEMBERED = planner.POINT_STEPS | {'drag', 'window_move', 'window_resize', 'wait', 'clipboard_get',
                                         'open_surface', 'dismiss_notification', 'notification_action',
                                         'notifications', 'launch', 'open_url'}
+KNOWN_SUBDOMAINS = {'www', 'm', 'app', 'docs', 'drive', 'mail', 'web', 'en', 'he'}   # the only labels before the site's name
 MAX_ADDRESS_PATH = 40         # characters of the path of an address the loop opens: a place, not a message
 OPEN_ADDRESS_SETTLE_S = 1.5   # the browser's moment to show the page before the next look
 
@@ -58,33 +59,46 @@ ASKED_FOR = {
         rf'|{_NO_HEBREW_BEFORE}(התראה|התראות|נוטיפיקציה|נוטיפיקציות){_NO_HEBREW_AFTER}', re.IGNORECASE),
 }
 
-# The site's own name in an address: "sketch" for sketch.io, "google" for
-# docs.google.com, "bbc" for www.bbc.co.uk, the page's name for a shared host
-# (evil.github.io -> "evil"); '' for an address with no name (an IP number).
-def site_label(url: str) -> str:
+# The site's own name in an address, and the labels in front of it: for
+# docs.google.com (["docs"], "google"), for www.bbc.co.uk (["www"], "bbc"), for a
+# shared host the page's name (evil.github.io -> ([], "evil")). ([], '') for an
+# address with no name (an IP number) or one that isn't clean.
+def site_parts(url: str) -> tuple:
     clean = planner.web_address(url)         # the same reading the browser will have
     host = (urllib.parse.urlsplit(clean).hostname or '').strip('.') if clean else ''
     labels = host.split('.')
     if len(labels) < 2 or all(label.isdigit() for label in labels):
-        return ''
+        return [], ''
+    position = len(labels) - 2
     for suffix in SHARED_HOST_SUFFIXES:
         tail = suffix.split('.')
         if labels[-len(tail):] == tail and len(labels) > len(tail):
-            return labels[-len(tail) - 1]
-    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _COUNTRY_SECOND_LEVEL:
-        return labels[-3]
-    return labels[-2]
+            position = len(labels) - len(tail) - 1
+            break
+    else:
+        if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _COUNTRY_SECOND_LEVEL:
+            position = len(labels) - 3
+    return labels[:position], labels[position]
+
+
+# The site's own name in an address ("sketch" for sketch.io); '' when it has none.
+def site_label(url: str) -> str:
+    return site_parts(url)[1]
 
 
 # Whether the loop may open this address for this request: a site the request
-# names, with no query string or fragment and a short path, so nothing a page
+# names, with no query string or fragment, a short path and only usual subdomains, so nothing a page
 # put in the AI's mind (a secret, a token) can travel in the address.
 def address_allowed(url: str, sentence: str) -> bool:
     clean = planner.web_address(url)
     if not clean or not site_named(clean, sentence):
         return False
     parts = urllib.parse.urlsplit(clean)
-    return not parts.query and not parts.fragment and len(parts.path) <= MAX_ADDRESS_PATH
+    if parts.query or parts.fragment or len(parts.path) > MAX_ADDRESS_PATH:
+        return False
+    # Labels in front of the site's name carry data as well as a path does:
+    # only the usual ones ("www", "docs") are allowed.
+    return all(label in KNOWN_SUBDOMAINS for label in site_parts(clean)[0])
 
 
 # Whether the request itself names the site of an address, as a whole word:

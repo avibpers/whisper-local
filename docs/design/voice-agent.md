@@ -311,7 +311,12 @@ nothing a page put in the AI's mind can travel in the address; otherwise nothing
 opens and the trail says so. The address is rebuilt from its parsed parts
 (`planner.web_address`: lowercase IDNA host of letters, digits, dots and hyphens;
 no backslash, `@`, user name or `%` in the host), so the host that was checked is
-the host the browser opens, and the bubble shows the whole address. The step is named after its host alone, so words in
+the host the browser opens, and the bubble shows the whole address. Only the usual
+subdomains may stand before the site's name (`KNOWN_SUBDOMAINS`: `www`, `m`, `app`,
+`docs`, `drive`, `mail`, `web`, `en`, `he`), since a subdomain can carry data as a
+path does. What stays accepted: the loop can still open a path of at most 40
+characters on a domain whose name the person spoke (for example a look-alike domain
+with another ending). The step is named after its host alone, so words in
 a path (`/order`) never reach the danger list, and it is never kept as a recipe.
 Every request logs its time by stage (`agent/stopwatch.py`).
 

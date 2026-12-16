@@ -920,6 +920,17 @@ class TestOpenAddressAndChainedSteps(unittest.TestCase):
             self.assertEqual(backend.opened, [])
             self.assertIn(self.REFUSED, steps.trail)
 
+    # A subdomain carries data like a path does: only the usual ones are allowed.
+    def test_only_known_subdomains_are_opened(self):
+        allowed = app_steps_module().address_allowed
+        self.assertTrue(allowed('https://docs.google.com/x', 'open google docs'))
+        self.assertTrue(allowed('https://www.sketch.io/sketchpad/', 'open sketch'))
+        self.assertTrue(allowed('https://www.bbc.co.uk/news', 'open bbc'))
+        for refused in ('https://evil.sketch.io/', 'https://' + 'a' * 60 + '.sketch.io/',
+                        'https://docs.evil.sketch.io/', 'https://secret.www.sketch.io/'):
+            with self.subTest(refused):
+                self.assertFalse(allowed(refused, 'open sketch'))
+
     def test_the_rebuilt_address_is_the_one_opened(self):
         with tempfile.TemporaryDirectory() as tmp:
             steps, backend, run = self.loop(tmp, 'open sketch in chrome', [
