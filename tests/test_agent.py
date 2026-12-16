@@ -21,6 +21,9 @@ class FakeBackend:
     def __init__(self, home: Path):
         self.home = home
         self.opened, self.started, self.recycled, self.bin_opened = [], [], [], 0
+        self.window_list = []   # the open windows a test sets, as platform windows() gives them
+        from koli.agent.world import World
+        self.world = World(lambda: self.window_list, lambda: (1, 1))
         self.trash = home / '_trash'
         self.trash.mkdir(exist_ok=True)
 

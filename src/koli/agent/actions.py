@@ -18,6 +18,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, List, Optional
 
+from .world import World
+
 logger = logging.getLogger(__name__)
 
 MAX_RESULTS = 500
@@ -162,6 +164,20 @@ class Backend:
         self.pictures_enabled = pictures_enabled
         self.headed_enabled = headed_enabled
         self.meeting_finder = meeting_finder
+        self.world = World(self._list_windows, self._list_desktops, self._probe_focus)
+
+    # What the live picture reads from the platform (imported when read).
+    def _list_windows(self) -> List[dict]:
+        from ..platform import window_focus
+        return window_focus.windows()
+
+    def _list_desktops(self) -> tuple:
+        from ..platform import window_focus
+        return window_focus.desktops()
+
+    def _probe_focus(self) -> dict:
+        from ..platform import input_watch
+        return input_watch.probe_focused() or {}
 
     def known_folder(self, name: str) -> Optional[str]:
         from ..platform import files

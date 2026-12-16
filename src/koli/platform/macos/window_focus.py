@@ -48,3 +48,8 @@ def switch_desktop(number: int) -> bool:
 
 def run_focused(target: str, press):
     raise LookupError("sending keys to another app works on Windows only for now")
+
+
+# The names a window answers to (no windows are listed on macOS yet).
+def _names_of(exe: str, title: str) -> list:
+    return [exe, title, title]

@@ -15,6 +15,7 @@ from src.koli import llm
 from src.koli.agent import actions, desktop, planner, policy, runner, sandbox
 from src.koli.agent.approval import Approval
 from src.koli.agent.journal import Journal
+from src.koli.agent.world import World
 from src.koli.llm.transports import gemini as gemini_wire
 
 
@@ -27,6 +28,8 @@ class _FakeBackend(actions.Backend):
         self.desktop_reply = lambda args: {'ok': True, 'data': {}}
         self.clipboard = ''
         self.recycled = []
+        self.window_list = []   # the open windows a test sets, as platform windows() gives them
+        self.world = World(lambda: self.window_list, lambda: (1, 1))
 
     def known_folder(self, name: str):
         path = os.path.join(self.root, name)
@@ -1115,6 +1118,123 @@ class TestWindowsWithTheirDesktops(unittest.TestCase):
             self.assertFalse(self.focus.switch_desktop(3))
             self.assertFalse(self.focus.switch_desktop(0))
         keys.assert_not_called()
+
+
+# The live picture: windows found by the name spoken, never by a guess.
+class TestWorld(unittest.TestCase):
+    @staticmethod
+    def window(hwnd, exe, title, desktop=1, minimized=False, front=False):
+        return {'hwnd': hwnd, 'exe': exe, 'title': title, 'desktop': desktop,
+                'minimized': minimized, 'front': front}
+
+    def make_world(self, windows, desktops=(1, 2), probe=lambda: {}, clock=lambda: 0.0):
+        self.calls = 0
+
+        def list_windows():
+            self.calls += 1
+            return windows
+        return World(list_windows, lambda: desktops, probe=probe, clock=clock,
+                     names_of=self.names_of)
+
+    def setUp(self):
+        from src.koli.platform.windows import window_focus
+        self.names_of = window_focus._names_of
+
+    def test_the_programs_own_name_beats_a_title_that_mentions_it(self):
+        world = self.make_world([self.window(1, 'chrome.exe', 'Soul - Via · Inbox'),
+                                 self.window(2, 'soul.exe', 'Soul')])
+        window, why = world.pick('soul')
+        self.assertEqual((window['hwnd'], why), (2, ''))
+        self.assertEqual([found['score'] for found in world.find('soul')], [4, 3])
+
+    def test_equal_windows_are_never_chosen_between(self):
+        titles = ["Dave's Studio - 🔴 2 things wait for you",
+                  "Dave's Studio - (2) Step review · Dave's Studio",
+                  "Dave's Studio - (2) slideshow from for organizations"]
+        world = self.make_world([self.window(n, 'chrome.exe', title) for n, title in enumerate(titles)])
+        window, why = world.pick("dave's studio")
+        self.assertIsNone(window)
+        self.assertIn('3 windows', why)
+        for title in titles:
+            self.assertIn(title, why)
+        window, why = world.pick("dave's studio step review")
+        self.assertEqual((window['hwnd'], why), (1, ''))
+
+    def test_a_reason_lists_three_titles_at_most(self):
+        world = self.make_world([self.window(n, 'chrome.exe', f'Inbox - Mail {n}') for n in range(5)])
+        window, why = world.pick('inbox')
+        self.assertIsNone(window)
+        self.assertIn('5 windows', why)
+        self.assertEqual(why.count('“Inbox - Mail'), 3)
+
+    def test_no_window_says_so(self):
+        world = self.make_world([self.window(1, 'chrome.exe', 'Inbox')])
+        self.assertEqual(world.pick('nothing'), (None, 'no window is called “nothing”'))
+        self.assertEqual(world.pick('  '), (None, 'no window is called “  ”'))
+
+    def test_every_word_of_the_name_starts_a_word_of_the_title(self):
+        world = self.make_world([self.window(1, 'chrome.exe', 'Sketchpad - Draw, Create, Share!')])
+        found = world.find('sketchpad draw')
+        self.assertEqual([(window['hwnd'], window['score']) for window in found], [(1, 2)])
+        self.assertEqual(world.find('sketchpad paint'), [])
+
+    def test_among_equal_scores_the_most_recently_used_comes_first(self):
+        world = self.make_world([self.window(7, 'chrome.exe', 'Notes - a'), self.window(8, 'chrome.exe', 'Notes - b')])
+        self.assertEqual([window['hwnd'] for window in world.find('notes')], [7, 8])
+
+    def test_the_lines_say_desktop_front_and_minimized(self):
+        title = 'Sketchpad - Draw, Create, Share!'
+        windows = [self.window(1, 'chrome.exe', title, desktop=2, front=True),
+                   self.window(2, 'soul.exe', 'Soul', desktop=1, minimized=True),
+                   self.window(3, 'pinned.exe', 'Pinned', desktop=None)]
+        self.assertEqual(self.make_world(windows).lines(),
+                         [f'chrome · “{title}” · desktop 2 · in front',
+                          'soul · “Soul” · desktop 1 · minimized',
+                          'pinned · “Pinned”'])
+        self.assertEqual(self.make_world(windows, desktops=(1, 1)).lines()[0], f'chrome · “{title}” · in front')
+        self.assertEqual(len(self.make_world(windows).lines(limit=2)), 2)
+
+    def test_the_picture_is_read_again_only_when_older_than_two_seconds(self):
+        now = [100.0]
+        world = self.make_world([self.window(1, 'soul.exe', 'Soul')], clock=lambda: now[0])
+        world.snapshot()
+        now[0] += 1.9
+        world.snapshot()
+        self.assertEqual(self.calls, 1)
+        now[0] += 0.2
+        self.assertAlmostEqual(world.snapshot()['at'], 102.1)
+        self.assertEqual(self.calls, 2)
+
+    def test_the_snapshot_holds_the_desktops_and_whether_a_text_field_has_focus(self):
+        world = self.make_world([], desktops=(2, 3), probe=lambda: {'editable': True, 'password': False})
+        picture = world.snapshot()
+        self.assertEqual((picture['desktop'], picture['desktops'], picture['text_field']), (2, 3, True))
+        self.assertFalse(self.make_world([], probe=lambda: {'editable': False}).snapshot()['text_field'])
+
+    def test_a_failing_platform_leaves_an_empty_picture_not_an_old_one(self):
+        state = {'fail': False}
+
+        def list_windows():
+            if state['fail']:
+                raise OSError('gone')
+            return [self.window(1, 'soul.exe', 'Soul')]
+        now = [0.0]
+        world = World(list_windows, lambda: (1, 1), clock=lambda: now[0], names_of=self.names_of)
+        self.assertEqual(len(world.snapshot()['windows']), 1)
+        state['fail'] = True
+        now[0] = 5.0
+        with self.assertLogs('src.koli.agent.world', level='ERROR'):
+            self.assertEqual(world.snapshot()['windows'], [])
+        self.assertEqual(world.pick('soul')[0], None)
+
+    def test_the_backend_builds_its_world_from_the_platform(self):
+        backend = actions.Backend()
+        with patch('src.koli.platform.window_focus.windows', return_value=[self.window(1, 'soul.exe', 'Soul')]), \
+                patch('src.koli.platform.window_focus.desktops', return_value=(1, 1)), \
+                patch('src.koli.platform.input_watch.probe_focused', return_value={'editable': True}):
+            picture = backend.world.snapshot()
+        self.assertEqual(len(picture['windows']), 1)
+        self.assertTrue(picture['text_field'])
 
 
 def app_steps_module():
