@@ -1145,6 +1145,7 @@ class TestWorld(unittest.TestCase):
                                  self.window(2, 'soul.exe', 'Soul')])
         window, why = world.pick('soul')
         self.assertEqual((window['hwnd'], why), (2, ''))
+        self.assertEqual(window['score'], 4)
         self.assertEqual([found['score'] for found in world.find('soul')], [4, 3])
 
     def test_equal_windows_are_never_chosen_between(self):
@@ -1210,6 +1211,16 @@ class TestWorld(unittest.TestCase):
         picture = world.snapshot()
         self.assertEqual((picture['desktop'], picture['desktops'], picture['text_field']), (2, 3, True))
         self.assertFalse(self.make_world([], probe=lambda: {'editable': False}).snapshot()['text_field'])
+
+    def test_a_password_box_is_not_a_text_field(self):
+        world = self.make_world([], probe=lambda: {'editable': True, 'password': True})
+        self.assertFalse(world.snapshot()['text_field'])
+
+    def test_a_name_with_symbols_matches_the_words_as_spoken(self):
+        world = self.make_world([self.window(1, 'chrome.exe', 'Foo & Bar - Notes'),
+                                 self.window(2, 'chrome.exe', 'Other')])
+        self.assertEqual(world.pick('foo bar')[0]['hwnd'], 1)
+        self.assertEqual(world.find('foo bar')[0]['score'], 3)
 
     def test_a_failing_platform_leaves_an_empty_picture_not_an_old_one(self):
         state = {'fail': False}

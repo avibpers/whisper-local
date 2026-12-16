@@ -17,6 +17,12 @@ logger = logging.getLogger(__name__)
 # on demand, and at the wake word.
 STALE_S = 2.0
 
+
+# A name or title as words: no punctuation, one space between words ("Foo & Bar"
+# reads "foo bar", as spoken).
+def _spoken_words(text: str) -> str:
+    return ' '.join(normalize_spoken(text).split())
+
 # How well a window answers to a spoken name (higher is better, 0 is no).
 SCORE_PROGRAM = 4        # the name is the program's: "soul" for soul.exe
 SCORE_MAIN_OR_APP = 3    # the name is the main name or the app in the title
@@ -59,7 +65,8 @@ class World:
             logger.exception('Reading the desktops failed')
             current, count = 1, 1
         try:
-            text_field = bool((self._probe() or {}).get('editable'))
+            focus = self._probe() or {}
+            text_field = bool(focus.get('editable')) and not focus.get('password')   # nothing is written into a password box
         except Exception:
             text_field = False
         self._picture = {'windows': windows, 'desktop': current, 'desktops': count,
@@ -100,11 +107,11 @@ class World:
     # How well one window answers to the (already normalized) name.
     def _score(self, wanted: str, window: dict) -> int:
         program, app, main = self._names(window['exe'], window['title'])
-        if wanted == normalize_spoken(program):
+        if wanted == _spoken_words(program):
             return SCORE_PROGRAM
-        if wanted in (normalize_spoken(main), normalize_spoken(app)):
+        if wanted in (_spoken_words(main), _spoken_words(app)):
             return SCORE_MAIN_OR_APP
-        title_words = normalize_spoken(window['title']).split()
+        title_words = _spoken_words(window['title']).split()
         if all(any(word.startswith(spoken) for word in title_words) for spoken in wanted.split()):
             return SCORE_WORDS
         return 0
@@ -112,7 +119,7 @@ class World:
     # The windows that answer to `name`, each a copy with its `score`, best
     # first; among equal scores the most recently used first (the list's order).
     def find(self, name: str) -> List[dict]:
-        wanted = normalize_spoken(name)
+        wanted = _spoken_words(name)
         if not wanted:
             return []
         found = []
