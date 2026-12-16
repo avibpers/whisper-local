@@ -26,10 +26,6 @@ TIME_LIMIT_S = 120.0         # one request, all rounds
 # request isn't about working in this app (the script writer takes it).
 RAN, FAILED, CANCELLED, NOT_HERE = 'ran', 'failed', 'cancelled', 'not_here'
 
-# Steps after which a menu, pop-up or dialog may be open: only then is the next
-# look asked to read them too (it costs 2.7 s a look). The first look always does.
-MENU_OPENERS = {'click', 'right_click', 'press', 'mouse_click', 'expand', 'select'}
-
 # Steps a recipe can't replay by label (see _end).
 NOT_REMEMBERED = planner.POINT_STEPS | {'drag', 'window_move', 'window_resize', 'wait', 'clipboard_get',
                                         'open_surface', 'dismiss_notification', 'notification_action',
@@ -93,7 +89,7 @@ class AppSteps:
         words = [w for w in re.sub(r'[^\w]+', ' ', sentence.lower()).split()
                  if w not in _COMMON and w not in app.lower()]
         deadline = self.clock() + TIME_LIMIT_S
-        window, idle, menus_may_be_open = None, 0, True
+        window, idle = None, 0
         headed = bool(getattr(self.backend, 'headed_enabled', lambda: False)())
         screens = desktop.displays(self.backend.desktop)
         for round_no in range(1, MAX_ROUNDS + 1):
@@ -109,8 +105,10 @@ class AppSteps:
                         window, refusal = self._window_in_view(app)
                         if refusal:
                             return self._end(FAILED, refusal)
+                    # Open menus are read on every look (beside the controls, so it
+                    # costs no time): the danger check must see what a step lands on.
                     view = desktop.see(self.backend.desktop, app, words, picture=self.pictures(), window=window,
-                                       surfaces=menus_may_be_open, order=self.backend.window_order)
+                                       order=self.backend.window_order)
             except desktop.DesktopError as e:
                 return self._end(FAILED, str(e))
             window = view.get('window') or window
@@ -139,7 +137,6 @@ class AppSteps:
                 return self._end(FAILED, step['stuck'] or 'The AI gave no step', learned=bool(step['stuck']))
             before = len(self.ops)
             ran_all = self._round(view, step)
-            menus_may_be_open = len(self.ops) > before and self.ops[-1]['action'] in MENU_OPENERS
             if ran_all == CANCELLED:
                 return self._end(CANCELLED, '', told=True)
             if ran_all and step['final']:

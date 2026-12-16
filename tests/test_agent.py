@@ -1464,15 +1464,12 @@ class AppStepsTests(AgentTestCase):
         self.assertEqual(self.rounds_seen, [], 'no model call')
         self.assertNotIn('snapshot', self.apps.commands)
 
-    # The menus are read again only after a step that can open one (round 1 always).
-    def test_menus_are_read_only_after_a_step_that_can_open_one(self):
+    # Whatever a step did, a menu it may have opened is read by the next look.
+    def test_every_round_reads_the_open_menus(self):
         self.stepper([{'steps': [('write', 'Text editor', {'text': 'hi', 'risk': 'change'})]},
+                      {'steps': [('write', 'Text editor', {'text': 'ho', 'risk': 'change'})]},
                       {'done': 'Written'}]).handle('write hi in notepad')
-        self.assertEqual(self.apps.commands.count('list-surfaces'), 1, 'round 1 only: writing opens no menu')
-        self.backend.apps_ui = self.apps = FakeDesktop()
-        self.stepper([{'steps': [('click', 'Play', {'risk': 'read'})]},
-                      {'done': 'Playing'}]).handle('play something in spotify')
-        self.assertEqual(self.apps.commands.count('list-surfaces'), 2, 'a click may open a menu')
+        self.assertEqual(self.apps.commands.count('list-surfaces'), 3, 'a look each round')
 
     # Waiting for your password or click is your time: it never counts as `act`.
     def test_an_approval_wait_is_not_act_time(self):
