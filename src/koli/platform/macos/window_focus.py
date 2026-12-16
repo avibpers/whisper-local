@@ -23,5 +23,10 @@ def open_window(name: str) -> None:
     raise LookupError("opening an app by name works on Windows only for now")
 
 
+# Nothing is brought to the front on macOS yet: always False.
+def show_window(hwnd) -> bool:
+    return False
+
+
 def run_focused(target: str, press):
     raise LookupError("sending keys to another app works on Windows only for now")

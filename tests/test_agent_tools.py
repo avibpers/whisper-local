@@ -35,6 +35,13 @@ class _FakeBackend(actions.Backend):
     def desktop_missing(self) -> str:
         return ''
 
+    # Never Windows: the window is "in front" unless a test says otherwise.
+    front_result = True
+
+    def bring_front(self, hwnd: int) -> bool:
+        self.fronted = getattr(self, 'fronted', []) + [hwnd]
+        return self.front_result
+
     def desktop(self, args):
         self.desktop_calls.append(list(args))
         return self.desktop_reply(args)
@@ -395,6 +402,78 @@ class TestEveryControl(unittest.TestCase):
               'strokes': [[[0, 0], [10, 0], [20, 0]]], **self.PLACE}
         self.assertEqual(desktop.perform(op, self.point_call([], {'--headed': reply}), headed=True),
                          ('failed', 'occluded'))
+
+    # Windows says no to the window coming up: no key goes to whatever is there.
+    def test_key_not_pressed_when_focus_refused(self):
+        calls = []
+
+        def call(args):
+            calls.append(args)
+            return {'ok': True}
+        status, detail = desktop.perform({'op': 'ui', 'action': 'press', 'app': 'chrome', 'window': 'w-1', 'keys': 'ctrl+t'},
+                                         call, headed=True, bring_front=lambda hwnd: False)
+        self.assertEqual(status, 'skipped')
+        self.assertIn("didn't let Koli", detail)
+        self.assertFalse([a for a in calls if a[0] == 'press'])
+
+    def test_key_pressed_once_its_window_is_in_front(self):
+        calls, fronted = [], []
+        status, _ = desktop.perform({'op': 'ui', 'action': 'press', 'app': 'chrome', 'window': 'w-197518', 'keys': 'ctrl+t'},
+                                    lambda args: calls.append(args) or {'ok': True}, headed=True,
+                                    bring_front=lambda hwnd: fronted.append(hwnd) or True)
+        self.assertEqual(status, 'done')
+        self.assertEqual(fronted, [197518])
+        self.assertEqual([a[0] for a in calls], ['press'])
+
+    # Only the app is named: its main window is the one brought up.
+    def test_key_to_an_app_brings_its_main_window(self):
+        calls, fronted = [], []
+
+        def call(args):
+            calls.append(args[0])
+            if args[0] == 'list-windows':
+                return {'ok': True, 'data': [{'id': 'w-42', 'is_focused': True}]}
+            return {'ok': True}
+        status, _ = desktop.perform({'op': 'ui', 'action': 'press', 'app': 'chrome', 'keys': 'f5'}, call, headed=True,
+                                    bring_front=lambda hwnd: fronted.append(hwnd) or True)
+        self.assertEqual((status, fronted), ('done', [42]))
+        # No window to be found for the app: no key on a guess.
+        calls.clear()
+        status, _ = desktop.perform({'op': 'ui', 'action': 'press', 'app': 'chrome', 'keys': 'f5'},
+                                    lambda args: calls.append(args[0]) or {'ok': False}, headed=True,
+                                    bring_front=lambda hwnd: True)
+        self.assertEqual(status, 'skipped')
+        self.assertNotIn('press', calls)
+
+    # Without Windows' way, agent-desktop's focus-window decides, and its refusal stops the key too.
+    def test_key_not_pressed_when_focus_window_refuses(self):
+        calls = []
+        status, _ = desktop.perform({'op': 'ui', 'action': 'press', 'app': 'chrome', 'keys': 'f5'},
+                                    lambda a: calls.append(a[0]) or {'ok': a[0] != 'focus-window'}, headed=True)
+        self.assertEqual(status, 'skipped')
+        self.assertEqual(calls, ['focus-window'])
+
+    def test_key_to_current_focus_still_pressed(self):
+        # No app and no window named: the keys go where the user is, as before.
+        calls = []
+        status, _ = desktop.perform({'op': 'ui', 'action': 'press', 'app': '', 'keys': 'return'},
+                                    lambda args: calls.append(args) or {'ok': True}, headed=True)
+        self.assertEqual(status, 'done')
+        self.assertEqual([a[0] for a in calls], ['press'])
+
+    # A point is not sent either when Windows refuses the window.
+    def test_a_point_is_not_sent_when_focus_refused(self):
+        calls = []
+
+        def call(args):
+            calls.append(args[0])
+            return {'ok': True, 'data': [{'id': 'w-1', 'bounds': dict(self.WINDOW)}]}
+        op = {'op': 'ui', 'action': 'mouse_click', 'app': 'chrome', 'name': 'a spot', 'x': 5, 'y': 5,
+              'window': 'w-1', 'window_bounds': dict(self.WINDOW)}
+        status, why = desktop.perform(op, call, headed=True, bring_front=lambda hwnd: False)
+        self.assertEqual(status, 'skipped')
+        self.assertIn("didn't let Koli", why)
+        self.assertNotIn('mouse-click', calls)
 
     # A point that can't be tied to its window is never sent.
     def test_a_point_without_its_window_is_not_sent(self):

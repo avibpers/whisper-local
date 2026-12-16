@@ -189,10 +189,16 @@ def open_window(name: str) -> None:
         raise LookupError(f"no open app is called “{name}”")
     if hwnd == _user32.GetForegroundWindow():
         return
+    if not show_window(hwnd):
+        raise LookupError(f"Windows didn't let Koli switch to “{name}”")
+
+
+# Brings the window `hwnd` to the front and says whether it is there. The
+# move is announced, so auto-dictation doesn't take it for the user's own.
+def show_window(hwnd: int) -> bool:
     _begin_move()
     try:
-        if not _bring_to_front(hwnd):
-            raise LookupError(f"Windows didn't let Koli switch to “{name}”")
+        return _bring_to_front(hwnd)
     finally:
         _end_move()
 

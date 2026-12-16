@@ -61,6 +61,14 @@ class FakeBackend:
     def can_recycle(self, path):
         return 'usb' not in str(path).lower()
 
+    # The window brought to the front: what happened (True = it is there) and
+    # which handles were asked for.
+    front_result = True
+
+    def bring_front(self, hwnd):
+        self.fronted = getattr(self, 'fronted', []) + [hwnd]
+        return self.front_result
+
     # Other apps: '' (usable), 'off' or 'not installed'; the fake program.
     desktop_state = ''
 

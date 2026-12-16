@@ -9,6 +9,7 @@
 # paste and the copy happen in replay.
 
 import difflib
+import logging
 import os
 import re
 import shutil
@@ -16,6 +17,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, List, Optional
+
+logger = logging.getLogger(__name__)
 
 MAX_RESULTS = 500
 MAX_DEPTH = 3
@@ -203,6 +206,16 @@ class Backend:
         if not self.desktop_enabled():
             return 'off'
         return '' if desktop.program() else 'not installed'
+
+    # Brings the window with this handle to the front the way "app Soul" does:
+    # True once it is there, False when Windows refuses (and always on macOS).
+    def bring_front(self, hwnd: int) -> bool:
+        from ..platform import window_focus
+        try:
+            return bool(window_focus.show_window(hwnd))
+        except Exception:
+            logger.exception('Bringing window %s to the front failed', hwnd)
+            return False
 
     # One agent-desktop command → its JSON envelope.
     def desktop(self, args: List[str]) -> dict:
@@ -1382,7 +1395,7 @@ def replay(ops: List[dict], backend: Backend, run_command: Callable[[str], bool]
                 else:
                     from . import desktop
                     headed = bool(getattr(backend, 'headed_enabled', lambda: False)())
-                    status, detail = desktop.perform(op, backend.desktop, headed=headed)
+                    status, detail = desktop.perform(op, backend.desktop, headed=headed, bring_front=backend.bring_front)
                     entry.update(status=status, detail=detail)
                     if status == 'done':
                         entry['undo'] = _ui_undo(op)
@@ -1415,7 +1428,8 @@ def replay(ops: List[dict], backend: Backend, run_command: Callable[[str], bool]
                 if op.get('launch'):
                     from . import desktop
                     status, detail = desktop.perform({'op': 'ui', 'action': 'launch', 'app': op['launch'],
-                                                      'name': op['launch']}, backend.desktop)
+                                                      'name': op['launch']}, backend.desktop,
+                                                     bring_front=backend.bring_front)
                     if status != 'done':
                         raise ActionError(detail or f"{op['launch']} didn't start")
                 else:
@@ -1565,7 +1579,7 @@ def undo(results: List[dict], backend: Backend) -> tuple:
             elif step['op'] == 'ui':
                 from . import desktop
                 headed = bool(getattr(backend, 'headed_enabled', lambda: False)())
-                if desktop.perform(step, backend.desktop, headed=headed)[0] == 'done':
+                if desktop.perform(step, backend.desktop, headed=headed, bring_front=backend.bring_front)[0] == 'done':
                     undone += 1
         except Exception:
             continue

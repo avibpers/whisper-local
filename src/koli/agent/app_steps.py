@@ -297,7 +297,8 @@ class AppSteps:
         # Only the machine's work counts as 'act': waiting for your password or
         # click (above) is your time, not Koli's.
         with self.watch.stage('act'):
-            status, detail = desktop.perform(op, self.backend.desktop, headed=headed)
+            status, detail = desktop.perform(op, self.backend.desktop, headed=headed,
+                                              bring_front=self.backend.bring_front)
         entry = {'op': 'ui', 'status': status, 'detail': detail, 'undo': None}
         if status == 'done':
             entry['undo'] = actions._ui_undo(op)

@@ -609,17 +609,46 @@ def _xy(point) -> str:
     return f"{int(point[0])},{int(point[1])}"
 
 
+# ── Input only into a window that is in front ──
+
+# The handle in an agent-desktop window id ("w-197518"), or None.
+def _window_handle(window_id) -> Optional[int]:
+    match = re.fullmatch(r'w-(\d+)', str(window_id or ''))
+    return int(match.group(1)) if match else None
+
+
+# Brings the window an op is aimed at to the front and says whether it is
+# there: None when it is, else the sentence to report (the caller adds what
+# was not sent). With `bring_front` (Windows' own way, the one "app Soul"
+# uses, which also works from a background process) the handle is the number
+# in the window id, found from the app's main window when the op names only
+# the app; without it (tests, macOS) agent-desktop's focus-window and its answer
+# decide. Keys and points are never sent on a guess.
+def _window_in_front(op: dict, call, bring_front=None) -> Optional[str]:
+    app, window = op.get('app', ''), op.get('window')
+    name = app or 'the window'
+    refused = f"Windows didn't let Koli bring {name} to the front"
+    if bring_front is None:
+        target = ['--window-id', window] if window else ['--app', app]
+        return None if call(['focus-window', *target]).get('ok') else refused
+    handle = _window_handle(window or _main_window(call, app))
+    if handle is None:
+        return refused
+    return None if bring_front(handle) else refused
+
+
 # Before a step at a point: the window it was planned on is brought to the
 # front and must still be where it was when Koli looked, or the point would
 # land on something else (another window, another place). (status, why) when
 # it isn't ready, None when it is.
-def _point_window_ready(op: dict, call) -> Optional[tuple]:
+def _point_window_ready(op: dict, call, bring_front=None) -> Optional[tuple]:
     window, seen = op.get('window'), op.get('window_bounds')
     if not window or not seen:
         # Nothing to check against: a point that names no window isn't sent.
         return 'skipped', "it isn't known which window the point is in"
-    if not call(['focus-window', '--window-id', window]).get('ok'):
-        return 'skipped', "the window couldn't be brought to the front"
+    refusal = _window_in_front(op, call, bring_front)
+    if refusal:
+        return 'skipped', f'{refusal}: nothing was clicked'
     envelope = call(['list-windows', '--app', op.get('app', '')])
     if not envelope.get('ok'):
         return 'skipped', "the window's place couldn't be checked"
@@ -670,8 +699,8 @@ def _draw(op: dict, call) -> tuple:
     return 'done', f'stopped after {MAX_DRAW_LINES} lines' if stopped else ''
 
 
-def _perform_point(op: dict, call) -> tuple:
-    not_ready = _point_window_ready(op, call)
+def _perform_point(op: dict, call, bring_front=None) -> tuple:
+    not_ready = _point_window_ready(op, call, bring_front)
     if not_ready:
         return not_ready
     action = op['action']
@@ -761,7 +790,8 @@ def _perform_clipboard(op: dict, call) -> tuple:
 # landed is never repeated: only a stale ref the program says it didn't use is
 # found again and tried once more. When `headed=True`, headless-only failures
 # automatically fall back to --headed physical delivery.
-def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep, headed: bool = False) -> tuple:
+def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep, headed: bool = False,
+            bring_front: Optional[Callable[[int], bool]] = None) -> tuple:
     if op.get('pending_app'):
         # Opened by an earlier step: its running name, once it is there. The
         # op keeps it, so the history and Undo name the real app.
@@ -814,14 +844,16 @@ def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep, headed:
     if action in HEADED_ONLY and not headed:
         return 'failed', HEADED_OFF_MSG
     if action == 'press':
-        # Focus the target app first when one is named so keys land there.
+        # Keys go only into a window confirmed in front. With no app and no
+        # window named they go where the user is, as before.
         if app or op.get('window'):
-            target = ['--window-id', op['window']] if op.get('window') else ['--app', app]
-            call(['focus-window', *target])
+            refusal = _window_in_front(op, call, bring_front)
+            if refusal:
+                return 'skipped', f'{refusal}: no key was pressed'
         envelope = call(['press', '--headed', str(op.get('keys') or op.get('text') or '')])
         return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
     if action in POINT_ACTIONS:
-        return _perform_point(op, call)
+        return _perform_point(op, call, bring_front)
 
     extra = _ref_extra(action, op)
     command = COMMANDS[action]
