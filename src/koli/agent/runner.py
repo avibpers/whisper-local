@@ -32,6 +32,8 @@ logger = logging.getLogger(__name__)
 
 APPROVE_TRIES = 2
 CLICK_WAIT_S = 30.0
+# How long the end check waits for a window title to come up (a page loading).
+WINDOW_CHECK_SECONDS = 3.0
 # A request this soon after an action may follow on from it ("call it
 # Invoices" after "make a new folder"): the writer is told about it, and
 # last() returns what it made.
@@ -546,6 +548,26 @@ class AgentRunner:
     # window's title ("Sketch" in "Sketchpad"), or the words are its program
     # ("spotify" for Spotify.exe); `text`: it shows in the app within 3 s.
     # No check is a pass.
+    # Whether the front window is the one `wanted` names: its title words
+    # start with the wanted words, or its program is named so. None when the
+    # windows can't be read.
+    def _front_window_is(self, wanted_name: str) -> Optional[bool]:
+        from ..utils import normalize_spoken
+        try:
+            self.backend.world.refresh()
+            front = next((w for w in self.backend.world.snapshot()['windows'] if w.get('front')), None)
+        except Exception as e:
+            logger.info(f"AI action: the windows couldn't be read for the check ({e})")
+            return None
+        if front is None:
+            return None
+        wanted = normalize_spoken(wanted_name).split()
+        title = normalize_spoken(front.get('title') or '').split()
+        exe = str(front.get('exe') or '')
+        program = normalize_spoken(exe[:-4] if exe.lower().endswith('.exe') else exe).replace(' ', '')
+        return (all(any(word.startswith(w) for word in title) for w in wanted)
+                or (bool(wanted) and ''.join(wanted) == program))
+
     def _check(self, check: dict) -> Optional[bool]:
         if not check:
             return True
@@ -553,20 +575,14 @@ class AgentRunner:
         from .desktop import error_of
         with self.watch.stage('check'):
             if check.get('window'):
-                try:
-                    self.backend.world.refresh()
-                    front = next((w for w in self.backend.world.snapshot()['windows'] if w.get('front')), None)
-                except Exception as e:
-                    logger.info(f"AI action: the windows couldn't be read for the check ({e})")
-                    return None
-                if front is None:
-                    return None
-                wanted = normalize_spoken(check['window']).split()
-                title = normalize_spoken(front.get('title') or '').split()
-                exe = str(front.get('exe') or '')
-                program = normalize_spoken(exe[:-4] if exe.lower().endswith('.exe') else exe).replace(' ', '')
-                return (all(any(word.startswith(w) for word in title) for w in wanted)
-                        or (bool(wanted) and ''.join(wanted) == program))
+                # A page just opened takes a moment to put its title up: look
+                # again for up to three seconds, as the text check waits.
+                deadline = time.monotonic() + WINDOW_CHECK_SECONDS
+                while True:
+                    matched = self._front_window_is(check['window'])
+                    if matched is not False or time.monotonic() >= deadline or self._cancel.is_set():
+                        return matched
+                    time.sleep(0.25)
             if check.get('text') and check.get('app'):
                 try:
                     envelope = self.backend.desktop(['wait', '--text', check['text'], '--app', check['app'],

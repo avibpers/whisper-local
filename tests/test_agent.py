@@ -17,6 +17,14 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 
+# Fake windows never change their title: the end check need not wait for one.
+def setUpModule():
+    from koli.agent import runner
+    patch = unittest.mock.patch.object(runner, 'WINDOW_CHECK_SECONDS', 0.0)
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
+
+
 class FakeBackend:
     def __init__(self, home: Path):
         self.home = home
@@ -1909,6 +1917,16 @@ class RouterTests(AgentTestCase):
         patch = unittest.mock.patch.object(app_steps.AppSteps, 'run', autospec=True, return_value=dict(self.ENDED))
         self.addCleanup(patch.stop)
         return patch.start()
+
+    # A page just opened puts its title up a moment later: the check waits for it.
+    def test_the_window_check_waits_for_a_page_title(self):
+        from koli.agent import runner as runner_module
+        runner = self.planned('open("https://sketch.io/sketchpad/")')
+        with unittest.mock.patch.object(runner_module, 'WINDOW_CHECK_SECONDS', 2.0), \
+                unittest.mock.patch.object(runner, '_front_window_is',
+                                           side_effect=[False, False, True]) as looked:
+            self.assertTrue(runner._check({'window': 'Sketchpad'}))
+        self.assertEqual(looked.call_count, 3)
 
     def test_open_site_in_chrome_is_one_plan(self):
         from koli.agent.runner import RAN
