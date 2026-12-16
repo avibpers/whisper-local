@@ -961,6 +961,12 @@ class TestOpenAddressAndChainedSteps(unittest.TestCase):
         self.assertTrue(named('https://chrome.xyz/', 'open chrome', 'spotify'))
         self.assertTrue(named('https://sketch.io/', 'open sketch in chrome', 'chrome'))
 
+    def test_an_encoded_path_is_refused(self):
+        allowed = app_steps_module().address_allowed
+        for refused in ('https://sketch.io/%64elete-account', 'https://sketch.io/a%20delete'):
+            self.assertFalse(allowed(refused, 'open sketch'), refused)
+        self.assertTrue(allowed('https://sketch.io/sketchpad/', 'open sketch'))
+
     def test_only_the_usual_ports_are_opened(self):
         allowed = app_steps_module().address_allowed
         self.assertFalse(allowed('https://sketch.io:8443/', 'open sketch'))

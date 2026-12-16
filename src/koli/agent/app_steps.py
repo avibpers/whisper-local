@@ -104,7 +104,8 @@ def address_allowed(url: str, sentence: str, app: str = '') -> bool:
     parts = urllib.parse.urlsplit(clean)
     if parts.port not in (None, 443 if parts.scheme == 'https' else 80):
         return False
-    if parts.query or parts.fragment or len(parts.path) > MAX_ADDRESS_PATH:
+    # No "%" in the path: a server decodes "/%64elete" to a word the danger list never saw.
+    if parts.query or parts.fragment or '%' in parts.path or len(parts.path) > MAX_ADDRESS_PATH:
         return False
     # Labels in front of the site's name carry data as well as a path does:
     # only the usual ones ("www", "docs") are allowed.
