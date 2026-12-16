@@ -92,6 +92,8 @@ def outside_languages(text: str, reported: str, languages) -> str:
         script = unicodedata.name(ch, '').split(' ')[0]
         if script in KNOWN_SCRIPTS and script not in scripts:
             foreign[script] = foreign.get(script, 0) + 1
-    if sum(foreign.values()) >= 2:
+    # One letter is enough: the transcription model, given your languages,
+    # still wrote "בודك" (an Arabic kaf in a Hebrew word).
+    if foreign:
         return f"it wrote {max(foreign, key=foreign.get).title()} letters"
     return ''

@@ -39,10 +39,18 @@ def transcribe(key: str, model: str, wav: bytes, language: str = '', prompt: str
                         "the alphabet of the language it was spoken in; never transliterate.")
     if prompt:
         instruction += f" Words and names that may come up, spelled this way: {prompt[:800]}"
+    config = {'temperature': 0, **({'responseMimeType': 'application/json'} if json_mode else {})}
+    # The transcription model doesn't read the instruction at all: told
+    # "Hebrew or English", "he", or "never another script", it wrote Hindi
+    # for "בודק את זה" every time (replayed 2026-12-16). It takes the
+    # languages in its own config, and with them wrote Hebrew.
+    codes = [language] if language else [c for c in speaks if c]
+    if not json_mode and codes:
+        config['audioTranscriptionConfig'] = {'languageCodes': codes}
     body = {'contents': [{'role': 'user', 'parts': [
                 {'inlineData': {'mimeType': 'audio/wav', 'data': base64.b64encode(wav).decode('ascii')}},
                 {'text': instruction}]}],
-            'generationConfig': {'temperature': 0, **({'responseMimeType': 'application/json'} if json_mode else {})}}
+            'generationConfig': config}
     data = http.post_json(f"{BASE_URL}/models/{model}:generateContent", body, {'x-goog-api-key': key}, timeout)
     candidates = data.get('candidates') or []
     if not candidates:

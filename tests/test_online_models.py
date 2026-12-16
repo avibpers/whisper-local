@@ -199,6 +199,11 @@ class TransportTests(_Isolated):
             text, info = gemini.transcribe('key', 'gemini-3.5-transcribe', b'x', speaks=('he', 'en'))
         self.assertNotIn('responseMimeType', sent['body']['generationConfig'])
         self.assertEqual((text, info['language']), ('As you recommended.', 'en'))
+        # It ignores the instruction, so your languages go in its config.
+        self.assertEqual(sent['body']['generationConfig']['audioTranscriptionConfig'], {'languageCodes': ['he', 'en']})
+        with mock.patch('koli.llm.http.post_json', post_json):
+            gemini.transcribe('key', 'gemini-3.5-transcribe', b'x', language='he', speaks=('he', 'en'))
+        self.assertEqual(sent['body']['generationConfig']['audioTranscriptionConfig'], {'languageCodes': ['he']})
 
     def test_gemini_answer_splits_audio_and_text_tokens(self):
         from koli.online_stt import gemini
@@ -240,6 +245,7 @@ class OutsideLanguagesTests(unittest.TestCase):
         self.assertEqual(out('Hebrew', 'hebrew', ['he', 'en']), '')
         self.assertIn('es', out('Hola', 'es', ['he', 'en']))
         self.assertEqual(out('anything ура', 'ru', []), '')
+        self.assertIn('Arabic', out('בודك את זה.', '', ['he', 'en']))
 
 
 class EngineTests(_Isolated):
