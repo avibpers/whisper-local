@@ -220,6 +220,11 @@ class AgentRunner:
             if outcome != RAN:
                 self._say_held()
                 return outcome
+            if self._changed_something(ops, results, only=('paste', 'send')):
+                # Text was written or sent: the loop could do it again.
+                logger.info("AI action: the plan wrote or sent text; no Explore after it")
+                self._say_held(unconfirmed=True)
+                return outcome
             return self._explore_handed(sentence, handed, opened=True, done=self._done_lines(ops, results))
         if other_apps != 'available':
             # No look into apps (agent-desktop off or missing): no check, no Explore.
@@ -277,11 +282,15 @@ class AgentRunner:
     # only when the reviewer rated it read (a switch pressed twice is undone).
     QUIET_OPS = ('window', 'open', 'open_app', 'desktop', 'copy_text')
 
-    # Whether a step of the plan that writes, sends or changes something ran.
+    # Whether a step of the plan that writes, sends or changes something ran
+    # or may have: a 'failed' step can have landed (a click that timed out),
+    # only a 'skipped' one surely did nothing. `only`: just these kinds of op.
     @classmethod
-    def _changed_something(cls, ops: list, results: list) -> bool:
+    def _changed_something(cls, ops: list, results: list, only: tuple = ()) -> bool:
         for op, result in zip(ops, results):
-            if result['status'] != 'done' or op['op'] in cls.QUIET_OPS:
+            if result['status'] == 'skipped' or op['op'] in cls.QUIET_OPS:
+                continue
+            if only and op['op'] not in only:
                 continue
             if op['op'] == 'ui' and op.get('risk') == 'read':
                 continue

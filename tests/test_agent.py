@@ -1937,6 +1937,39 @@ class RouterTests(AgentTestCase):
         self.assertEqual(self.phases()[-1], 'done')
         self.assertTrue(self.events[-1]['text'].endswith(UNCONFIRMED_PLAN))
 
+    # A click that timed out may have landed ("failed", delivery unknown): it
+    # counts as done, so the skipped step after it isn't handed to Explore.
+    def test_a_step_that_may_have_landed_does_not_explore(self):
+        from koli.agent.runner import UNCONFIRMED_PLAN
+        self.open_windows()
+        self.apps.controls['Soul'] = [('button', 'Send', None)]
+        real = self.backend.desktop
+        timed_out = {'ok': False, 'error': {'code': 'TIMEOUT', 'message': 'took too long',
+                                            'disposition': {'delivery': 'unknown', 'retry': 'unsafe'}}}
+        self.backend.desktop = lambda args: timed_out if args[0] == 'click' else real(args)
+        loop = self.explore()
+        runner = self.planned('window("Soul")\nui_click(ui("soul", "Send"))\nui_click(ui("soul", "Done"))',
+                              approval=FakeApproval(answers=[(True, '')]))
+        runner.handle('go to Soul and press send then done')
+        results = runner.journal.runs(5)[0]['results']
+        self.assertEqual([r['status'] for r in results], ['done', 'failed', 'skipped'])
+        loop.assert_not_called()
+        self.assertTrue(self.events[-1]['text'].endswith(UNCONFIRMED_PLAN))
+
+    # A plan naming an app goes to Explore after its script, but not once it
+    # wrote or sent text there.
+    def test_a_handed_plan_that_sent_text_does_not_explore(self):
+        from koli.agent.runner import RAN, UNCONFIRMED_PLAN
+        self.open_windows()
+        self.apps.controls['Soul'] = [('button', 'Settings', None)]
+        self.backend.window = {'exe': 'soul.exe', 'pid': 9, 'hwnd': 501}
+        loop = self.explore()
+        runner = self.planned('window("Soul")\nwrite("continue with the plan")\nsend()', app='Soul')
+        self.assertEqual(runner.handle('go to Soul and tell it continue with the plan'), RAN)
+        loop.assert_not_called()
+        self.assertEqual(self.backend.entered, 1)
+        self.assertTrue(self.events[-1]['text'].endswith(UNCONFIRMED_PLAN))
+
     # The front window unknown: the check can't be made, so no Explore on a guess.
     def test_a_check_that_cannot_be_made_does_not_explore(self):
         from koli.agent.runner import RAN, UNCONFIRMED_PLAN
