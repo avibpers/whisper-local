@@ -16,8 +16,10 @@ import os
 import re
 import threading
 import time
+import uuid
 
 from ...utils import normalize_spoken
+from . import keyboard
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,8 @@ FOCUS_REPORT_GRACE_SECONDS = 0.6
 # How long a desktop switcher (Ctrl+Win+Right, or a tool's own keys) may take
 # to move to another virtual desktop after its keys are pressed.
 DESKTOP_SWITCH_WAIT_SECONDS = 0.4
+# Between two desktop-switch key presses, so Windows finishes one slide first.
+DESKTOP_KEY_GAP_SECONDS = 0.15
 
 GWL_EXSTYLE = -20
 GW_OWNER = 4
@@ -336,8 +340,13 @@ def _desktop_manager():
 
     class IVirtualDesktopManager(IUnknown):
         _iid_ = GUID('{a5cd92ff-29be-454c-8d04-d82879fb3f1b}')
+        # The order is the interface's vtable order: a method may not be left out before another.
         _methods_ = [COMMETHOD([], HRESULT, 'IsWindowOnCurrentVirtualDesktop',
-                               (['in'], wt.HWND, 'hwnd'), (['out', 'retval'], ctypes.POINTER(wt.BOOL), 'on'))]
+                               (['in'], wt.HWND, 'hwnd'), (['out', 'retval'], ctypes.POINTER(wt.BOOL), 'on')),
+                     COMMETHOD([], HRESULT, 'GetWindowDesktopId',
+                               (['in'], wt.HWND, 'hwnd'), (['out', 'retval'], ctypes.POINTER(GUID), 'desktopId')),
+                     COMMETHOD([], HRESULT, 'MoveWindowToDesktop',
+                               (['in'], wt.HWND, 'hwnd'), (['in'], ctypes.POINTER(GUID), 'desktopId'))]
     if not getattr(_com_ready, 'done', False):
         try:
             comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
@@ -367,6 +376,105 @@ def _desktop_switched_away_from(hwnd) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.05)
+
+
+# ── Every window with its desktop ────────────────────────────────────────────
+# The agent works across many windows on many virtual desktops, so it needs to
+# see them all, say which desktop each is on, and move between desktops. A
+# desktop is told by its GUID; its number is its place in the registry's list.
+
+_DESKTOPS_REGISTRY_KEY = r'Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops'
+_GUID_BYTES = 16
+
+
+# A desktop GUID as one comparable text, whatever its source (COM GUID, registry bytes).
+def _guid_key(guid) -> str:
+    return str(guid).strip('{}').lower()
+
+
+# The desktops in order and the one in view, as GUID keys: ([...], current or None).
+# Both are empty when the registry doesn't say (one desktop, an older Windows).
+def _read_desktop_registry():
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _DESKTOPS_REGISTRY_KEY) as key:
+            def value(name):
+                try:
+                    return winreg.QueryValueEx(key, name)[0]
+                except OSError:
+                    return b''
+            order, current = value('VirtualDesktopIDs'), value('CurrentVirtualDesktop')
+    except OSError:
+        return [], None
+    if not isinstance(order, (bytes, bytearray)):
+        return [], None
+    ids = [_guid_key(uuid.UUID(bytes_le=bytes(order[start:start + _GUID_BYTES])))
+           for start in range(0, len(order) - _GUID_BYTES + 1, _GUID_BYTES)]
+    current_key = (_guid_key(uuid.UUID(bytes_le=bytes(current[:_GUID_BYTES])))
+                   if isinstance(current, (bytes, bytearray)) and len(current) >= _GUID_BYTES else None)
+    return ids, current_key
+
+
+# (current, count) of the virtual desktops, 1-based; (1, 1) when Windows can't say.
+def desktops() -> tuple:
+    try:
+        ids, current = _read_desktop_registry()
+    except Exception:
+        return 1, 1
+    if not ids:
+        return 1, 1
+    return (ids.index(current) + 1 if current in ids else 1), len(ids)
+
+
+# Every app window of every desktop, the most recently used first, as
+# {'hwnd', 'exe', 'title', 'desktop' (1-based, None when unknown), 'minimized', 'front'}.
+# Koli's own windows are left out.
+def windows() -> list:
+    try:
+        ids, _ = _read_desktop_registry()
+    except Exception:
+        ids = []
+    try:
+        manager = _desktop_manager()
+    except Exception:
+        manager = None
+    front = _user32.GetForegroundWindow()
+    found = []
+    for hwnd, exe, title in _app_windows(every_desktop=True):
+        desktop = None
+        if manager is not None:
+            try:
+                key = _guid_key(manager.GetWindowDesktopId(hwnd))
+                desktop = ids.index(key) + 1 if key in ids else None
+            except Exception:
+                desktop = None
+        found.append({'hwnd': int(hwnd), 'exe': exe, 'title': title, 'desktop': desktop,
+                      'minimized': bool(_user32.IsIconic(hwnd)), 'front': hwnd == front})
+    return found
+
+
+# Moves to virtual desktop `number` (1-based) with Ctrl+Win+Left/Right and says
+# whether the desktop in view is now that one. Nothing is pressed for a number
+# there is no desktop for. The move is announced, so auto-dictation ignores it.
+def switch_desktop(number: int) -> bool:
+    current, count = desktops()
+    if not 1 <= number <= count:
+        return False
+    if number == current:
+        return True
+    arrow = 'right' if number > current else 'left'
+    _begin_move()
+    try:
+        for _ in range(abs(number - current)):
+            keyboard.send_hotkey('ctrl', 'win', arrow)
+            time.sleep(DESKTOP_KEY_GAP_SECONDS)
+        # Windows records the new desktop a moment after the slide: look again for a while.
+        deadline = time.monotonic() + DESKTOP_SWITCH_WAIT_SECONDS
+        while desktops()[0] != number and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return desktops()[0] == number
+    finally:
+        _end_move()
 
 
 # The most recently used app on the desktop you're looking at, or None.
