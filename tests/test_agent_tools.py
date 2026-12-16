@@ -782,6 +782,8 @@ class TestHeadedStepsNeedTheFrontWindow(unittest.TestCase):
 
 class TestOpenAddressAndChainedSteps(unittest.TestCase):
     SKETCH = 'https://sketch.io/sketchpad/'
+    REFUSED = ('open address only for a site the request names, with a short path and nothing after it: '
+               'nothing was opened')
 
     @staticmethod
     def answer(*steps, **fields):
@@ -875,7 +877,7 @@ class TestOpenAddressAndChainedSteps(unittest.TestCase):
                 self.answer(stuck='no')])
             run()
             self.assertEqual(backend.opened, [])
-            self.assertIn('open address only for a site the request names: nothing was opened', steps.trail)
+            self.assertIn(self.REFUSED, steps.trail)
 
     def test_a_site_must_be_named_by_its_own_name(self):
         from src.koli.agent import app_steps
@@ -890,6 +892,41 @@ class TestOpenAddressAndChainedSteps(unittest.TestCase):
         self.assertFalse(named('http://192.168.1.5/', 'open 192 168 1 5'))
         self.assertFalse(named('https://sketch.io/', ''))
 
+    # What the browser opens is what was checked: the parser differential ("\\" is "/" to a browser).
+    def test_an_address_is_rebuilt_and_only_a_clean_one_is_kept(self):
+        parse = lambda url: [s['text'] for s in planner.parse_step(
+            json.dumps({'steps': [{'do': 'open_address', 'text': url}]}))['steps']]
+        for refused in ('https://evil.com\\@sketch.io/', 'https://evil.com\\.sketch.io/', 'https://sketch.io@evil.com/',
+                        'https://user:pw@sketch.io/', 'https://sketch.io%2eevil.com/', 'https://sketch.io/a@b',
+                        'https://[::1]/', 'https://sket_ch.io/'):
+            with self.subTest(refused):
+                self.assertEqual(parse(refused), [])
+                self.assertFalse(app_steps_module().site_named(refused, 'open sketch'))
+        self.assertEqual(parse('HTTPS://Sketch.IO:8080/SketchPad?x=1#top'), ['https://sketch.io:8080/SketchPad?x=1#top'])
+
+    def test_the_loop_opens_no_query_no_fragment_and_a_short_path_only(self):
+        allowed = app_steps_module().address_allowed
+        self.assertTrue(allowed('https://sketch.io/sketchpad/', 'open sketch'))
+        self.assertTrue(allowed('https://sketch.io/' + 'a' * 39, 'open sketch'), '40 characters with the slash')
+        for refused in ('https://sketch.io/?q=secret', 'https://sketch.io/#secret', 'https://sketch.io/' + 'a' * 40,
+                        'https://sketch.evil.com/x'):
+            with self.subTest(refused):
+                self.assertFalse(allowed(refused, 'open sketch'))
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'open sketch in chrome', [
+                self.answer({'do': 'open_address', 'text': 'https://sketch.io/?data=secret', 'risk': 'read'}),
+                self.answer(stuck='no')])
+            run()
+            self.assertEqual(backend.opened, [])
+            self.assertIn(self.REFUSED, steps.trail)
+
+    def test_the_rebuilt_address_is_the_one_opened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'open sketch in chrome', [
+                self.answer({'do': 'open_address', 'text': 'https://SKETCH.io/pad', 'risk': 'read'}), self.answer(done='ok')])
+            run()
+            self.assertEqual(backend.opened, ['https://sketch.io/pad'])
+
     def test_words_in_the_path_do_not_reach_the_danger_list(self):
         from src.koli.agent import app_steps
         with tempfile.TemporaryDirectory() as tmp:
@@ -899,7 +936,13 @@ class TestOpenAddressAndChainedSteps(unittest.TestCase):
                                       'risk': 'read'})
             self.assertEqual(op['name'], 'shop.example')
             self.assertEqual(policy.ui_reasons(op), [])
-            self.assertEqual(actions.ui_line(op), 'Open the address shop.example')
+            self.assertEqual(actions.ui_line(op), 'Open the address https://shop.example/order/checkout?pay=1',
+                             'the person sees the whole address')
+
+
+def app_steps_module():
+    from src.koli.agent import app_steps
+    return app_steps
 
 
 if __name__ == '__main__':

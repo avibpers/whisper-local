@@ -430,18 +430,29 @@ def _point(value) -> list:
     return [float(value[0]), float(value[1])]
 
 
-# The address's own parts when `text` is a plain web address (http or https
-# with a host, no spaces or control characters), else None: file:, javascript:
-# and the like are never opened.
-def web_address(text: str):
-    if not text or len(text) > OPEN_ADDRESS_LIMIT or re.search(r'[\s\x00-\x1f\x7f]', text):
+# A plain web address as one clean string, or None: http or https, a host of
+# letters, digits, dots and hyphens only (lowercased, IDNA-encoded), no user
+# name or password, no backslash or "@" anywhere (a browser reads "\\" like "/",
+# Python's parser does not, so the two would disagree on the host), no "%" in
+# the host, no spaces or control characters. The address is REBUILT from its
+# parsed parts, so the host that was checked is the host that is opened.
+def web_address(text: str) -> Optional[str]:
+    if not text or len(text) > OPEN_ADDRESS_LIMIT or re.search(r'[\s\x00-\x1f\x7f\\@]', text):
         return None
     try:
         parts = urllib.parse.urlsplit(text)
-        host = parts.hostname
-    except ValueError:
+        host, port = parts.hostname, parts.port
+        if parts.username is not None or parts.password is not None or parts.scheme not in ('http', 'https'):
+            return None
+        if not host or '%' in parts.netloc:
+            return None
+        host = host.encode('idna').decode('ascii').lower()
+    except (ValueError, UnicodeError):
         return None
-    return parts if parts.scheme in ('http', 'https') and host else None
+    if not re.fullmatch(r'[a-z0-9.-]+', host):
+        return None
+    return (f"{parts.scheme}://{host}{f':{port}' if port is not None else ''}{parts.path}"
+            f"{f'?{parts.query}' if parts.query else ''}{f'#{parts.fragment}' if parts.fragment else ''}")
 
 
 # One step's fields, read for its action; None when a field it needs is
@@ -483,8 +494,8 @@ def _step_fields(action: str, item: dict) -> Optional[dict]:
     elif action == 'launch' and not step['text'].strip():
         return None
     elif action == 'open_url':
-        step['text'] = step['text'].strip()
-        if not web_address(step['text']):
+        step['text'] = web_address(step['text'].strip())
+        if not step['text']:
             return None
     elif action == 'open_surface':
         step['option'] = step['option'] if step['option'] in SURFACES else 'start-menu'

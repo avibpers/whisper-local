@@ -305,8 +305,13 @@ never through agent-desktop. Afterwards the loop forgets the window it had
 pinned, waits 1.5 s and looks again. Because the loop's AI reads pages, which
 could ask it to open an address that carries what it sees, an address opens only
 for a site the request names (`app_steps.site_named`: the host's own name, such
-as `sketch` of `sketch.io`, is a whole word of the sentence); otherwise nothing
-opens and the trail says so. The step is named after its host alone, so words in
+as `sketch` of `sketch.io`, is a whole word of the sentence), with no query
+string, no fragment and a path of at most 40 characters (`MAX_ADDRESS_PATH`), so
+nothing a page put in the AI's mind can travel in the address; otherwise nothing
+opens and the trail says so. The address is rebuilt from its parsed parts
+(`planner.web_address`: lowercase IDNA host of letters, digits, dots and hyphens;
+no backslash, `@`, user name or `%` in the host), so the host that was checked is
+the host the browser opens, and the bubble shows the whole address. The step is named after its host alone, so words in
 a path (`/order`) never reach the danger list, and it is never kept as a recipe.
 Every request logs its time by stage (`agent/stopwatch.py`).
 

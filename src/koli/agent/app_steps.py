@@ -32,6 +32,7 @@ RAN, FAILED, CANCELLED, NOT_HERE = 'ran', 'failed', 'cancelled', 'not_here'
 NOT_REMEMBERED = planner.POINT_STEPS | {'drag', 'window_move', 'window_resize', 'wait', 'clipboard_get',
                                         'open_surface', 'dismiss_notification', 'notification_action',
                                         'notifications', 'launch', 'open_url'}
+MAX_ADDRESS_PATH = 40         # characters of the path of an address the loop opens: a place, not a message
 OPEN_ADDRESS_SETTLE_S = 1.5   # the browser's moment to show the page before the next look
 
 # Hosts that hand out a name under their own domain (evil.github.io): there the
@@ -61,10 +62,8 @@ ASKED_FOR = {
 # docs.google.com, "bbc" for www.bbc.co.uk, the page's name for a shared host
 # (evil.github.io -> "evil"); '' for an address with no name (an IP number).
 def site_label(url: str) -> str:
-    try:
-        host = (urllib.parse.urlsplit(url).hostname or '').strip('.').lower()
-    except ValueError:
-        return ''
+    clean = planner.web_address(url)         # the same reading the browser will have
+    host = (urllib.parse.urlsplit(clean).hostname or '').strip('.') if clean else ''
     labels = host.split('.')
     if len(labels) < 2 or all(label.isdigit() for label in labels):
         return ''
@@ -75,6 +74,17 @@ def site_label(url: str) -> str:
     if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _COUNTRY_SECOND_LEVEL:
         return labels[-3]
     return labels[-2]
+
+
+# Whether the loop may open this address for this request: a site the request
+# names, with no query string or fragment and a short path, so nothing a page
+# put in the AI's mind (a secret, a token) can travel in the address.
+def address_allowed(url: str, sentence: str) -> bool:
+    clean = planner.web_address(url)
+    if not clean or not site_named(clean, sentence):
+        return False
+    parts = urllib.parse.urlsplit(clean)
+    return not parts.query and not parts.fragment and len(parts.path) <= MAX_ADDRESS_PATH
 
 
 # Whether the request itself names the site of an address, as a whole word:
@@ -232,9 +242,11 @@ class AppSteps:
             if wanted['action'] in planner.POINT_STEPS and not view.get('pointing'):
                 self.trail.append('a step at a point needs the picture and the keyboard and mouse fallback: nothing was done')
                 return False
-            if wanted['action'] == 'open_url' and not site_named(wanted['text'], self.sentence or ''):
-                # Never an address a page put in the AI's mind: only a site named in the request.
-                self.trail.append('open address only for a site the request names: nothing was opened')
+            if wanted['action'] == 'open_url' and not address_allowed(wanted['text'], self.sentence or ''):
+                # Never an address a page put in the AI's mind: only a site named in the request,
+                # with nothing in it but a short path.
+                self.trail.append('open address only for a site the request names, with a short path and '
+                                  'nothing after it: nothing was opened')
                 return False
             if wanted['action'] in planner.NO_CONTROL_ACTIONS:
                 op = self._op(view, None, wanted)
