@@ -420,7 +420,9 @@ class Recorder:
     # The argument that carries the text being worked on, which differs every
     # run: kept out of the trace like say()'s, so "translate the selection"
     # asked three times is seen as the same plan and offered as a command.
-    RUNTIME_TEXT = {'ai': 1, 'paste': 0, 'copy_text': 0, 'write': 0}
+    # Not write()'s: its text is the script's own words, and three different
+    # messages to Soul must not become one saved command with the last one.
+    RUNTIME_TEXT = {'ai': 1, 'paste': 0, 'copy_text': 0}
 
     # say() isn't traced: its text carries counts ("Moved 12 photos") that
     # differ every run and would make the same plan look new each time.
@@ -764,7 +766,7 @@ class Recorder:
         count = picture['desktops']
         if isinstance(which, bool):
             raise ActionError('desktop() takes a number, "next" or "previous"')
-        if isinstance(which, int) or str(which).strip().isdigit():
+        if isinstance(which, int) or str(which).strip().isdecimal():
             number = int(str(which).strip())
         elif str(which).strip().lower() in ('next', 'previous'):
             number = current + (1 if str(which).strip().lower() == 'next' else -1)

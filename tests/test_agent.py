@@ -415,16 +415,21 @@ class RehearsalTests(AgentTestCase):
         self.backend.desktop_position = (2, 3)
         rec = self.rehearse('desktop("next")\ndesktop("previous")\ndesktop(1)')
         self.assertEqual([op['number'] for op in rec.ops], [3, 2, 1])
+        self.assertEqual(self.rehearse('desktop("3")').ops, [{'op': 'desktop', 'number': 3}])
         for script in ('desktop(4)', 'desktop(0)', 'desktop("next")\ndesktop("next")', 'desktop(True)',
-                       'desktop("sideways")'):
+                       'desktop("sideways")', 'desktop("²")'):
             with self.assertRaises(ActionError, msg=script):
                 self.rehearse(script)
 
-    # The text written differs every run: kept out of the trace like paste()'s.
-    def test_write_is_traced_without_its_text(self):
+    # The text written is the script's own: two messages are two plans, never
+    # one saved command that sends the last message every time.
+    def test_write_keeps_its_text_in_the_trace(self):
+        from koli.agent.journal import signature
         self.open_windows()
-        rec = self.rehearse('window("Soul")\nwrite("continue with the plan")', sentence='tell Soul continue with the plan')
-        self.assertEqual(rec.trace[1], ('write', ('<text>',), ()))
+        first = self.rehearse('window("Soul")\nwrite("continue with the plan")', sentence='tell Soul continue with the plan')
+        self.assertEqual(first.trace[1], ('write', ('continue with the plan',), ()))
+        other = self.rehearse('window("Soul")\nwrite("stop now")', sentence='tell Soul stop now')
+        self.assertNotEqual(signature(first.trace), signature(other.trace))
 
 
 # ── The code check ───────────────────────────────────────────────────────────
