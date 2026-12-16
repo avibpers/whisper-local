@@ -23,6 +23,11 @@ def open_window(name: str) -> None:
     raise LookupError("opening an app by name works on Windows only for now")
 
 
+# No window order on macOS yet: the program's own order is used.
+def window_order(exe: str) -> list:
+    return []
+
+
 # Nothing is brought to the front on macOS yet: always False.
 def show_window(hwnd) -> bool:
     return False

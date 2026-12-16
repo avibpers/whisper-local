@@ -80,6 +80,9 @@ WINDOW_COMMANDS = {
     'window_maximize': 'maximize', 'window_restore': 'restore',
     'window_move': 'move-window', 'window_resize': 'resize-window',
 }
+# Steps on a control that are tried again with real keyboard and mouse input when
+# the control can't take them any other way.
+HEADED_FALLBACK = {'set_text', 'click', 'right_click', 'scroll', 'focus', 'type'}
 HEADED_OFF_MSG = 'Keyboard and mouse fallback is turned off (Settings › AI › AI actions)'
 
 
@@ -293,28 +296,37 @@ def find_control(call, app: str, name: str, role: str = None, window: Optional[s
 # screen; `hits` are every named control with where it is, so a step at a point
 # is named after what it lands on (the password gate reads that name). An open
 # menu, pop-up or dialog that is a surface of its own is read too, its controls
-# marked `surface`. Reading the controls and taking the picture run side by
-# side: each takes 1.5-3 s in a Chromium app.
-def see(call, app: str, words: List[str] = (), picture: bool = True, window: Optional[str] = None) -> dict:
+# marked `surface`, when `surfaces` is asked for. Reading the controls, the
+# menus and taking the picture run side by side: each takes 1.5-3 s in a
+# Chromium app. `order(app)` lists the app's window handles in the order you'd
+# see them (see _main_window).
+def see(call, app: str, words: List[str] = (), picture: bool = True, window: Optional[str] = None,
+        surfaces: bool = True, order: Optional[Callable[[str], List[int]]] = None) -> dict:
     # One window for the controls and the picture: with fifteen Chrome
     # windows, "--app chrome" may read one and photograph another, and the
     # points of the picture would land on the wrong window.
-    window = window or _main_window(call, app)
-    shot = {}
+    window = window or _main_window(call, app, order)
+    shot, menus = {}, {'trees': []}
 
     def take_picture():
         shot['envelope'] = call(['screenshot', *(['--window-id', window] if window else ['--app', app])])
+
+    def read_menus():
+        menus['trees'] = _surfaces(call, app)
     painter = threading.Thread(target=take_picture, daemon=True) if picture else None
-    if painter:
-        painter.start()
+    reader = threading.Thread(target=read_menus, daemon=True) if surfaces else None
+    for helper in (painter, reader):
+        if helper:
+            helper.start()
     envelope, window = _observe(call, ['snapshot', '-i', '--compact', '--include-bounds', '--max-depth', str(SEE_DEPTH),
                                        '--timeout-ms', str(FIND_TIMEOUT_MS)], app, window)
     data = envelope.get('data') or {}
     tree = data.get('tree')
     window_id = window or (data.get('window') or {}).get('id')
     hits: List[dict] = []
-    trees = [(tree, '')] + _surfaces(call, app)
-    controls = _numbered(trees, words, hits)
+    if reader:
+        reader.join(RUN_SECONDS)
+    controls = _numbered([(tree, '')] + menus['trees'], words, hits)
     image, geometry = None, None
     if painter:
         painter.join(RUN_SECONDS)
@@ -329,16 +341,25 @@ def see(call, app: str, words: List[str] = (), picture: bool = True, window: Opt
             'geometry': geometry, 'hits': hits}
 
 
-# The app's window to work in: the focused one, else the first open one the
-# program lists (the one on top). None when it can't say (the app is then
-# read by name, as before).
-def _main_window(call, app: str) -> Optional[str]:
+# The app's window to work in: the focused one, else the first of `order(app)`
+# (the windows as you'd see them: this desktop's first, most recently used
+# first) that the program also lists and that isn't minimized, else the first
+# the program lists. With thirteen Chrome windows the program's own first one
+# can be hidden behind others. None when it can't say (the app is then read by
+# name, as before).
+def _main_window(call, app: str, order: Optional[Callable[[str], List[int]]] = None) -> Optional[str]:
     envelope = call(['list-windows', '--app', app])
     if not envelope.get('ok') or not isinstance(envelope.get('data'), list):
         return None
     windows = [w for w in envelope['data'] if isinstance(w, dict) and w.get('id') and not w.get('minimized')]
-    pick = next((w for w in windows if w.get('is_focused')), windows[0] if windows else None)
-    return pick['id'] if pick else None
+    focused = next((w for w in windows if w.get('is_focused')), None)
+    if focused:
+        return focused['id']
+    listed = {w['id'] for w in windows}
+    for handle in (order(app) if order else []):
+        if f'w-{handle}' in listed:
+            return f'w-{handle}'
+    return windows[0]['id'] if windows else None
 
 
 # Menus, pop-ups and dialogs the app has open as surfaces of their own
@@ -855,6 +876,13 @@ def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep, headed:
     if action in POINT_ACTIONS:
         return _perform_point(op, call, bring_front)
 
+    # A step on a control that is sent as real mouse input (--headed) lands
+    # wherever the control is on screen: only in a window confirmed in front.
+    # Steps by name without --headed keep working in a background window.
+    if action in HEADED_ONLY:
+        refusal = _window_in_front(op, call, bring_front)
+        if refusal:
+            return 'skipped', f'{refusal}: nothing was sent'
     extra = _ref_extra(action, op)
     command = COMMANDS[action]
     flags = ['--headed'] if action in HEADED_ONLY else []
@@ -872,11 +900,16 @@ def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep, headed:
         ref = found[0]['ref_id']
         envelope = call(_ref_command(command, flags, ref, extra, op))
     # Automatic --headed fallback when headless delivery isn't supported by the control.
+    # The real keyboard and mouse go only into a window confirmed in front.
     if not envelope.get('ok') and headed and action not in HEADED_ONLY and ref and _needs_headed_fallback(envelope):
-        if action == 'set_text':
-            envelope = call(['type', '--headed', '--', ref, op.get('text', '')])
-        elif action in ('click', 'right_click', 'scroll', 'focus', 'type'):
-            envelope = call([command, '--headed', '--', ref, *extra])
+        if action in HEADED_FALLBACK:
+            refusal = _window_in_front(op, call, bring_front)
+            if refusal:
+                return 'skipped', f'{refusal}: nothing was sent'
+            if action == 'set_text':
+                envelope = call(['type', '--headed', '--', ref, op.get('text', '')])
+            else:
+                envelope = call([command, '--headed', '--', ref, *extra])
     if envelope.get('ok'):
         return 'done', ''
     # It landed, but reading it back didn't show the change (a Notepad menu

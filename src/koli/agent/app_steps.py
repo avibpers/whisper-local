@@ -26,6 +26,10 @@ TIME_LIMIT_S = 120.0         # one request, all rounds
 # request isn't about working in this app (the script writer takes it).
 RAN, FAILED, CANCELLED, NOT_HERE = 'ran', 'failed', 'cancelled', 'not_here'
 
+# Steps after which a menu, pop-up or dialog may be open: only then is the next
+# look asked to read them too (it costs 2.7 s a look). The first look always does.
+MENU_OPENERS = {'click', 'right_click', 'press', 'mouse_click', 'expand', 'select'}
+
 # Steps a recipe can't replay by label (see _end).
 NOT_REMEMBERED = planner.POINT_STEPS | {'drag', 'window_move', 'window_resize', 'wait', 'clipboard_get',
                                         'open_surface', 'dismiss_notification', 'notification_action',
@@ -89,7 +93,7 @@ class AppSteps:
         words = [w for w in re.sub(r'[^\w]+', ' ', sentence.lower()).split()
                  if w not in _COMMON and w not in app.lower()]
         deadline = self.clock() + TIME_LIMIT_S
-        window, idle = None, 0
+        window, idle, menus_may_be_open = None, 0, True
         headed = bool(getattr(self.backend, 'headed_enabled', lambda: False)())
         screens = desktop.displays(self.backend.desktop)
         for round_no in range(1, MAX_ROUNDS + 1):
@@ -100,7 +104,13 @@ class AppSteps:
             self.say('thinking', f"Looking at {app}…" if round_no == 1 else f"Looking at {app} again…")
             try:
                 with self.watch.stage('look'):
-                    view = desktop.see(self.backend.desktop, app, words, picture=self.pictures(), window=window)
+                    if round_no == 1:
+                        # The window you see, in front, before anything is read.
+                        window, refusal = self._window_in_view(app)
+                        if refusal:
+                            return self._end(FAILED, refusal)
+                    view = desktop.see(self.backend.desktop, app, words, picture=self.pictures(), window=window,
+                                       surfaces=menus_may_be_open, order=self.backend.window_order)
             except desktop.DesktopError as e:
                 return self._end(FAILED, str(e))
             window = view.get('window') or window
@@ -129,6 +139,7 @@ class AppSteps:
                 return self._end(FAILED, step['stuck'] or 'The AI gave no step', learned=bool(step['stuck']))
             before = len(self.ops)
             ran_all = self._round(view, step)
+            menus_may_be_open = len(self.ops) > before and self.ops[-1]['action'] in MENU_OPENERS
             if ran_all == CANCELLED:
                 return self._end(CANCELLED, '', told=True)
             if ran_all and step['final']:
@@ -139,6 +150,20 @@ class AppSteps:
             if idle >= 2:
                 return self._end(FAILED, f"The AI couldn't find what to press in {app}")
         return self._end(FAILED, f"Not finished after {MAX_ROUNDS} looks at {app}")
+
+    # The app's window you'd see (the focused one, else the most recently used
+    # one in view), brought to the front. (window id or None, why not): None
+    # with no reason when the program can't name a window (the app is read by
+    # name, as before); steps that send keys or points bring their window up
+    # again themselves.
+    def _window_in_view(self, app: str) -> tuple:
+        window = desktop._main_window(self.backend.desktop, app, self.backend.window_order)
+        handle = desktop._window_handle(window)
+        if handle is None:
+            return None, ''
+        if not self.backend.bring_front(handle):
+            return None, f"Windows didn't let Koli bring {app} to the front"
+        return window, ''
 
     # ── A round's steps ──
 

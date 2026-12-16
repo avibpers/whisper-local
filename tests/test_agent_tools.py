@@ -7,6 +7,7 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -41,6 +42,10 @@ class _FakeBackend(actions.Backend):
     def bring_front(self, hwnd: int) -> bool:
         self.fronted = getattr(self, 'fronted', []) + [hwnd]
         return self.front_result
+
+    # No real windows here: no order to put them in.
+    def window_order(self, exe: str):
+        return []
 
     def desktop(self, args):
         self.desktop_calls.append(list(args))
@@ -190,7 +195,8 @@ class TestDesktopExpansionAndHeadedFallback(unittest.TestCase):
 
         op = {'op': 'ui', 'action': 'set_text', 'app': 'chrome', 'name': 'Address bar',
               'role': 'textfield', 'ref': '@s1:e8', 'text': 'hello'}
-        status, _ = desktop.perform(op, fake_call, headed=True)
+        op['window'] = 'w-3'
+        status, _ = desktop.perform(op, fake_call, headed=True, bring_front=lambda hwnd: True)
         self.assertEqual(status, 'done')
         self.assertEqual(calls, [
             ['set-value', '--', '@s1:e8', 'hello'],
@@ -519,8 +525,8 @@ class TestEveryControl(unittest.TestCase):
         call = lambda a: calls.append(list(a)) or {'ok': True}
         desktop.perform({'op': 'ui', 'action': 'window_move', 'app': 'chrome', 'x': -2500, 'y': 10}, call)
         desktop.perform({'op': 'ui', 'action': 'window_resize', 'app': 'chrome', 'width': 900, 'height': 700}, call)
-        desktop.perform({'op': 'ui', 'action': 'drag', 'app': 'chrome', 'name': 'Card', 'ref': '@s1:e1',
-                         'target_ref': '@s1:e9'}, call, headed=True)
+        desktop.perform({'op': 'ui', 'action': 'drag', 'app': 'chrome', 'window': 'w-1', 'name': 'Card', 'ref': '@s1:e1',
+                         'target_ref': '@s1:e9'}, call, headed=True, bring_front=lambda hwnd: True)
         desktop.perform({'op': 'ui', 'action': 'mouse_wheel', 'app': 'chrome', 'x': 5, 'y': 6, 'dx': 0, 'dy': -3,
                          **self.PLACE}, self.point_call(calls), headed=True)
         self.assertEqual(calls[0], ['move-window', '--app', 'chrome', '--x=-2500', '--y=10'])
@@ -622,6 +628,154 @@ class TestEveryControl(unittest.TestCase):
             self.assertTrue(app_steps.ASKED_FOR['clipboard_get'].search('תדביק את מה שהעתקתי'))
             self.assertTrue(app_steps.ASKED_FOR['notifications'].search('תקריא לי את ההתראות'))
             self.assertFalse(app_steps.ASKED_FOR['notifications'].search('reply to the last message'))
+
+
+# ── Looking in the window you see ────────────────────────────────────────────
+
+class TestLookInTheVisibleWindow(unittest.TestCase):
+    # `list-windows` as agent-desktop answers it.
+    @staticmethod
+    def windows(*entries):
+        return lambda args: {'ok': True, 'data': [
+            {'id': wid, 'is_focused': focused, 'minimized': minimized} for wid, focused, minimized in entries]}
+
+    # Thirteen Chrome windows, none focused: the one Windows lists first
+    # (most recently used) is the one in view, not agent-desktop's first.
+    def test_of_unfocused_windows_the_most_recently_used_is_picked(self):
+        call = self.windows(('w-1', False, False), ('w-2', False, False))
+        self.assertEqual(desktop._main_window(call, 'chrome', lambda app: [2, 1]), 'w-2')
+        self.assertEqual(desktop._main_window(call, 'chrome', lambda app: [1, 2]), 'w-1')
+
+    def test_the_focused_window_wins_whatever_the_order(self):
+        call = self.windows(('w-1', True, False), ('w-2', False, False))
+        self.assertEqual(desktop._main_window(call, 'chrome', lambda app: [2, 1]), 'w-1')
+
+    # A handle Windows lists that the program doesn't, or a minimized one, is passed over.
+    def test_windows_the_program_does_not_list_or_that_are_minimized_are_passed_over(self):
+        call = self.windows(('w-1', False, False), ('w-2', False, True))
+        self.assertEqual(desktop._main_window(call, 'chrome', lambda app: [9, 2, 1]), 'w-1')
+
+    def test_without_an_order_the_first_listed_window_is_used_as_before(self):
+        call = self.windows(('w-1', False, False), ('w-2', False, False))
+        self.assertEqual(desktop._main_window(call, 'chrome'), 'w-1')
+        self.assertEqual(desktop._main_window(call, 'chrome', lambda app: []), 'w-1')
+
+    # A fake program: `seen` is [(command, thread)]; the snapshot waits (at
+    # most 2 s) for the menu read to have started, which only happens when
+    # both run side by side.
+    def program(self):
+        seen, menus_started = [], threading.Event()
+
+        def call(args):
+            seen.append((args[0], threading.get_ident()))
+            if args[0] == 'list-windows':
+                return {'ok': True, 'data': [{'id': 'w-1', 'is_focused': True}]}
+            if args[0] == 'list-surfaces':
+                menus_started.set()
+                return {'ok': True, 'data': {'surfaces': []}}
+            if args[0] == 'snapshot':
+                self.menus_read_during_snapshot = menus_started.wait(2) if self.expect_menus else False
+                return {'ok': True, 'data': {'tree': {'role': 'window', 'children': []}}}
+            return {'ok': True, 'data': {}}
+        return call, seen
+
+    def test_no_menu_read_when_not_asked(self):
+        self.expect_menus = False
+        call, seen = self.program()
+        desktop.see(call, 'chrome', surfaces=False)
+        self.assertNotIn('list-surfaces', [name for name, _ in seen])
+
+    # The menus are read on a thread of their own, while the controls are read.
+    def test_menus_are_read_beside_the_controls(self):
+        self.expect_menus = True
+        call, seen = self.program()
+        desktop.see(call, 'chrome', surfaces=True)
+        threads = dict(seen)
+        self.assertNotEqual(threads['list-surfaces'], threads['snapshot'])
+        self.assertTrue(self.menus_read_during_snapshot, 'the menu read had started while the snapshot ran')
+
+    # The order is used when the program is asked for the app's window.
+    def test_see_picks_its_window_with_the_order(self):
+        self.expect_menus = False
+        calls = []
+
+        def call(args):
+            calls.append(args)
+            if args[0] == 'list-windows':
+                return {'ok': True, 'data': [{'id': 'w-1'}, {'id': 'w-2'}]}
+            return {'ok': True, 'data': {'tree': {'role': 'window', 'children': []}}}
+        view = desktop.see(call, 'chrome', picture=False, surfaces=False, order=lambda app: [2, 1])
+        self.assertEqual(view['window'], 'w-2')
+        self.assertIn(['--window-id', 'w-2'], [a[a.index('--window-id'):a.index('--window-id') + 2]
+                                               for a in calls if '--window-id' in a])
+
+
+# ── Physical input only into a window in front ──────────────────────────────
+
+class TestHeadedStepsNeedTheFrontWindow(unittest.TestCase):
+    def op(self, action, **extra):
+        return {'op': 'ui', 'action': action, 'app': 'chrome', 'window': 'w-7', 'name': 'a box', 'ref': '@s1:3',
+                'target_ref': '@s1:4', **extra}
+
+    def recording_call(self, reply=lambda args: {'ok': True, 'data': {}}):
+        calls = []
+        return calls, lambda args: calls.append(list(args)) or reply(args)
+
+    def test_a_double_click_a_hover_a_triple_click_and_a_drag_wait_for_the_front(self):
+        for action, command in (('double_click', 'double-click'), ('triple_click', 'triple-click'),
+                                ('hover', 'hover'), ('drag', 'drag')):
+            with self.subTest(action):
+                calls, call = self.recording_call()
+                status, why = desktop.perform(self.op(action), call, headed=True, bring_front=lambda hwnd: False)
+                self.assertEqual(status, 'skipped')
+                self.assertIn("didn't let Koli", why)
+                self.assertFalse([a for a in calls if a[0] == command], 'nothing was sent')
+                calls, call = self.recording_call()
+                fronted = []
+                status, _ = desktop.perform(self.op(action), call, headed=True,
+                                            bring_front=lambda hwnd: fronted.append(hwnd) or True)
+                self.assertEqual((status, fronted), ('done', [7]))
+                self.assertEqual([a[0] for a in calls], [command])
+
+    # Without Windows' own way, agent-desktop's focus-window decides.
+    def test_a_double_click_asks_focus_window_when_there_is_no_other_way(self):
+        calls, call = self.recording_call(lambda args: {'ok': args[0] != 'focus-window'})
+        status, _ = desktop.perform(self.op('double_click'), call, headed=True)
+        self.assertEqual(status, 'skipped')
+        self.assertEqual([a[0] for a in calls], ['focus-window'])
+
+    # A headless click that can't be delivered falls back to the real mouse
+    # only in a window in front: the headless try itself needs no window.
+    def test_the_headed_fallback_waits_for_the_front_window(self):
+        def reply(args):
+            if '--headed' in args:
+                return {'ok': True, 'data': {}}
+            return {'ok': False, 'error': {'code': 'ACTION_NOT_SUPPORTED', 'message': 'not supported'}}
+        for action, command in (('click', 'click'), ('set_text', 'set-value')):
+            with self.subTest(action):
+                calls, call = self.recording_call(reply)
+                status, why = desktop.perform(self.op(action, text='hi'), call, headed=True,
+                                              bring_front=lambda hwnd: False)
+                self.assertEqual(status, 'skipped')
+                self.assertIn("didn't let Koli", why)
+                self.assertEqual([a[0] for a in calls], [command], 'only the headless try was sent')
+                self.assertNotIn('--headed', calls[0])
+                calls, call = self.recording_call(reply)
+                status, _ = desktop.perform(self.op(action, text='hi'), call, headed=True,
+                                            bring_front=lambda hwnd: True)
+                self.assertEqual(status, 'done')
+                self.assertTrue(any('--headed' in a for a in calls), 'the fallback ran in the front window')
+
+    # A step on a control by its name, with no --headed, works in a background window.
+    def test_a_step_by_name_needs_no_front_window(self):
+        for action, command in (('click', 'click'), ('set_text', 'set-value'), ('select', 'select'),
+                                ('toggle', 'toggle')):
+            with self.subTest(action):
+                calls, call = self.recording_call()
+                status, _ = desktop.perform(self.op(action, text='hi', option='x'), call, headed=True,
+                                            bring_front=lambda hwnd: self.fail('no window needed'))
+                self.assertEqual(status, 'done')
+                self.assertEqual([a[0] for a in calls], [command])
 
 
 if __name__ == '__main__':

@@ -217,6 +217,16 @@ class Backend:
             logger.exception('Bringing window %s to the front failed', hwnd)
             return False
 
+    # An app's window handles in the order you'd see them (this desktop's
+    # first, most recently used first); [] when the platform can't say.
+    def window_order(self, exe: str) -> List[int]:
+        from ..platform import window_focus
+        try:
+            return list(window_focus.window_order(exe))
+        except Exception:
+            logger.exception('Listing the windows of %s failed', exe)
+            return []
+
     # One agent-desktop command → its JSON envelope.
     def desktop(self, args: List[str]) -> dict:
         from . import desktop

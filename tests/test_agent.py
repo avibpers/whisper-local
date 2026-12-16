@@ -69,6 +69,10 @@ class FakeBackend:
         self.fronted = getattr(self, 'fronted', []) + [hwnd]
         return self.front_result
 
+    # An app's window handles, most recently used first: none known here.
+    def window_order(self, exe):
+        return []
+
     # Other apps: '' (usable), 'off' or 'not installed'; the fake program.
     desktop_state = ''
 
@@ -142,6 +146,9 @@ class FakeDesktop:
         self.on = {('Spotify', 'Shuffle'): False}     # checkboxes' states
         self.offscreen = set()          # "Spotify0": that app's control 0 is scrolled out of view
         self.shots = 0                  # pictures taken
+        # {app: [window as list-windows reports it]}: apps whose windows are listed;
+        # `commands`: every command it was given, in order.
+        self.listed, self.commands = {}, []
 
     def _refs(self):
         self.snap += 1
@@ -158,6 +165,7 @@ class FakeDesktop:
 
     def run(self, args):
         cmd = args[0]
+        self.commands.append(cmd)
         if cmd == 'list-apps':
             return {'ok': True, 'data': {'apps': [{'name': f"{a}.exe"} for a in self.controls]}}
         if cmd == 'list-displays':
@@ -166,11 +174,14 @@ class FakeDesktop:
         if cmd == 'list-surfaces':
             return {'ok': True, 'data': {'surfaces': []}}
         opt = lambda flag: args[args.index(flag) + 1] if flag in args else None
+        if cmd == 'list-windows' and opt('--app') in self.listed:
+            return {'ok': True, 'data': list(self.listed[opt('--app')])}
         if cmd in ('find', 'snapshot'):
             app = opt('--app')
             window = opt('--window-id')
             if window:
-                app = next(a for a, ws in self.split.items() if window in [w for w, _ in ws])
+                app = next((a for a, ws in self.split.items() if window in [w for w, _ in ws]), None) or next(
+                    a for a, ws in self.listed.items() if window in [w['id'] for w in ws])
                 self.windows_used.append(window)
             elif app in self.split:
                 return {'ok': False, 'error': {'code': 'AMBIGUOUS_TARGET', 'message': 'More than one window',
@@ -1427,6 +1438,41 @@ class AppStepsTests(AgentTestCase):
         runner.handle('Play Daily Mix 6 on Spotify.')
         self.assertEqual(self.events[-1]['speed'], 'explore')
         self.assertEqual(runner.speed, 'explore')
+
+    # Fifteen windows of an app: the one the look is in is brought to the front
+    # before anything is read, and read in by its handle.
+    def test_the_first_look_brings_the_picked_window_to_the_front(self):
+        from koli.agent.runner import RAN
+        self.apps.listed['Spotify'] = [{'id': 'w-5', 'is_focused': False}, {'id': 'w-9', 'is_focused': False}]
+        self.backend.window_order = lambda exe: [9, 5]
+        asked = []
+        front = self.backend.bring_front
+        self.backend.bring_front = lambda hwnd: asked.append((hwnd, list(self.apps.commands))) or front(hwnd)
+        runner = self.stepper([{'done': 'Looked'}])
+        self.assertEqual(runner.handle('what is on spotify'), RAN)
+        self.assertEqual([hwnd for hwnd, _ in asked][:1], [9])
+        self.assertNotIn('snapshot', asked[0][1], 'brought up before the first read')
+        self.assertEqual(set(self.apps.windows_used), {'w-9'}, 'the controls are read in that window')
+
+    def test_a_window_that_will_not_come_up_ends_the_request_without_asking_the_ai(self):
+        from koli.agent.runner import FAILED
+        self.apps.listed['Spotify'] = [{'id': 'w-5', 'is_focused': True}]
+        self.backend.front_result = False
+        runner = self.stepper([])
+        self.assertEqual(runner.handle('what is on spotify'), FAILED)
+        self.assertEqual(self.events[-1]['text'], "Windows didn't let Koli bring Spotify to the front")
+        self.assertEqual(self.rounds_seen, [], 'no model call')
+        self.assertNotIn('snapshot', self.apps.commands)
+
+    # The menus are read again only after a step that can open one (round 1 always).
+    def test_menus_are_read_only_after_a_step_that_can_open_one(self):
+        self.stepper([{'steps': [('write', 'Text editor', {'text': 'hi', 'risk': 'change'})]},
+                      {'done': 'Written'}]).handle('write hi in notepad')
+        self.assertEqual(self.apps.commands.count('list-surfaces'), 1, 'round 1 only: writing opens no menu')
+        self.backend.apps_ui = self.apps = FakeDesktop()
+        self.stepper([{'steps': [('click', 'Play', {'risk': 'read'})]},
+                      {'done': 'Playing'}]).handle('play something in spotify')
+        self.assertEqual(self.apps.commands.count('list-surfaces'), 2, 'a click may open a menu')
 
     # Waiting for your password or click is your time: it never counts as `act`.
     def test_an_approval_wait_is_not_act_time(self):

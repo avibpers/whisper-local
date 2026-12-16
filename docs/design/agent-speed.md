@@ -121,8 +121,8 @@ Today's loop (`agent/app_steps.py`) with its waste removed:
   there. If Windows refuses, the step is not done and she says so. Today a refused focus is ignored and the keys
   go to whatever app is in front; this is a bug fixed first, whatever else is decided.
 - **Cheaper looks.** The menu check runs beside the control read instead of after it (saves about 2.7 s), and
-  only after a step that can open a menu. The picture is taken only when the list alone was not enough the round
-  before, or the app is known to need points (a canvas).
+  only after a step that can open a menu. The picture stays in every look, because it is taken beside the control
+  read (1.6 s inside a 4–6 s read), so dropping it saves no time.
 - **More than one step per round.** Steps may follow each other with a short `wait` for a text or a window
   between them, instead of a full look after every click.
 - **An "open this address" step,** so a browser never has to be driven through its address bar.
