@@ -90,7 +90,8 @@ timing line of the log (`agent/stopwatch.py`):
   and their Hebrew: לך, עבור, פתח, שולחן העבודה, הבא...) or a word of the
   window or address named, and the window's name was said
   (`policy.routing_only`): "go to Soul and close it" answered with only
-  `window("Soul")` goes to the writer.
+  `window("Soul")` goes to the writer, and so does "switch to desktop 2"
+  answered with `desktop(3)`: a number said must be the desktop a call goes to.
 - **Plan**: the writer's one script, with the open windows' titles, run as a
   batch, then the plan's own check (a window in front, a text in an app).
 - **Explore**: step by step in an app (`agent/app_steps.py`), only when the
@@ -485,7 +486,9 @@ world in notepad" is kept as `write {1} in notepad` with the step "write
 three characters or more, a whole-word part of the sentence, becomes a blank;
 a control's name never does, and a run where a fixed step holds a word of a
 blank (search "Dana", then click "Dana Cohen") makes no recipe: that click
-depends on the value. Only a run that did the whole request from the start
+depends on the value. A blank always sits between fixed words: "type good
+night" or "good night in notepad" makes no recipe, since nothing would end the
+value when it is read back. Only a run that did the whole request from the start
 becomes one (no plan's steps before the loop, no app a script opened; the
 entry is marked `whole_request`), since a replay would leave those steps out.
 The small model is shown these ("3: notepad · write {1} in notepad", the 10
@@ -493,9 +496,12 @@ newest worked ones of at most 80 characters, one per pattern) and may answer
 `{"do": "recipe", "id": 3}` as its only call: it only picks the recipe. The
 values are read off the sentence, which must have the pattern's exact shape
 (`app_memory.values_from_pattern`: the fixed words all there, in place,
-nothing before or after, and only one way to split the blanks), or the writer
-takes the request: "don't write shopping list in notepad", "write X in
-notepad and email it to Dana" and "send hi to Avi" for `send {1} to Dana`
+nothing before or after, only one way to split the blanks, and no value
+holding one of the pattern's own words or a joining or negating word such as
+"and", "then", "don't", "never", "וגם" or "לא", listed in
+`policy.JOINING_WORDS`), or the writer takes the request: "don't write
+shopping list in notepad", "write X in notepad and email it to Dana", "send hi
+to Avi" and "send good morning to Avi and to Dana" for `send {1} to Dana`
 don't fit. The steps then replay with your words in the blanks, no model call
 after the first, each through the same gate as a step of the loop (the
 window in front, the danger list, your password; text you said that is on the

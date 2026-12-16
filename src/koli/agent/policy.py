@@ -534,17 +534,57 @@ ROUTING_WORDS = (frozenset({w for opener in EN_OPENERS for w in opener}) | HE_OP
                               'תביא', 'הבא', 'הקודם', 'שולחן', 'עבודה', 'מספר', 'בבקשה', 'תראה', 'לי', 'את',
                               'חלון', 'אחד', 'אחת', 'שתיים', 'שניים', 'שתים', 'שלוש', 'ארבע', 'חמש'}))
 
+# Words that join another part to a request or turn it around ("and email it",
+# "don't write"): a value read into a recipe's blank never holds one
+# (app_memory.values_from_pattern). Whole words, as spoken text is compared
+# after normalize_spoken ("don't" → "dont"); Hebrew ones whole too, since a
+# ו- prefix alone is on too many plain words.
+JOINING_WORDS = frozenset({'and', 'then', 'but', 'also', 'plus', 'dont', 'not', 'never',
+                           'וגם', 'ואז', 'אבל', 'אל', 'לא'})
+
+# The number words of ROUTING_WORDS and their numbers, so "desktop two" can be
+# checked against the desktop a call goes to.
+NUMBER_WORDS = {'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6, 'seven': 7, 'eight': 8,
+                'nine': 9, 'ten': 10, 'first': 1, 'second': 2, 'third': 3, 'fourth': 4, 'fifth': 5,
+                'אחד': 1, 'אחת': 1, 'שתיים': 2, 'שניים': 2, 'שתים': 2, 'שלוש': 3, 'ארבע': 4, 'חמש': 5}
+
 
 # A spoken word and the word under its Hebrew prefix ("לשולחן" → "שולחן").
 def _with_prefix_cut(word: str) -> set:
     return {word, word[1:]} if len(word) > 1 and word[0] in WORD_PREFIXES else {word}
 
 
+# Whether every number said (a digit, or a number word when a desktop call
+# goes to a number) is the number of a desktop call. Numbers that are part of
+# a named window or address ("Notepad 2") don't count. No desktop call: True.
+def _numbers_said_match_desktops(calls: List[dict], said: List[set], named: set) -> bool:
+    desktops = [call.get('which') for call in calls if call.get('do') == 'desktop']
+    if not desktops:
+        return True
+    numbered = {int(str(which).strip()) for which in desktops
+                if not isinstance(which, bool) and str(which).strip().isdecimal()}
+    for forms in said:
+        if forms & named:
+            continue
+        for form in forms:
+            if form.isdecimal():
+                number = int(form)
+            elif numbered and form in NUMBER_WORDS:
+                number = NUMBER_WORDS[form]
+            else:
+                continue
+            if number not in numbered:
+                return False
+    return True
+
+
 # Whether reflex calls that only bring things up (window, desktop, open)
 # cover the whole sentence: every word said is a routing word, a number, or
 # a word of a window or address the calls name, and every named window's
 # words were said. "go to Soul and close it" with only window("Soul") is
-# more than the calls do: False, and the writer takes it.
+# more than the calls do: False, and the writer takes it. A number said
+# must be the desktop a call goes to ("desktop 2" answered with desktop 3 is
+# False too).
 def routing_only(calls: List[dict], sentence: str) -> bool:
     from ..utils import normalize_spoken
     said = [_with_prefix_cut(word) for word in normalize_spoken(sentence).split()]
@@ -560,6 +600,8 @@ def routing_only(calls: List[dict], sentence: str) -> bool:
             named |= set(re.findall(r'\w+', str(call.get('url') or '').lower()))
         elif call.get('do') != 'desktop':
             return False
+    if not _numbers_said_match_desktops(calls, said, named):
+        return False
     return bool(said) and all(forms & (ROUTING_WORDS | named) or any(form.isdigit() for form in forms)
                               for forms in said)
 MIN_SHARED_WORD = 3            # letters

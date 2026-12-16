@@ -1414,8 +1414,8 @@ class RecipeSlotTests(unittest.TestCase):
         from src.koli.agent import app_memory
         steps = [{'action': 'select', 'name': 'Font', 'role': 'combobox', 'option': 'Arial'},
                  {'action': 'set_text', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world'}]
-        slots = app_memory.with_slots('write hello world in notepad with arial', steps)
-        self.assertEqual(slots['pattern'], 'write {1} in notepad with {2}')
+        slots = app_memory.with_slots('write hello world in notepad with arial font', steps)
+        self.assertEqual(slots['pattern'], 'write {1} in notepad with {2} font')
         self.assertEqual([step.get('option') or step.get('text') for step in slots['steps']], ['{2}', '{1}'])
         entry = {'slots': slots}
         self.assertEqual(app_memory.slot_count(entry), 2)
@@ -1479,17 +1479,38 @@ class RecipeSlotTests(unittest.TestCase):
         from src.koli.agent import app_memory
         self.assertEqual(app_memory.values_from_pattern('write {1} in notepad', 'Write Shopping List, in Notepad!'),
                          ['Shopping List'])
-        self.assertEqual(app_memory.values_from_pattern('write {1} in notepad with {2}',
-                                                        'write good night in notepad with Calibri.'),
+        self.assertEqual(app_memory.values_from_pattern('write {1} in notepad with {2} font',
+                                                        'write good night in notepad with Calibri font.'),
                          ['good night', 'Calibri'])
+        self.assertIsNone(app_memory.values_from_pattern('write {1} in notepad with {2}',
+                                                         'write good night in notepad with Calibri.'), 'a blank at the end')
         for pattern, sentence in (
                 ('write {1} in notepad', "don't write shopping list in notepad"),                 # negation
                 ('write {1} in notepad', 'write shopping list in notepad and email it to Dana'),  # an extra part
                 ('send {1} to Dana in whatsapp', 'send good morning to Avi in whatsapp'),         # another person
                 ('write {1} in notepad', 'write in notepad'),                                     # an empty blank
                 ('send {1} to {2}', 'send go to the shop to Dana'),                                # two ways to split
-                ('write {1} in notepad', '')):
+                ('write {1} in notepad', ''),
+                # A blank at an edge, or a value holding a joining word or the pattern's own words.
+                ('in notepad write {1}', 'in notepad write milk and email it to Dana'),
+                ('type {1}', 'type good night in Word'),
+                ('{1} in notepad', "don't write hello in notepad"),
+                ('send {1} to Dana', 'send good morning to Avi and to Dana'),
+                ('write {1} in notepad', 'write milk and eggs in notepad'),
+                ('write {1} in notepad', 'write never mind in notepad'),
+                ('write {1} in notepad', 'write אבל in notepad')):
             self.assertIsNone(app_memory.values_from_pattern(pattern, sentence), sentence)
+
+    # A blank with no fixed word on one side has nothing to end it when the
+    # value is read back, so such a run makes no recipe.
+    def test_a_blank_at_an_edge_of_the_sentence_makes_no_recipe(self):
+        from src.koli.agent import app_memory
+        type_step = lambda text: [{'action': 'set_text', 'name': 'Text editor', 'role': 'textfield', 'text': text}]
+        self.assertIsNone(app_memory.with_slots('type good night', type_step('good night')))
+        self.assertIsNone(app_memory.with_slots('good night in notepad', type_step('good night')))
+        self.assertIsNone(app_memory.with_slots('in notepad write milk', type_step('milk')))
+        self.assertEqual(app_memory.with_slots('write good night in notepad', type_step('good night'))['pattern'],
+                         'write {1} in notepad')
 
 
 def app_steps_module():

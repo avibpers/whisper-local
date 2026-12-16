@@ -151,7 +151,20 @@ _SLOT = re.compile(r'\{(\d+)\}')
 def _runnable_slots(entry) -> bool:
     slots = entry.get('slots') if isinstance(entry, dict) else None
     return (isinstance(slots, dict) and bool(entry.get('worked')) and bool(slots.get('steps'))
-            and isinstance(slots.get('pattern'), str) and slots.get('whole_request') is True)
+            and isinstance(slots.get('pattern'), str) and slots.get('whole_request') is True
+            and blanks_between_fixed_words(slots['pattern']))
+
+
+# Whether every blank of a pattern has a fixed word right before and right
+# after it: a blank at the start or end ("type {1}", "{1} in notepad") has
+# nothing to stop it, and would swallow "in Word" or "don't write" into the
+# value. Two blanks side by side count as unbounded too.
+def blanks_between_fixed_words(pattern: str) -> bool:
+    parts = _SLOT.split(pattern or '')           # fixed text, blank number, fixed text, ...
+    if len(parts) < 3:
+        return False
+    fixed_parts = parts[0::2]
+    return all(re.search(r'\w', part) for part in fixed_parts)
 
 
 # The request and its steps with the changing text left blank: for "write
@@ -163,7 +176,8 @@ def _runnable_slots(entry) -> bool:
 # when no step's text is in the sentence, the sentence is only blanks, or a
 # step that stays fixed holds a word of a blank (search "Dana", then click
 # "Dana Cohen": that click depends on the value, and replayed for another
-# name it would pick the same person).
+# name it would pick the same person), or a blank isn't between fixed words
+# ("type {1}": nothing would end the value when it is read back).
 def with_slots(sentence: str, steps: List[dict]) -> Optional[dict]:
     sentence = ' '.join((sentence or '').split())
     wanted = {}                                  # lower-cased text → the text
@@ -189,7 +203,7 @@ def with_slots(sentence: str, steps: List[dict]) -> Optional[dict]:
         pattern += sentence[at:start] + '{%d}' % number[text]
         at = end
     pattern = (pattern + sentence[at:]).strip(' .!?,;:')
-    if not re.search(r'\w', _SLOT.sub('', pattern)):
+    if not blanks_between_fixed_words(pattern):
         return None
 
     def blank(value):
@@ -268,10 +282,12 @@ def _pattern_regex(pattern: str, lazy: bool) -> tuple:
 # before or after: "don't write X in notepad" and "write X in notepad and
 # email it" don't fit "write {1} in notepad"). Each value comes back as said
 # ("Shopping List"), in the order of the blank numbers. None when the
-# sentence doesn't fit, a blank would be empty, or the blanks could be split
-# two ways ("send go to the shop to Dana" for "send {1} to {2}"): a guess.
+# sentence doesn't fit, a blank would be empty, the blanks could be split
+# two ways ("send go to the shop to Dana" for "send {1} to {2}"): a guess, a
+# blank isn't between fixed words, or a value holds one of the pattern's own
+# words or a joining word ("good morning to Avi and" for "send {1} to Dana").
 def values_from_pattern(pattern: str, sentence: str) -> Optional[List[str]]:
-    if not isinstance(pattern, str) or not _SLOT.search(pattern) or not (sentence or '').strip():
+    if not isinstance(pattern, str) or not blanks_between_fixed_words(pattern) or not (sentence or '').strip():
         return None
     readings = []
     for lazy in (True, False):
@@ -287,7 +303,19 @@ def values_from_pattern(pattern: str, sentence: str) -> Optional[List[str]]:
             if by_number.setdefault(number, value) != value:
                 return None                    # the same blank twice, two texts
         readings.append([by_number[number] for number in sorted(by_number)])
-    return readings[0] if readings[0] == readings[1] else None
+    if readings[0] != readings[1] or any(_holds_a_part_of_its_own(pattern, value) for value in readings[0]):
+        return None
+    return readings[0]
+
+
+# Whether a value read into a blank holds more than the blank's text: one of
+# the pattern's fixed words ("to" in "good morning to Avi and" for "send {1}
+# to Dana") or a word that joins or negates (policy.JOINING_WORDS).
+def _holds_a_part_of_its_own(pattern: str, value: str) -> bool:
+    from ..utils import normalize_spoken
+    from .policy import JOINING_WORDS
+    fixed_words = set(normalize_spoken(_SLOT.sub(' ', pattern)).split())
+    return bool(set(normalize_spoken(value).split()) & (fixed_words | JOINING_WORDS))
 
 
 # How a past entry reads to the AI: "play daily mix 6 on spotify → click link

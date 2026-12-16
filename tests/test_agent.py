@@ -2748,6 +2748,14 @@ class ReflexTests(AgentTestCase):
         self.assertFalse(policy.routing_only(window('Soul'), 'go to'), "the window's name isn't said")
         self.assertFalse(policy.routing_only(window('Soul'), 'go to Soul and tell it continue'))
         self.assertFalse(policy.routing_only([{'do': 'open', 'url': 'https://sketch.io/'}], 'open sketch and delete it'))
+        desktop = lambda which: [{'do': 'desktop', 'which': which}]
+        self.assertTrue(policy.routing_only(desktop(2), 'switch to desktop 2'))
+        self.assertTrue(policy.routing_only(desktop(2), 'switch to desktop two'))
+        self.assertTrue(policy.routing_only(desktop('3'), 'עבור לשולחן עבודה שלוש'))
+        self.assertTrue(policy.routing_only(desktop('next'), 'switch to the next one'))
+        self.assertFalse(policy.routing_only(desktop(3), 'switch to desktop 2'), 'another desktop than the one said')
+        self.assertFalse(policy.routing_only(desktop(3), 'switch to desktop two'))
+        self.assertFalse(policy.routing_only(desktop('next'), 'switch to desktop 2'))
 
     # Long sentences and ones naming no open window, desktop, address or
     # recipe never reach the small model: it could only say no, seconds later.
