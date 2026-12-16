@@ -2426,14 +2426,18 @@ class ReportedIssueHandlerTests(unittest.TestCase):
         tray = SystemTray.__new__(SystemTray)
         tray.logger = __import__('logging').getLogger('test')
         tray.notify = lambda *a, **k: None
+        tray.on_quit = None
 
         spawned = {}
-        with mock.patch('subprocess.Popen', side_effect=lambda cmd, *a, **k: spawned.update(cmd=cmd)), \
+        with mock.patch('subprocess.Popen', side_effect=lambda cmd, *a, **k: spawned.update(cmd=cmd, env=k.get('env'))), \
              mock.patch('os.kill') as killed:
             tray._restart_application_from_tray()
         cmd = spawned.get('cmd')
         self.assertTrue(cmd, 'restart must spawn something')
         self.assertTrue(killed.called, 'the old instance must exit after a successful spawn')
+        # The new copy waits for this one to close instead of opening its window.
+        import os
+        self.assertEqual(spawned['env']['KOLI_RESTART_AFTER_PID'], str(os.getpid()))
         # It must be runnable: either the app executable, or python -m.
         if len(cmd) > 1:
             self.assertIn('-m', cmd)
@@ -2449,12 +2453,39 @@ class ReportedIssueHandlerTests(unittest.TestCase):
         tray = SystemTray.__new__(SystemTray)
         tray.logger = __import__('logging').getLogger('test')
         notes = []
+        tray.on_quit = None
         tray.notify = lambda msg, *a, **k: notes.append(msg)
         with mock.patch('subprocess.Popen', side_effect=OSError('boom')), \
              mock.patch('os.kill') as killed:
             tray._restart_application_from_tray()
         self.assertFalse(killed.called, 'must NOT kill the running app if relaunch failed')
         self.assertTrue(notes, 'user must be told the restart failed')
+
+
+class RestartWaitTests(unittest.TestCase):
+    # The new copy of a restart waits for the old one, then forgets the pid.
+    def test_waits_for_the_old_copy_then_forgets_it(self):
+        import os
+        import unittest.mock as mock
+        from koli import utils
+        waited = []
+        fake = mock.MagicMock()
+        fake.Process.side_effect = lambda pid: mock.MagicMock(wait=lambda timeout: waited.append((pid, timeout)))
+        with mock.patch.dict(os.environ, {'KOLI_RESTART_AFTER_PID': '4321'}), \
+             mock.patch.dict(sys.modules, {'psutil': fake}):
+            utils.wait_for_restarted_copy()
+            self.assertNotIn('KOLI_RESTART_AFTER_PID', os.environ)
+        self.assertEqual(waited, [(4321, utils.RESTART_WAIT_S)])
+
+    def test_a_plain_launch_does_not_wait(self):
+        import os
+        import unittest.mock as mock
+        from koli import utils
+        fake = mock.MagicMock()
+        with mock.patch.dict(os.environ, {}, clear=False), mock.patch.dict(sys.modules, {'psutil': fake}):
+            os.environ.pop('KOLI_RESTART_AFTER_PID', None)
+            utils.wait_for_restarted_copy()
+        fake.Process.assert_not_called()
 
 
 class MacOSHotkeyTests(unittest.TestCase):

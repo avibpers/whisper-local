@@ -587,6 +587,10 @@ def main():
     if sys.stderr is None:
         sys.stderr = open(os.devnull, 'w', encoding='utf-8', errors='replace')
 
+    # Started by Restart Koli: the old copy closes first.
+    from .utils import wait_for_restarted_copy
+    wait_for_restarted_copy()
+
     # Opt-in spawn probe (set WHISPER_DEBUG_SPAWN=1) — records pid/ppid/interpreter
     # at every main() entry so a duplicate-instance/relaunch can be diagnosed.
     if os.environ.get('WHISPER_DEBUG_SPAWN'):

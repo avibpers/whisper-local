@@ -447,6 +447,13 @@ class UiHost:
             pass
         self.quit()
 
+    # Restart Koli: a new copy waits for this one to close, then starts.
+    def restart(self):
+        from ..utils import relaunch_after_exit
+        logger.info("Restarting Koli")
+        if relaunch_after_exit():
+            self.quit()
+
     def quit(self):
         if self._quitting:
             return

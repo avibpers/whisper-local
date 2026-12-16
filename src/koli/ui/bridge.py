@@ -88,6 +88,10 @@ class Bridge:
         self._host.quit()
 
     @_api
+    def app_restart(self):
+        self._host.restart()
+
+    @_api
     def app_open_url(self, url):
         if not any(str(url).startswith(p) for p in _URL_ALLOW):
             raise ValueError("That link isn't on the allowed list")
