@@ -82,8 +82,10 @@ UI_RULES = """- Other apps: prefer a file action, Koli's own tools (web_search, 
   firefox) just to search for facts, phone numbers, weather, prices or news—answer those with your own built-in web
   search or read_web(url) instead. Set "app" only when the request needs looking inside an app's own window (play a
   playlist in Spotify, a setting inside an app, read what an app shows): Koli then does it step by step while
-  looking at the app, so you write no ui steps. Bringing up a window, opening an address or writing to a window
-  needs no "app".
+  looking at the app, so you write no ui steps. That loop sees a picture of the window and uses the mouse too
+  (click a point, drag, draw on a canvas, play a game): never refuse for want of a picture or a mouse; set "app".
+  A request about what is on screen that names no app ("draw a house", "press the blue one") is for the app of the
+  front window: set "app" to it. Bringing up a window, opening an address or writing to a window needs no "app".
   "apps_open" in the context lists the apps open now. With "app" set, "script" holds only what comes first: empty
   when the app is open, open_app(...) when it isn't."""
 
