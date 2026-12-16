@@ -237,11 +237,14 @@ class AgentRunner:
     # rehearses again with that name. Returns the recorder, an outcome when
     # it ends here, or (question, answer) for the writer when you answered
     # something else.
-    def _rehearse(self, script: str, previous: Optional[tuple]):
+    # `sentence`: what you said, so your own words written and sent are told
+    # from the AI's (policy.own_words).
+    def _rehearse(self, script: str, previous: Optional[tuple], sentence: str = ''):
         aliases = {}
         while True:
             recorder = actions.Recorder(self.backend, command_exists=self.has_fixed,
-                                        previous=previous[1] if previous else (), aliases=aliases)
+                                        previous=previous[1] if previous else (), aliases=aliases,
+                                        sentence=sentence)
             error = None
             try:
                 sandbox.rehearse(script, recorder)
@@ -272,7 +275,7 @@ class AgentRunner:
     # `conversation`: the questions asked and your answers, for the history.
     def _run_script(self, script: str, sentence: str, summary: str, name: str, review: bool, saved: bool = False,
                     previous: Optional[tuple] = None, conversation: Optional[list] = None):
-        recorder = self._rehearse(script, previous)
+        recorder = self._rehearse(script, previous, sentence)
         if not isinstance(recorder, actions.Recorder):
             return recorder
         ops, said, notes = recorder.ops, recorder.said, recorder.notes

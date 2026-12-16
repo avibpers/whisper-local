@@ -22,8 +22,9 @@ class FakeBackend:
         self.home = home
         self.opened, self.started, self.recycled, self.bin_opened = [], [], [], 0
         self.window_list = []   # the open windows a test sets, as platform windows() gives them
+        self.desktop_position = (1, 1)   # (current, count) of the virtual desktops
         from koli.agent.world import World
-        self.world = World(lambda: self.window_list, lambda: (1, 1))
+        self.world = World(lambda: self.window_list, lambda: self.desktop_position)
         self.trash = home / '_trash'
         self.trash.mkdir(exist_ok=True)
 
@@ -71,6 +72,18 @@ class FakeBackend:
     def bring_front(self, hwnd):
         self.fronted = getattr(self, 'fronted', []) + [hwnd]
         return self.front_result
+
+    # Desktops moved to and Enters pressed, with what each answers.
+    switch_result = True
+    enter_result = True
+
+    def switch_desktop(self, number):
+        self.switched = getattr(self, 'switched', []) + [number]
+        return self.switch_result
+
+    def press_enter(self):
+        self.entered = getattr(self, 'entered', 0) + 1
+        return self.enter_result
 
     # An app's window handles, most recently used first: none known here.
     def window_order(self, exe):
@@ -248,10 +261,21 @@ class AgentTestCase(unittest.TestCase):
         os.utime(path, (when, when))
         return path
 
-    def rehearse(self, script, commands=()):
+    def rehearse(self, script, commands=(), sentence=''):
         from koli.agent import actions, sandbox
-        recorder = actions.Recorder(self.backend, command_exists=lambda p: p in commands)
+        recorder = actions.Recorder(self.backend, command_exists=lambda p: p in commands, sentence=sentence)
         return sandbox.rehearse(script, recorder)
+
+    # Open windows for window(): Soul's own program, two Chrome windows
+    # titled alike, and a Notepad whose title only mentions plans.
+    SOUL = {'hwnd': 501, 'exe': 'soul.exe', 'title': 'Soul', 'desktop': 1, 'minimized': False, 'front': False}
+
+    def open_windows(self):
+        studio = lambda hwnd, page: {'hwnd': hwnd, 'exe': 'chrome.exe', 'title': f"Dave's Studio - {page}",
+                                     'desktop': 1, 'minimized': False, 'front': False}
+        self.backend.window_list = [dict(self.SOUL), studio(601, 'Inbox'), studio(602, 'Review'),
+                                    {'hwnd': 701, 'exe': 'notepad.exe', 'title': 'Notes about plans - Notepad',
+                                     'desktop': 2, 'minimized': False, 'front': False}]
 
 
 # ── Actions in rehearsal ─────────────────────────────────────────────────────
@@ -361,6 +385,46 @@ class RehearsalTests(AgentTestCase):
         self.file(self.downloads, 'IMG_001.jpg')
         rec = self.rehearse("rename(find_files('downloads')[0], 'Holiday')")
         self.assertEqual(rec.ops[0]['name'], 'Holiday.jpg')
+
+    # ── A window you name, your words written there, Enter ──
+
+    def test_window_then_write_and_send_is_free(self):
+        from koli.agent import policy
+        self.open_windows()
+        rec = self.rehearse('window("Soul")\nwrite("continue with the plan")\nsend()',
+                            sentence='go to Soul and tell it continue with the plan')
+        self.assertEqual([op['op'] for op in rec.ops], ['window', 'paste', 'send'])
+        self.assertEqual({k: rec.ops[0][k] for k in ('name', 'hwnd', 'title', 'exe', 'score')},
+                         {'name': 'Soul', 'hwnd': 501, 'title': 'Soul', 'exe': 'soul.exe', 'score': 4})
+        self.assertEqual((rec.ops[1]['window'], rec.ops[1]['app'], rec.ops[1]['own_words']), (501, 'soul.exe', True))
+        self.assertEqual((rec.ops[2]['window'], rec.ops[2]['own_words']), (501, True))
+        self.assertEqual(policy.level(rec.ops, policy.Folders(str(self.home), [], None)), (policy.RUN, []))
+        self.assertEqual(getattr(self.backend, 'fronted', []), [], 'rehearsal brings nothing up')
+
+    def test_two_windows_same_title_is_an_error(self):
+        from koli.agent.actions import ActionError
+        self.open_windows()
+        with self.assertRaises(ActionError) as caught:
+            self.rehearse('window("Dave\'s Studio")')
+        self.assertIn('2 windows', str(caught.exception))
+        with self.assertRaises(ActionError):
+            self.rehearse('window("Photoshop")')
+
+    def test_desktop_by_number_next_and_previous(self):
+        from koli.agent.actions import ActionError
+        self.backend.desktop_position = (2, 3)
+        rec = self.rehearse('desktop("next")\ndesktop("previous")\ndesktop(1)')
+        self.assertEqual([op['number'] for op in rec.ops], [3, 2, 1])
+        for script in ('desktop(4)', 'desktop(0)', 'desktop("next")\ndesktop("next")', 'desktop(True)',
+                       'desktop("sideways")'):
+            with self.assertRaises(ActionError, msg=script):
+                self.rehearse(script)
+
+    # The text written differs every run: kept out of the trace like paste()'s.
+    def test_write_is_traced_without_its_text(self):
+        self.open_windows()
+        rec = self.rehearse('window("Soul")\nwrite("continue with the plan")', sentence='tell Soul continue with the plan')
+        self.assertEqual(rec.trace[1], ('write', ('<text>',), ()))
 
 
 # ── The code check ───────────────────────────────────────────────────────────
@@ -517,6 +581,87 @@ class PolicyTests(AgentTestCase):
         self.assertEqual(run(risk='read', command='Remove-Item x'), policy.PASSWORD, 'the list wins over the rating')
         self.assertEqual(run(risk='setting', undo='Remove-Item x'), policy.PASSWORD, 'its undo is checked too')
 
+    # ── Sending your own words ──
+
+    def send_level(self, script, sentence):
+        from koli.agent import policy
+        self.open_windows()
+        return policy.level(self.rehearse(script, sentence=sentence).ops, self.folders())
+
+    def test_send_of_text_you_did_not_say_asks(self):
+        from koli.agent import policy
+        level, reasons = self.send_level('window("Soul")\nwrite("Please proceed with the roadmap")\nsend()',
+                                         'go to Soul and tell it continue with the plan')
+        self.assertEqual(level, policy.PASSWORD)
+        self.assertIn("didn't say", reasons[0])
+
+    def test_own_words_hebrew(self):
+        from koli.agent.policy import own_words
+        self.assertTrue(own_words('תמשיך עם התוכנית', 'לך לסול ותגיד לו: תמשיך עם התוכנית.'))
+        self.assertFalse(own_words('המשך', 'תגיד לו תמשיך'))
+        self.assertTrue(own_words('תמשיך עם התוכנית', 'תגיד לו תמשיך עם התוכנית ותשלח'))
+        self.assertFalse(own_words('תדחוף למיין', 'תגיד לו אל תדחוף למיין'))
+
+    # One unbroken run of what was said, not right after a "don't", and
+    # nothing after it but words that route it (and, send, the window's name).
+    def test_own_words_must_be_one_run(self):
+        from koli.agent.policy import own_words
+        self.assertFalse(own_words('push to main', "tell it don't push to main"))
+        self.assertFalse(own_words('tell it push to main', "tell it don't push to main"))
+        self.assertFalse(own_words('do push to main', "tell it don't push to main"))
+        self.assertFalse(own_words('push to main', 'tell it push to main is forbidden'))
+        self.assertFalse(own_words('push', 'tell it pushing is fine'))
+        self.assertFalse(own_words('', 'tell it nothing'))
+        self.assertTrue(own_words('continue with the plan', 'go to Soul and tell it continue with the plan'))
+        self.assertTrue(own_words('continue with the plan', 'tell Soul continue with the plan and send it'))
+        self.assertTrue(own_words('Continue with the plan.', 'tell it continue with the plan in soul', ('soul', 'in')))
+        self.assertFalse(own_words('continue with the plan', 'tell it continue with the plan in soul'))
+        # The first "push to main" follows a "don't"; the second is free.
+        self.assertTrue(own_words('push to main', "don't push to main, tell it push to main"))
+
+    def test_write_must_carry_the_whole_message(self):
+        from koli.agent import policy
+        level, reasons = self.send_level('window("Soul")\nwrite("push to main")\nsend()',
+                                         "go to Soul and tell it don't push to main")
+        self.assertEqual(level, policy.PASSWORD)
+        self.assertIn("didn't say", reasons[0])
+        from koli.agent.planner import WRITER_RULES
+        self.assertIn('after "tell it"', WRITER_RULES)
+
+    def test_send_alone_has_no_own_words(self):
+        from koli.agent import policy
+        self.open_windows()
+        rec = self.rehearse('send()', sentence='send it')
+        self.assertEqual(rec.ops, [{'op': 'send', 'window': 77, 'app': 'notepad.exe', 'own_words': False}])
+        self.assertEqual(policy.level(rec.ops, self.folders())[0], policy.PASSWORD)
+
+    # Only word-starts of a title matched: not sure enough to send freely.
+    def test_a_window_found_by_part_of_its_title_asks_before_sending(self):
+        from koli.agent import policy
+        level, reasons = self.send_level('window("plans")\nwrite("continue with the plan")\nsend()',
+                                         'go to plans and tell it continue with the plan')
+        self.assertEqual(level, policy.PASSWORD)
+        self.assertEqual(reasons, ['the window was found by part of its title'])
+
+    # Text written before your words would go out with the same Enter.
+    def test_other_text_written_before_your_words_makes_the_send_ask(self):
+        from koli.agent import policy
+        level, _ = self.send_level('window("Soul")\nwrite("and also delete the repo")\n'
+                                   'write("continue with the plan")\nsend()',
+                                   'go to Soul and tell it continue with the plan')
+        self.assertEqual(level, policy.PASSWORD)
+        # Each send is judged by what was written since the one before it.
+        level, _ = self.send_level('window("Soul")\nwrite("continue with the plan")\nsend()\n'
+                                   'write("continue with the plan")\nsend()',
+                                   'go to Soul and tell it continue with the plan')
+        self.assertEqual(level, policy.RUN)
+
+    def test_window_and_desktop_alone_add_nothing(self):
+        from koli.agent import policy
+        self.backend.desktop_position = (1, 2)
+        level = self.send_level('desktop(2)\nwindow("Soul")', 'go to Soul on desktop 2')
+        self.assertEqual(level, (policy.RUN, []))
+
 
 # ── The real run and undo ────────────────────────────────────────────────────
 
@@ -585,6 +730,75 @@ class ReplayTests(AgentTestCase):
         rec = self.rehearse("system('nope')")
         self.backend.outputs = {'nope': (False, 'nope is not recognized')}
         self.assertEqual(actions.replay(rec.ops, self.backend)[0]['detail'], 'nope is not recognized')
+
+    # ── A window, your words, Enter ──
+
+    SENTENCE = 'go to Soul and tell it continue with the plan'
+
+    def soul_plan(self):
+        self.open_windows()
+        return self.rehearse('window("Soul")\nwrite("continue with the plan")\nsend()', sentence=self.SENTENCE).ops
+
+    def test_window_write_and_send_run_in_order(self):
+        from koli.agent import actions
+        ops = self.soul_plan()
+        self.backend.window = {'exe': 'soul.exe', 'pid': 9, 'hwnd': 501}     # Soul is in front once brought up
+        results = actions.replay(ops, self.backend)
+        self.assertEqual([r['status'] for r in results], ['done', 'done', 'done'])
+        self.assertEqual((self.backend.fronted, self.backend.pasted, self.backend.entered),
+                         ([501], ['continue with the plan'], 1))
+        self.assertEqual(actions.describe(ops), ['Bring up “Soul”', 'Write “continue with the plan” in soul',
+                                                 'Press Enter in soul'])
+        self.assertEqual(actions.describe(ops, past=True), ['Brought up “Soul”', 'Wrote “continue with the plan” in soul',
+                                                            'Pressed Enter in soul'])
+
+    def test_write_skipped_when_window_left_the_front(self):
+        from koli.agent import actions
+        ops = self.soul_plan()
+        results = actions.replay(ops, self.backend)        # notepad (77) stays in front
+        self.assertEqual([r['status'] for r in results], ['done', 'skipped', 'skipped'])
+        self.assertEqual(results[1]['detail'], 'you moved to another window')
+        self.assertFalse(hasattr(self.backend, 'pasted'))
+        self.assertFalse(hasattr(self.backend, 'entered'), 'Enter is never pressed')
+
+    def test_window_refused_stops_the_rest(self):
+        from koli.agent import actions
+        ops = self.soul_plan()
+        self.backend.window = {'exe': 'soul.exe', 'pid': 9, 'hwnd': 501}
+        self.backend.front_result = False
+        results = actions.replay(ops, self.backend)
+        self.assertEqual([r['status'] for r in results], ['failed', 'skipped', 'skipped'])
+        self.assertEqual(results[0]['detail'], "Windows didn't let Koli bring “Soul” to the front")
+        self.assertEqual(results[2]['detail'], "the step before it didn't happen")
+        self.assertFalse(hasattr(self.backend, 'entered'))
+
+    # The paste went in, then the cursor moved to a password box: no Enter.
+    def test_send_skipped_in_a_password_field(self):
+        from koli.agent import actions
+        ops = self.soul_plan()
+        self.backend.window = {'exe': 'soul.exe', 'pid': 9, 'hwnd': 501}
+        backend = self.backend
+        original = backend.paste
+
+        def paste_then_password(text):
+            backend.password_field = True
+            return original(text)
+        backend.paste = paste_then_password
+        results = actions.replay(ops, backend)
+        self.assertEqual([r['status'] for r in results], ['done', 'done', 'skipped'])
+        self.assertEqual(results[2]['detail'], 'the cursor is in a password field')
+        self.assertFalse(hasattr(backend, 'entered'))
+
+    def test_desktop_switch_and_its_refusal(self):
+        from koli.agent import actions
+        self.backend.desktop_position = (1, 3)
+        ops = self.rehearse('desktop(3)\nsay("there")').ops
+        self.assertEqual(ops, [{'op': 'desktop', 'number': 3}])
+        self.assertEqual(actions.describe(ops), ['Go to desktop 3'])
+        self.assertEqual(actions.replay(ops, self.backend)[0]['status'], 'done')
+        self.assertEqual(self.backend.switched, [3])
+        self.backend.switch_result = False
+        self.assertEqual(actions.replay(ops + ops, self.backend)[1]['status'], 'skipped')
 
     def test_describe(self):
         from koli.agent import actions
@@ -763,6 +977,23 @@ class RunnerTests(AgentTestCase):
         runner.handle('move my downloads to pictures')
         self.assertEqual(self.events[-1]['speed'], 'plan')
         self.assertEqual(runner.speed, 'plan')
+
+    # The sentence reaches the rehearsal: your own words go to Soul with no
+    # password; the AI's own wording waits for it.
+    def test_your_words_to_a_named_window_run_without_the_password(self):
+        from koli.agent.runner import RAN
+        self.open_windows()
+        self.backend.window = {'exe': 'soul.exe', 'pid': 9, 'hwnd': 501}
+        approval = FakeApproval()
+        runner = self.runner('window("Soul")\nwrite("continue with the plan")\nsend()', approval=approval)
+        self.assertEqual(runner.handle('go to Soul and tell it continue with the plan'), RAN)
+        self.assertEqual((approval.asked, self.backend.pasted, self.backend.entered),
+                         (0, ['continue with the plan'], 1))
+        approval = FakeApproval()
+        runner = self.runner('window("Soul")\nwrite("Please proceed with the roadmap")\nsend()', approval=approval)
+        runner.handle('go to Soul and tell it continue with the plan')
+        self.assertGreater(approval.asked, 0)
+        self.assertEqual(self.backend.entered, 1, 'nothing more was sent without the password')
 
     def test_a_move_runs_with_undo_and_the_writer_never_sees_file_names(self):
         from koli.agent.runner import RAN

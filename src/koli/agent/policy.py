@@ -8,7 +8,8 @@
 # a setting it can put back, and nothing on the danger list (agent/system.py)
 # is in it; the reviewer's rating ('risk') is on the operation. A step in
 # another app (agent/desktop.py) is weighed the same way, with Koli's own
-# list of words that mean sending, paying or removing.
+# list of words that mean sending, paying or removing. An Enter after text
+# written into a window runs at once only when the text is your own words.
 
 import os
 import re
@@ -82,7 +83,9 @@ def level(ops: List[dict], folders: Folders, mismatch: str = '') -> tuple:
     if outside:
         reasons.append(f"works outside your folders ({outside[0]}{' and more' if len(outside) > 1 else ''})")
     for op in ops:
-        if op.get('op') == 'system':
+        if op.get('op') == 'send':
+            reasons.extend(send_reasons(op))
+        elif op.get('op') == 'system':
             reasons.extend(system_reasons(op))
         elif op.get('op') == 'ui':
             reasons.extend(ui_reasons(op))
@@ -91,6 +94,49 @@ def level(ops: List[dict], folders: Folders, mismatch: str = '') -> tuple:
     if mismatch:
         reasons.append(f"may not be what you asked: {mismatch}")
     return (PASSWORD if reasons else RUN), reasons
+
+
+# ── Sending your own words ───────────────────────────────────────────────────
+# Owner's decision (2026-12-16): writing the words you just said into the
+# window you named, and Enter, runs at once, as dictation with auto-send does.
+# Any other text that would go out with the Enter waits for your password.
+
+# A word right before your words that turns them around ("don't push to main").
+NEGATIONS = frozenset({'dont', 'not', 'never', 'no', 'לא', 'אל', 'אסור', 'בלי'})
+# Words that may follow your words in the sentence: they only route them.
+ROUTING_WORDS = frozenset({'and', 'send', 'it', 'then', 'press', 'enter', 'please', 'now',
+                           'ו', 'שלח', 'ושלח', 'תשלח', 'ותשלח', 'עכשיו', 'בבקשה'})
+# Why a send whose words were yours still asks: the window was a weak match.
+WEAK_WINDOW = 'the window was found by part of its title'
+
+
+# Whether `text` is exactly words you said in `sentence`: one unbroken run of
+# them, not right after a negation, followed by nothing but routing words or
+# the target window's name (`window_words`). Punctuation and case don't count.
+def own_words(text: str, sentence: str, window_words: Iterable[str] = ()) -> bool:
+    from ..utils import normalize_spoken
+    said = normalize_spoken(text).split()
+    heard = normalize_spoken(sentence).split()
+    if not said:
+        return False
+    may_follow = set(ROUTING_WORDS)
+    for name in window_words:
+        may_follow.update(normalize_spoken(str(name or '')).split())
+    for start in range(len(heard) - len(said) + 1):
+        if heard[start:start + len(said)] != said:
+            continue
+        if start > 0 and heard[start - 1] in NEGATIONS:
+            continue
+        if all(word in may_follow for word in heard[start + len(said):]):
+            return True
+    return False
+
+
+# Why one Enter needs your password ([] when it sends only your own words).
+def send_reasons(op: dict) -> List[str]:
+    if op.get('own_words'):
+        return []
+    return [op.get('ask_reason') or "sends text you didn't say yourself"]
 
 
 # Why one Google Drive step needs your password ([] when it may just run).

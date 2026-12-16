@@ -46,6 +46,15 @@ class _FakeBackend(actions.Backend):
         self.fronted = getattr(self, 'fronted', []) + [hwnd]
         return self.front_result
 
+    # Desktops moved to and Enters pressed, never for real.
+    def switch_desktop(self, number: int) -> bool:
+        self.switched = getattr(self, 'switched', []) + [number]
+        return True
+
+    def press_enter(self) -> bool:
+        self.entered = getattr(self, 'entered', 0) + 1
+        return True
+
     # No real windows here: no order to put them in.
     def window_order(self, exe: str):
         return []
