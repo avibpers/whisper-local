@@ -532,30 +532,15 @@ class SystemTray:
             return
         os.kill(os.getpid(), signal.SIGINT)
 
-    # Relaunch, then quit this instance — the new one's single-instance guard
-    # takes over the lock. The command comes from utils.build_relaunch_command,
-    # the same builder autostart uses, so the two can't disagree.
-    #
-    # This used to be [sys.executable] + sys.argv, which broke every pip install
-    # on Windows (issue #3): argv[0] is the console-script path, and pip ships
-    # only a compiled koli.exe stub there — no plain script for
-    # python.exe to open. Extra CLI args are carried over so a restart keeps
-    # flags like --test.
+    # Restart: a new copy that waits for this one to close (utils.py), then
+    # this one quits. A failed relaunch must not leave you with no app at all.
     def _restart_application_from_tray(self, icon=None, item=None):
-        import subprocess
-        import sys
-        from .utils import build_relaunch_command
-        try:
-            command = build_relaunch_command() + sys.argv[1:]
-            self.logger.info(f"Restarting via: {command}")
-            subprocess.Popen(command)
-        except Exception as e:
-            # Only quit if the relaunch actually spawned — a failed restart
-            # must not leave the user with no app at all.
-            self.logger.error(f"Restart failed to relaunch: {e}")
+        from .utils import relaunch_after_exit
+        self.logger.info("Restarting Koli")
+        if not relaunch_after_exit():
             self.notify("Restart failed — please relaunch manually.")
             return
-        os.kill(os.getpid(), signal.SIGINT)
+        self._quit_application_from_tray()
 
     def _run_doctor_in_window(self, icon=None, item=None):
         if self.on_open:

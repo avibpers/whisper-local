@@ -201,6 +201,44 @@ def build_relaunch_command(windowless: bool = False) -> list:
     return [runner, "-m", "koli.main"]
 
 
+# ── Restart ──
+# A restart starts a new copy that first waits for this one to close (it
+# saves its settings on the way out), then starts as usual. Starting it with
+# --replace instead would kill this copy mid-shutdown; starting it plainly
+# would only open this copy's window and leave, so nothing runs afterwards.
+RESTART_AFTER_PID = 'KOLI_RESTART_AFTER_PID'
+RESTART_WAIT_S = 20
+
+
+# Start the new copy; True when it started. The caller then quits this one.
+def relaunch_after_exit() -> bool:
+    command = build_relaunch_command() + sys.argv[1:]
+    env = {**os.environ, RESTART_AFTER_PID: str(os.getpid())}
+    # A console of its own: the one this copy runs in closes with it.
+    flags = subprocess.CREATE_NEW_CONSOLE if sys.platform == 'win32' else 0
+    try:
+        subprocess.Popen(command, env=env, creationflags=flags)
+        return True
+    except Exception as e:
+        print(f"   ✗ Restart failed: {e}")
+        return False
+
+
+# In the new copy of a restart: wait until the old one has closed.
+def wait_for_restarted_copy() -> None:
+    pid = os.environ.pop(RESTART_AFTER_PID, '')
+    if not pid.isdigit():
+        return
+    try:
+        import psutil
+        psutil.Process(int(pid)).wait(timeout=RESTART_WAIT_S)
+    except ImportError:
+        import time
+        time.sleep(3)
+    except Exception:
+        pass   # already gone, or still closing after the wait: the lock takes over
+
+
 def restart_or_exit(message_restart, message_exit):
     pyapp_exe = os.environ.get('PYAPP', '')
     if os.path.isfile(pyapp_exe):

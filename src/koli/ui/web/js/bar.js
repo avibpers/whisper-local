@@ -327,6 +327,7 @@ function Menu() {
     <${PositionPicker} value=${pos} onPick=${(p) => set('overlay.position', p)} />
     <${RestLook} overlay=${settings.overlay} set=${set} />
     <div class="sep"></div>
+    <button type="button" class="mi" onClick=${() => call('app_restart')}><${Badge} tone="quiet" icon="refresh" />Restart Koli</button>
     <button type="button" class="mi" onClick=${() => call('app_quit')}><${Badge} tone="quiet" icon="x" />Quit Koli</button>
   </div>`;
 }
