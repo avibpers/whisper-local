@@ -847,6 +847,14 @@ class PolicyTests(AgentTestCase):
         ]
         for op, expected in table:
             self.assertIs(policy.harmless(op), expected, op)
+        # Labels that remove, leave or cut off something are never a harmless click.
+        for label in ('Unsubscribe', 'Archive all', 'Mark all as read', 'Leave group', 'Leave', 'Exit group', 'Block',
+                      'Report', 'Clear all', 'Empty', 'Discard', 'Reset', 'Sign out', 'Log out', 'Uninstall',
+                      'Disconnect', 'Revoke', 'בטל מינוי', 'עזוב קבוצה', 'צא מהקבוצה', 'חסום', 'דווח', 'נקה הכל',
+                      'רוקן', 'מחק הכל', 'התנתק', 'הסר התקנה', 'אפס', 'ארכב הכל'):
+            self.assertFalse(policy.harmless(ui('click', label)), label)
+        for label in ('Play', 'Open', 'Next', 'מצא', 'הבא'):
+            self.assertTrue(policy.harmless(ui('click', label)), label)
 
     # A plan's fingerprint: what each step acts on, never the text it writes.
     def test_fingerprint(self):

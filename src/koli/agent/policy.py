@@ -473,6 +473,16 @@ def changes_anything(ops: List[dict]) -> bool:
 HARMLESS_UI = {'click', 'focus', 'hover', 'scroll', 'scroll_to', 'expand', 'collapse', 'wait', 'window_focus',
                'window_minimize', 'window_maximize', 'window_restore', 'window_move', 'window_resize'}
 
+# Labels that remove, leave or cut something off but aren't on the danger list
+# above (which asks for the password, also in the step-by-step loop): a
+# control named so is never a harmless click, so the reviewer rates it.
+# Those already on the list ("Block", "Reset", "Sign out", "חסום"...) are
+# caught by ui_dangers.
+NOT_HARMLESS_LABELS = [re.compile(p, re.IGNORECASE) for p in (
+    r'\b(unsubscribe|archive|mark all as read|leave|exit group|disconnect|revoke)\b',
+    _hebrew('בטל מינוי', 'ביטול מינוי', 'עזוב', 'צא מהקבוצה', 'יציאה מהקבוצה', 'ארכב', 'ארכוב'),
+)]
+
 
 # Whether one operation needs no reviewer: an address opened, an app started,
 # a window brought up (not a command line), a desktop, your own words written
@@ -493,7 +503,8 @@ def harmless(op: dict) -> bool:
     if kind == 'ui':
         words = f"{op.get('name', '')} {op.get('option', '')} {op.get('to_name', '')} {op.get('under', '')}"
         return (op.get('seen') is True and bool(str(op.get('name') or '').strip())
-                and op.get('action') in HARMLESS_UI and not ui_dangers(words))
+                and op.get('action') in HARMLESS_UI and not ui_dangers(words)
+                and not any(label.search(words) for label in NOT_HARMLESS_LABELS))
     return False
 
 
