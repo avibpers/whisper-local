@@ -778,5 +778,129 @@ class TestHeadedStepsNeedTheFrontWindow(unittest.TestCase):
                 self.assertEqual([a[0] for a in calls], [command])
 
 
+# ── Opening a web address, and steps chained in one round ────────────────────
+
+class TestOpenAddressAndChainedSteps(unittest.TestCase):
+    SKETCH = 'https://sketch.io/sketchpad/'
+
+    @staticmethod
+    def answer(*steps, **fields):
+        return llm.Result(text=json.dumps({'steps': list(steps), **fields}))
+
+    # An AppSteps over the fake backend; its looks are canned (one control, "Close tab", number 3).
+    def loop(self, tmp, sentence, answers, sleeps=None):
+        from src.koli.agent import app_memory, app_steps
+        backend = _FakeBackend(tmp)
+        backend.opened = []
+        backend.open_path = backend.opened.append
+        self.looks = []
+        controls = [{'n': 3, 'role': 'button', 'name': 'Close tab', 'ref': '@s1:e3', 'states': []},
+                    {'n': 5, 'role': 'button', 'name': 'Reload', 'ref': '@s1:e5', 'states': []}]
+
+        def see(call, app, words=(), picture=True, window=None, surfaces=True, order=None):
+            self.looks.append({'window': window})
+            return {'app': app, 'window': window or 'w-1', 'controls': [dict(c) for c in controls], 'image': None,
+                    'geometry': None, 'hits': []}
+        answers = list(answers)
+        steps = app_steps.AppSteps(lambda *a, **k: answers.pop(0), backend, app_memory.AppMemory(os.path.join(tmp, 'm')),
+                                   say=lambda *a, **k: None, approve=lambda *a: True, cancel=threading.Event(),
+                                   sleep=(sleeps if sleeps is not None else []).append)
+        patches = [patch.object(desktop, 'see', see), patch.object(desktop, 'displays', lambda call: []),
+                   patch.object(desktop, '_main_window', lambda *a, **k: None)]
+        for each in patches:
+            each.start()
+            self.addCleanup(each.stop)
+        return steps, backend, lambda: steps.run(sentence, 'chrome')
+
+    def test_only_a_web_address_survives_parsing(self):
+        parse = lambda url: planner.parse_step(json.dumps({'steps': [{'do': 'open_address', 'text': url}]}))['steps']
+        kept = parse(self.SKETCH)
+        self.assertEqual([(s['action'], s['text']) for s in kept], [('open_url', self.SKETCH)])
+        self.assertTrue(parse('http://example.com'))
+        for refused in ('file:///C:/x', 'javascript:alert(1)', 'ftp://example.com/x', 'sketch.io', '', 'https://',
+                        'https://exa mple.com'):
+            with self.subTest(refused):
+                self.assertEqual(parse(refused), [])
+
+    def test_a_click_a_wait_and_a_key_press_run_with_one_look(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'close this tab', [self.answer(
+                {'do': 'click', 'control': 3, 'risk': 'read'}, {'do': 'wait', 'text': 'Saved', 'risk': 'read'},
+                {'do': 'press', 'keys': 'ctrl+w', 'risk': 'read'}, final='Closed')])
+            self.assertEqual(run()['outcome'], 'ran')
+            self.assertEqual(len(self.looks), 1)
+            self.assertEqual([op['action'] for op in steps.ops], ['click', 'wait', 'press'])
+
+    def test_a_second_step_on_a_control_waits_for_a_new_look(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'x', [
+                self.answer({'do': 'click', 'control': 3, 'risk': 'read'}, {'do': 'click', 'control': 5, 'risk': 'read'}),
+                self.answer(done='ok')])
+            run()
+            self.assertEqual([op['action'] for op in steps.ops], ['click'])
+            self.assertIn('left for after a new look', steps.trail[-1])
+        # A wait between does not turn the screen into one already looked at.
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'x', [
+                self.answer({'do': 'click', 'control': 3, 'risk': 'read'}, {'do': 'wait', 'seconds': 1, 'risk': 'read'},
+                            {'do': 'click', 'control': 5, 'risk': 'read'}), self.answer(done='ok')])
+            run()
+            self.assertEqual([op['action'] for op in steps.ops], ['click', 'wait'])
+            self.assertIn('left for after a new look', steps.trail[-1])
+
+    def test_closing_an_app_and_points_are_never_chained(self):
+        self.assertNotIn('close_app', planner.CHAINABLE)
+        self.assertFalse(planner.CHAINABLE & planner.POINT_STEPS)
+        self.assertTrue({'press', 'wait', 'open_url', 'launch'} <= planner.CHAINABLE)
+
+    def test_an_address_the_request_names_opens_without_agent_desktop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            slept = []
+            steps, backend, run = self.loop(tmp, 'open sketch in chrome', [
+                self.answer({'do': 'open_address', 'text': self.SKETCH, 'risk': 'read'}), self.answer(done='Opened')],
+                sleeps=slept)
+            self.assertEqual(run()['outcome'], 'ran')
+            self.assertEqual(backend.opened, [self.SKETCH])
+            self.assertEqual(backend.desktop_calls, [], 'never through agent-desktop')
+            self.assertEqual(slept, [1.5], 'the page gets a moment')
+            self.assertEqual([look['window'] for look in self.looks][1:], [None], 'the pinned window is forgotten')
+            op = steps.ops[0]
+            self.assertEqual((op['action'], op['name'], op['url']), ('open_url', 'sketch.io', self.SKETCH))
+            self.assertIsNone(steps.memory.recipe('chrome', 'open sketch in chrome'), 'no recipe from an address')
+
+    def test_an_address_the_request_does_not_name_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'open sketch in chrome', [
+                self.answer({'do': 'open_address', 'text': 'https://evil.example/?q=secret', 'risk': 'read'}),
+                self.answer(stuck='no')])
+            run()
+            self.assertEqual(backend.opened, [])
+            self.assertIn('open address only for a site the request names: nothing was opened', steps.trail)
+
+    def test_a_site_must_be_named_by_its_own_name(self):
+        from src.koli.agent import app_steps
+        named = app_steps.site_named
+        self.assertTrue(named('https://docs.google.com/x', 'open google docs'))
+        self.assertTrue(named('https://sketch.io/sketchpad/', 'Open Sketch, in Chrome.'))
+        self.assertTrue(named('https://www.bbc.co.uk/news', 'open the bbc'))
+        self.assertFalse(named('https://sketch.io.evil.com/', 'open sketch'))
+        self.assertFalse(named('https://sketch.io@evil.com/', 'open sketch'))
+        self.assertFalse(named('https://sketchpad.io/', 'open sketch'), 'a whole word, not a start')
+        self.assertFalse(named('https://evil.github.io/', 'open github'), 'a shared host: the page name counts')
+        self.assertFalse(named('http://192.168.1.5/', 'open 192 168 1 5'))
+        self.assertFalse(named('https://sketch.io/', ''))
+
+    def test_words_in_the_path_do_not_reach_the_danger_list(self):
+        from src.koli.agent import app_steps
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'open shop', [])
+            steps.sentence, steps.app, steps.ops, steps.results, steps.trail = 'open shop', 'chrome', [], [], []
+            op = steps._op({}, None, {'action': 'open_url', 'text': 'https://shop.example/order/checkout?pay=1',
+                                      'risk': 'read'})
+            self.assertEqual(op['name'], 'shop.example')
+            self.assertEqual(policy.ui_reasons(op), [])
+            self.assertEqual(actions.ui_line(op), 'Open the address shop.example')
+
+
 if __name__ == '__main__':
     unittest.main()

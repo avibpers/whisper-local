@@ -1331,6 +1331,8 @@ def ui_line(op: dict) -> str:
         return f"Copy {_chars(op.get('text', ''))}"
     if action == 'launch':
         return f"Open {name}"
+    if action == 'open_url':
+        return f"Open the address {name}"      # the host alone: a path may hold words the danger list reads
     if action == 'hover':
         return f"Hover over “{name}” in {app}"
     if action == 'clear':

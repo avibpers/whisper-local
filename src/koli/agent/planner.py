@@ -14,6 +14,7 @@
 import datetime
 import json
 import re
+import urllib.parse
 from typing import Optional
 
 from .. import llm
@@ -88,7 +89,10 @@ Rules:
 - Use controls from this round's list by number. A control that isn't listed may appear after a step (a page opens,
   a menu drops down); one marked "(in the menu)" or "(in the popover)" is in what is open on top now.
 - Give one step, or a few when they all belong to this same screen (fill two fields, then press a button). After a
-  click Koli looks again before going on, so steps after a click that changes the screen are dropped.
+  click Koli looks again before going on, so steps that need a control number or a point after a click that changes
+  the screen are dropped. Steps that need no control number ("press", "wait", "open_address", window steps) may
+  follow a click in the same round: put a "wait" for a text between them when the screen must change first.
+- A web address is opened with "open_address", never by typing it into the address bar.
 - Take the direct way: the link or tile with the name the person said, then its own play or open button. A button
   that switches is named for what pressing it does now: while music plays the player's button is "Pause".
 {reach_rule}
@@ -105,7 +109,8 @@ Rules:
   or "text": until that text shows in the app), "read_clipboard" (what was copied comes back in the next round),
   "copy_text" ("text" onto the clipboard), window controls ("minimize", "maximize", "restore", "focus_window",
   "move_window" with "x" and "y", "resize_window" with "width" and "height", in screen pixels; "screens" in the
-  context says where each screen is), "open_app" ("text": an app's name, to start it), "open_surface" ("option":
+  context says where each screen is), "open_app" ("text": an app's name, to start it), "open_address" ("text": a web
+  address starting with https:// or http://, opened in the browser; only for a site the request names), "open_surface" ("option":
   start-menu|taskbar|action-center|notification-center|quick-settings|system-tray), "read_notifications" (they come
   back in the next round, numbered), "dismiss_notification" ("index", or none for all), "notification_action"
   ("index" and "option": the button's label).{point_words}
@@ -162,7 +167,7 @@ STEP_ACTIONS = {
     'maximize': 'window_maximize', 'restore': 'window_restore',
     'move_window': 'window_move', 'resize_window': 'window_resize',
     'click_at': 'mouse_click', 'move_mouse': 'mouse_move', 'wheel': 'mouse_wheel', 'draw': 'draw',
-    'open_app': 'launch', 'open_surface': 'open_surface', 'read_notifications': 'notifications',
+    'open_app': 'launch', 'open_address': 'open_url', 'open_surface': 'open_surface', 'read_notifications': 'notifications',
     'dismiss_notification': 'dismiss_notification', 'notification_action': 'notification_action',
 }
 SURFACES = ('start-menu', 'taskbar', 'action-center', 'notification-center', 'quick-settings', 'system-tray')
@@ -172,11 +177,17 @@ POINT_STEPS = {'mouse_click', 'mouse_move', 'mouse_wheel', 'drag_points', 'draw'
 # Step actions that don't require a control number.
 NO_CONTROL_ACTIONS = {'close_app', 'press', 'window_focus', 'window_minimize', 'window_maximize', 'window_restore',
                       'window_move', 'window_resize', 'wait', 'clipboard_get', 'clipboard_set', 'launch',
-                      'open_surface', 'notifications', 'dismiss_notification', 'notification_action'} | POINT_STEPS
+                      'open_surface', 'notifications', 'dismiss_notification', 'notification_action',
+                      'open_url'} | POINT_STEPS
 # After these the screen may have changed: the round's later steps wait for a new look.
 LOOK_AGAIN = {'click', 'double_click', 'triple_click', 'right_click', 'press', 'close_app', 'drag',
               'mouse_click', 'drag_points', 'draw'}
+# What may follow a step that changes the screen in the same round, with no new
+# look: steps that need no control number or point of what was seen (closing an
+# app is left out: it ends what the round was looking at).
+CHAINABLE = NO_CONTROL_ACTIONS - POINT_STEPS - {'close_app'}
 MAX_STEPS_A_ROUND = 4
+OPEN_ADDRESS_LIMIT = 2000     # characters of an address the AI may ask to open
 MAX_STROKES = 40              # strokes in one "draw"
 MAX_STROKE_POINTS = 120       # points in one stroke
 
@@ -419,6 +430,20 @@ def _point(value) -> list:
     return [float(value[0]), float(value[1])]
 
 
+# The address's own parts when `text` is a plain web address (http or https
+# with a host, no spaces or control characters), else None: file:, javascript:
+# and the like are never opened.
+def web_address(text: str):
+    if not text or len(text) > OPEN_ADDRESS_LIMIT or re.search(r'[\s\x00-\x1f\x7f]', text):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(text)
+        host = parts.hostname
+    except ValueError:
+        return None
+    return parts if parts.scheme in ('http', 'https') and host else None
+
+
 # One step's fields, read for its action; None when a field it needs is
 # missing (a control number for a step on a control, a point for one at a point).
 def _step_fields(action: str, item: dict) -> Optional[dict]:
@@ -457,6 +482,10 @@ def _step_fields(action: str, item: dict) -> Optional[dict]:
         step['seconds'] = float(item.get('seconds') or 2)
     elif action == 'launch' and not step['text'].strip():
         return None
+    elif action == 'open_url':
+        step['text'] = step['text'].strip()
+        if not web_address(step['text']):
+            return None
     elif action == 'open_surface':
         step['option'] = step['option'] if step['option'] in SURFACES else 'start-menu'
     elif action in ('dismiss_notification', 'notification_action'):
