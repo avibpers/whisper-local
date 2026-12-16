@@ -119,6 +119,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
   chat's language when unsure" turns it off (`docs/design/chat-language.md`).
 
 ### Fixed
+- **Online transcription keeps to the languages you speak.** With Hebrew and English set,
+  Gemini wrote a one-word clip in Hindi. An online answer in a language outside
+  "Languages I speak" is now asked again in your chat's language (or your first one), and
+  if it still isn't yours nothing is written.
 - **An AI action that moves or resizes a window works.** It sent agent-desktop the wrong
   arguments and failed.
 - **The meeting panel's collapse arrow works with the mouse again.** The click that

@@ -773,6 +773,13 @@ class WhisperEngine:
             print(f"   ✓ Transcribed: '{text}'")
         self.logger.info(f"Online second model {spec} ({lang}) in {elapsed:.2f}s, {seconds:.1f}s audio, "
                          f"cost {cost if cost is not None else 'unknown'}")
+        # Written in a language you don't speak: the local main model, which
+        # picks only from your languages, writes it instead.
+        from .online_stt.audio import outside_languages
+        why = outside_languages(text, info.get('language') or '', getattr(self, 'allowed_languages', None) or [])
+        if why:
+            self.logger.info(f"Online second model's answer isn't in your languages ({why}); local [{self.model_key}] writes it")
+            return False, None
         if pieces is not None:
             pieces.extend(info['segments'])
         confidence = detected_probability if detected_probability is not None else 1.0

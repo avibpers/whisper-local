@@ -230,6 +230,18 @@ class FakeLocal:
         return 'local text'
 
 
+class OutsideLanguagesTests(unittest.TestCase):
+    def test_scripts_and_reported_language(self):
+        from koli.online_stt.audio import outside_languages as out
+        self.assertIn('Devanagari', out('हो रहा है।', '', ['he', 'en']))
+        self.assertIn('Cyrillic', out('ура', '', ['he', 'en']))
+        self.assertEqual(out('ура', '', ['uk', 'en']), '')
+        self.assertEqual(out('שלום Claude, 5µs ™', 'iw', ['he', 'en']), '')
+        self.assertEqual(out('Hebrew', 'hebrew', ['he', 'en']), '')
+        self.assertIn('es', out('Hola', 'es', ['he', 'en']))
+        self.assertEqual(out('anything ура', 'ru', []), '')
+
+
 class EngineTests(_Isolated):
     def setUp(self):
         super().setUp()
@@ -271,6 +283,63 @@ class EngineTests(_Isolated):
         from koli.online_stt import record_local
         record_local('dictation', self.engine.last_info)
         self.assertEqual(ledger.session()['by_feature']['dictation']['local/large-v3']['calls'], 1)
+
+    # A fake provider answering `answers` in turn: (text, language heard).
+    def _answers(self, *answers):
+        told = []
+
+        def fake(key, model, wav, language='', prompt='', timeout=0, speaks=()):
+            told.append(language)
+            text, heard = answers[len(told) - 1]
+            return text, {'language': heard, 'segments': [], 'audio_tokens': 0, 'tokens_in': 0,
+                          'tokens_out': 0, 'billed_seconds': 1.0}
+        return fake, told
+
+    def _run(self, fake, **kw):
+        with mock.patch.dict('koli.online_stt.engine.TRANSPORTS', {'openai': fake}), \
+                mock.patch('koli.llm.providers.OpenAI.key', lambda self: 'sk'):
+            return self.engine.transcribe_audio(self.audio, **kw)
+
+    def test_another_language_is_asked_again_in_yours(self):
+        self.local.allowed_languages = ['he', 'en']
+        fake, told = self._answers(('हो रहा है।', ''), ('הורה', ''))
+        self.assertEqual(self._run(fake), 'הורה')
+        self.assertEqual(told, ['', 'he'])
+        self.assertEqual(self.engine.last_info['language'], 'he')
+        # Both calls are paid, so both are counted.
+        self.assertEqual(ledger.session()['by_feature']['dictation']['openai/whisper-1']['calls'], 2)
+
+    def test_asked_again_in_the_chats_language(self):
+        self.local.allowed_languages = ['he', 'en']
+        fake, told = self._answers(('ура', ''), ('Hurrah', 'en'))
+        self.assertEqual(self._run(fake, chat_language='en'), 'Hurrah')
+        self.assertEqual(told, ['', 'en'])
+
+    def test_still_another_language_writes_nothing(self):
+        self.local.allowed_languages = ['he', 'en']
+        fake, _ = self._answers(('हो रहा है।', ''), ('हो रहा है।', ''))
+        self.assertIsNone(self._run(fake))
+        self.assertEqual(self.local.calls, [])
+
+    def test_your_languages_pass(self):
+        self.local.allowed_languages = ['he', 'en']
+        fake, told = self._answers(('בחודש הבא תוכלי להשתמש ב-Xfield ￼ 3', 'he'))
+        self.assertEqual(self._run(fake), 'בחודש הבא תוכלי להשתמש ב-Xfield ￼ 3')
+        self.assertEqual(told, [''])
+
+    def test_a_language_heard_outside_yours_is_asked_again(self):
+        self.local.allowed_languages = ['he', 'en']
+        fake, told = self._answers(('Hola amigo', 'es'), ('Hello amigo', 'en'))
+        self.assertEqual(self._run(fake), 'Hello amigo')
+        self.assertEqual(told, ['', 'he'])
+
+    def test_no_languages_set_or_a_forced_one_takes_anything(self):
+        fake, _ = self._answers(('हो रहा है।', 'hi'))
+        self.assertEqual(self._run(fake), 'हो रहा है।')
+        self.local.allowed_languages = ['he', 'en']
+        fake, told = self._answers(('Привет', 'ru'))
+        self.assertEqual(self._run(fake, language='ru'), 'Привет')
+        self.assertEqual(told, ['ru'])
 
     def test_quick_checks_stay_local(self):
         with mock.patch.dict('koli.online_stt.engine.TRANSPORTS', {'openai': None}):
