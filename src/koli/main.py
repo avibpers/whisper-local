@@ -523,11 +523,20 @@ def setup_learning(state_manager: StateManager, config_manager: ConfigManager, l
         recorder = ClipRecorder(config_manager, state_manager.app_rules)
         recorder.start()
         state_manager.clip_recorder = recorder
+        # Phase 3 auto-learner: mines trusted clips, gates on holdout, watches 7-day trials.
+        from . import learned_vocabulary
+        from .learning.auto_learn import AutoLearner
+        recorder.auto_learn = AutoLearner(
+            recorder,
+            vocab_provider=learned_vocabulary.get,
+            on_vocab_changed=state_manager._wire_learned_vocabulary,
+        )
         # Hears the kept clips again while nobody is using the PC.
         from .learning.night import NightModel
         from .learning.night_pass import NightPass
         recorder.night_pass = NightPass(recorder, NightModel(lambda: state_manager.whisper_engine),
-                                        is_busy=state_manager.night_pass_must_wait)
+                                        is_busy=state_manager.night_pass_must_wait,
+                                        on_finished=recorder.auto_learn.maybe_run)
         recorder.night_pass.start()
         return recorder
     except Exception as e:

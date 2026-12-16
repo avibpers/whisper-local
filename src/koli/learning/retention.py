@@ -13,12 +13,16 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CAP_GB = 2.0
 DROPPED_DAYS = 14          # clips dropped as noise: long enough to tune the filters on
+DISTILLED_DAYS = 7         # train clips already learned from: keep audio a week, then free space
 MAX_RECORDS = 10000        # records without audio beyond this go too, oldest first
 
-# Eviction rank, lowest goes first. A later phase adds "learned from" (first).
+# Eviction rank, lowest goes first. Already-distilled train clips go first,
+# held-back test clips last.
 def eviction_rank(record: dict) -> int:
     if record.get('split') == 'holdout':
         return 3            # every score is measured on these: last
+    if record.get('distilled_at'):
+        return 0            # already learned from: audio goes first when over cap
     if str(record.get('outcome', '')).startswith('dropped'):
         return 2            # the only way to measure dropped real speech
     if (record.get('night') or {}).get('verdict') in ('differs', 'disagree'):

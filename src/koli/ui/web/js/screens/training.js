@@ -85,12 +85,77 @@ function Night({ n }) {
   return html`<section class="card pad stack" aria-labelledby="h-learn-night">
     <span class="card-title" id="h-learn-night">At night</span>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px">
-      ${[[n.heard.toLocaleString(), `heard, ${n.left.toLocaleString()} left`], [c.same, 'Koli had it right'], [c.differs, 'two models agree on other words'],
+      ${[[n.heard.toLocaleString(), `heard, ${n.left.toLocaleString()} left`],
+        ...(c.cloud_trusted ? [[c.cloud_trusted.toLocaleString(), 'trusted from Cloud AI']] : []),
+        [c.same, 'Koli had it right'], [c.differs, 'two models agree on other words'],
         [c.disagree, 'models disagree: skipped'], [c.speech, 'real speech Koli dropped'], [c.wrong_language, 'in the wrong language']]
         .map(([v, l]) => html`<div><div class="stat">${v}</div><div class="small muted">${l}</div></div>`)}
     </div>
-    <p class="small muted" style="margin:0">${line} Nothing is learned from this yet, and your dictation doesn't change.
+    <p class="small muted" style="margin:0">${line} Cloud AI dictations are trusted directly without re-listening.
       ${n.last_run ? ` Last run: ${fmtTime(n.last_run)}.` : ''}</p>
+  </section>`;
+}
+
+// ── Phase 3: Auto-learn ─────────────────────────────────────────────────────
+// Mines trusted clips, gates on the 30% holdout set, applies winners for a
+// 7-day trial, and rolls them back automatically if your fix rate rises.
+
+function AutoLearn({ al, onChanged }) {
+  const [busy, setBusy] = useState(false);
+  const runNow = async () => {
+    setBusy(true);
+    try {
+      const res = await call('learning_run_auto_learn');
+      if (res.skipped) toast(res.reason === 'trial_active' ? 'A 7-day trial is already running' : 'Auto-learn skipped');
+      else if (res.applied) toast(`Started a 7-day trial with ${res.applied} new item${res.applied === 1 ? '' : 's'}`);
+      else toast(`Checked ${res.candidates} candidate${res.candidates === 1 ? '' : 's'} — none passed the holdout gate`);
+      onChanged();
+    } catch (e) { toast(e.message, { kind: 'err' }); }
+    finally { setBusy(false); }
+  };
+  const undo = async (id) => {
+    if (!(await confirmModal({ title: 'Undo this learned batch?',
+      body: 'Every word or correction added in this trial will be removed and will not be re-added.', confirm: 'Undo', danger: true }))) return;
+    try {
+      await call('learning_rollback_trial', id);
+      toast('Trial undone');
+      onChanged();
+    } catch (e) { toast(e.message, { kind: 'err' }); }
+  };
+  const active = al.active_trial;
+  const warnedMics = (al.mics || []).filter((m) => m.warn);
+  return html`<section class="card pad stack" aria-labelledby="h-learn-auto">
+    <div class="row-flex" style="justify-content:space-between;align-items:center">
+      <div><span class="card-title" id="h-learn-auto">Auto-learn</span>
+        <p class="small muted" style="margin:2px 0 0">New words and fixes must pass your 30% holdout set and a 7-day trial.</p></div>
+      <button type="button" class="btn sm" disabled=${busy || Boolean(active)} onClick=${runNow}>
+        ${busy ? 'Checking…' : 'Check now'}</button>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px">
+      ${[[al.promoted_items || 0, 'learned & kept'],
+        [active ? `${active.items.length} (${active.days_left}d left)` : 'None', 'in 7-day trial'],
+        [al.rejected_count || 0, 'rolled back']]
+        .map(([v, l]) => html`<div><div class="stat" style="font-size:17px">${v}</div><div class="small muted">${l}</div></div>`)}
+    </div>
+    ${active && html`<div class="notice info" style="flex-direction:column;align-items:stretch;gap:8px">
+      <div class="row-flex" style="justify-content:space-between;align-items:center">
+        <strong>Active trial · ${active.days_left} day${active.days_left === 1 ? '' : 's'} left</strong>
+        <button type="button" class="btn ghost sm" onClick=${() => undo(active.id)}>Undo</button>
+      </div>
+      <div class="small muted">Fix rate: ${active.trial_fix_rate ?? 0} / 100 (${active.trial_clips} clips) vs baseline ${active.baseline_fix_rate} / 100.</div>
+      <div class="row-flex" style="flex-wrap:wrap;gap:6px">
+        ${(active.items || []).map((it) => html`<span class="chip">${it.kind === 'correction' ? `${(it.heard || []).join('/')} → ${it.term}` : it.term}</span>`)}
+      </div>
+    </div>`}
+    ${(al.recent_trials || []).length > 0 && html`<div class="stack" style="gap:6px">
+      ${al.recent_trials.slice(0, 3).map((t) => html`<div class="row-flex small" style="justify-content:space-between;gap:8px">
+        <span><strong>${t.status === 'promoted' ? 'Kept' : 'Rolled back'}</strong> · ${(t.items || []).map((i) => i.term).join(', ')}</span>
+        <span class="muted">${t.reason || fmtDate(t.resolved_at)}</span>
+      </div>`)}
+    </div>`}
+    ${warnedMics.map((m) => html`<div class="notice warn"><${Icon} name="alert" />
+      <span>${m.mic}: ${m.false_drop_pct}% false drops (${m.false_drops} of ${m.total} clips in the last 30 days).</span></div>`)}
+    ${al.last_run && html`<p class="small muted" style="margin:0">Last checked: ${fmtTime(al.last_run)}.</p>`}
   </section>`;
 }
 
@@ -249,6 +314,7 @@ export function TrainingScreen() {
     ${!on && st && st.records === 0 && html`<div class="notice info"><${Icon} name="lock" />
       <span>Off. Nothing is kept until you turn it on. Voice commands, meetings and apps you exclude on the Apps screen are never kept.</span></div>`}
     ${st && html`<div class="grid-cards"><${Storage} st=${st} onOpen=${open} /><${Week} w=${st.week} /></div>
+      ${st.auto_learn && html`<${AutoLearn} al=${st.auto_learn} onChanged=${load} />`}
       ${st.night && html`<${Night} n=${st.night} />`}
       <${RecentClips} refresh=${`${delivered}:${version}`} />
       <${Delete} onDeleted=${deleted} />`}

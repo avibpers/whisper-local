@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional
 
 from . import retention
-from .clips import ClipStore, new_id, slim_info
+from .clips import ClipStore, is_cloud_clip, new_id, slim_info
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +179,10 @@ class ClipRecorder:
             'final_text': text, 'signals': self._signals(clip, outcome, text),
             'trust': 'none', 'distilled_at': None,
         })
+        # Cloud STT models are already stronger than local night teachers, so
+        # typed cloud dictations are trusted directly without night re-listening.
+        if outcome == 'typed' and is_cloud_clip(clip):
+            clip['trust'] = 'cloud'
         # `live.text` is what you said. `final_text` may be the AI's: learning must
         # never take its words for yours, so this says exactly what it changed.
         if pending.get('ai'):

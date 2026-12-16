@@ -54,6 +54,15 @@ def slim_info(info: Optional[dict]) -> dict:
     return out
 
 
+# True when the clip was transcribed by a cloud STT model (e.g. openai/gpt-transcribe,
+# gemini/gemini-3.5-transcribe) rather than a local Whisper model.
+def is_cloud_clip(record: dict) -> bool:
+    info = (record.get('live') or {}).get('info') or {}
+    if info.get('backend') == 'online':
+        return True
+    return '/' in str(info.get('model') or '')
+
+
 # ── Audio files ──────────────────────────────────────────────────────────────
 # FLAC through PyAV, which faster-whisper already installs: lossless at about
 # half of WAV. WAV is the fallback when the encoder isn't there.
@@ -229,6 +238,22 @@ class ClipStore:
                     self._rewrite(records)
                     return True
             return False
+
+    # Writes fields onto many clips in one index rewrite (e.g. distilled_at).
+    def update_many(self, ids: Iterable[str], fields: dict) -> int:
+        wanted = set(ids)
+        if not wanted:
+            return 0
+        with self._lock:
+            records = self._load()
+            done = 0
+            for r in records:
+                if r.get('id') in wanted:
+                    r.update(fields)
+                    done += 1
+            if done:
+                self._rewrite(records)
+            return done
 
     def drop_audio(self, ids: Iterable[str]) -> int:
         wanted = set(ids)

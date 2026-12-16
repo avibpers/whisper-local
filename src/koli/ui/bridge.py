@@ -1444,6 +1444,14 @@ class Bridge:
         return self._learning.delete_all()
 
     @_api
+    def learning_run_auto_learn(self):
+        return self._learning.run_auto_learn()
+
+    @_api
+    def learning_rollback_trial(self, trial_id):
+        return self._learning.rollback_trial(str(trial_id))
+
+    @_api
     def learning_open_folder(self):
         from ..utils import open_file
         folder = self._learning.store.folder

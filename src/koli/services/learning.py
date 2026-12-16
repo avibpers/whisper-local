@@ -52,12 +52,30 @@ class LearningService:
             'week': self._week_counts(week),
             'by_language': self._languages(with_audio),
             'night': self._night_status(),
+            'auto_learn': self._auto_learn_status(),
         }
 
     # What the night pass has heard; None when it isn't running in this app.
     def _night_status(self) -> Optional[dict]:
         night_pass = getattr(self.recorder, 'night_pass', None)
         return night_pass.status() if night_pass is not None else None
+
+    # Phase 3 auto-learn status; None when not wired.
+    def _auto_learn_status(self) -> Optional[dict]:
+        learner = getattr(self.recorder, 'auto_learn', None)
+        return learner.status() if learner is not None else None
+
+    def run_auto_learn(self) -> dict:
+        learner = getattr(self.recorder, 'auto_learn', None)
+        if learner is None:
+            raise ValueError("Auto-learning isn't running")
+        return learner.run_once()
+
+    def rollback_trial(self, trial_id: str) -> dict:
+        learner = getattr(self.recorder, 'auto_learn', None)
+        if learner is None:
+            raise ValueError("Auto-learning isn't running")
+        return learner.rollback_trial(str(trial_id))
 
     @staticmethod
     def _week_counts(week: list) -> dict:

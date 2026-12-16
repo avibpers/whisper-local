@@ -90,7 +90,8 @@ class NightPass:
     # tests can run a whole night without waiting for one.
     def __init__(self, recorder, night, is_busy: Callable[[], bool] = lambda: False,
                  is_locked: Optional[Callable[[], bool]] = None, seconds_idle: Optional[Callable[[], float]] = None,
-                 on_battery: Optional[Callable[[], bool]] = None, clock: Callable[[], datetime.datetime] = datetime.datetime.now):
+                 on_battery: Optional[Callable[[], bool]] = None, clock: Callable[[], datetime.datetime] = datetime.datetime.now,
+                 on_finished: Optional[Callable[[], None]] = None):
         from ..platform import idle, session
         self.recorder = recorder
         self.store = recorder.store
@@ -100,6 +101,7 @@ class NightPass:
         self._seconds_idle = seconds_idle or idle.seconds_idle
         self._on_battery = on_battery or idle.on_battery
         self._clock = clock
+        self._on_finished = on_finished
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._running = False
@@ -140,9 +142,13 @@ class NightPass:
 
     # Clips not heard yet, newest first: the oldest may be deleted for space
     # before their turn, and the newest are the most like how you speak now.
+    # Typed cloud-STT clips are skipped: cloud models are already stronger than
+    # local night teachers; dropped cloud clips are still checked for real speech.
     def pending(self) -> list:
+        from .clips import is_cloud_clip
         clips = [r for r in self.store.records()
                  if r.get('audio') and not r.get('night') and float(r.get('seconds') or 0) <= MAX_CLIP_SECONDS
+                 and not (r.get('outcome') == 'typed' and is_cloud_clip(r))
                  and self._failures.get(r['id'], 0) < FAILED_CLIP_RETRIES]
         return list(reversed(clips))
 
@@ -229,6 +235,11 @@ class NightPass:
         if done:
             self._last_run = self._clock().isoformat(timespec='seconds')
             logger.info(f"Night pass heard {done} clips ({self._last_stop})")
+        if self._on_finished is not None and not self._stop.is_set():
+            try:
+                self._on_finished()
+            except Exception as e:
+                logger.warning(f"Night pass post-run hook failed: {e}")
         return done
 
     # ── The thread ──────────────────────────────────────────────────────────
@@ -247,16 +258,25 @@ class NightPass:
             try:
                 if not self.why_not() and self.pending() and not self.missing_models():
                     self.run_once()
+                elif self._on_finished is not None and self.recorder.enabled() and not self._is_busy() \
+                        and (self._is_locked() or self._seconds_idle() >= IDLE_SECONDS):
+                    # Even when Night Pass is off or has no local clips pending
+                    # (e.g. Cloud AI dictation), let Phase 3 check trials & mine.
+                    self._on_finished()
             except Exception as e:
                 logger.warning(f"Night pass stopped: {e}")
 
     # ── What the screen shows ───────────────────────────────────────────────
 
     def status(self) -> dict:
-        records = [r for r in self.store.records() if r.get('audio') or r.get('night')]
+        from .clips import is_cloud_clip
+        all_records = self.store.records()
+        records = [r for r in all_records if r.get('audio') or r.get('night')]
         heard = [r['night'] for r in records if r.get('night')]
         counts = {v: sum(1 for n in heard if n.get('verdict') == v) for v in VERDICTS}
         counts['wrong_language'] = sum(1 for n in heard if n.get('language_changed'))
+        counts['cloud_trusted'] = sum(1 for r in all_records
+                                      if r.get('outcome') == 'typed' and (r.get('trust') == 'cloud' or is_cloud_clip(r)))
         return {'enabled': self.enabled(), 'running': self._running, 'waiting': '' if self._running else self.why_not(),
                 'heard': len(heard), 'left': len(self.pending()), 'counts': counts, 'last_run': self._last_run,
                 'needs': self.missing_models()}
