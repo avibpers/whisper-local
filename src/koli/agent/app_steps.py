@@ -154,11 +154,14 @@ class AppSteps:
     # Returns {'outcome', 'text', 'ops', 'results', 'told'}: the steps done with
     # their results (Undo, the history), the sentence for the bubble, and `told`
     # when the bubble has already said how it ended (a refused password).
-    def run(self, sentence: str, app: str, recent: Optional[list] = None) -> dict:
+    # `done`: what the writer's plan already did before handing over ("Brought
+    # up “Soul”"), so the first round goes on from there.
+    def run(self, sentence: str, app: str, recent: Optional[list] = None, done: List[str] = ()) -> dict:
         self.sentence, self.app = sentence, app
         self.ops: List[dict] = []
         self.results: List[dict] = []
-        self.trail: List[str] = []          # "Click “Daily Mix 6” in Spotify: done", for the next round
+        # "Click “Daily Mix 6” in Spotify: done", for the next round
+        self.trail: List[str] = [f"already done: {line}" for line in done]
         recipe = self.memory.recipe(app, sentence)
         if recipe:
             ended = self._replay(recipe)

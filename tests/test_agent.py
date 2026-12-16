@@ -1760,6 +1760,161 @@ class DesktopTests(AgentTestCase):
         self.assertEqual([c['n'] for c in seen['controls']], list(range(1, len(labels) + 1)))
 
 
+# ── The router: one plan first, Explore only when needed ─────────────────────
+
+class RouterTests(AgentTestCase):
+    runner, phases = RunnerTests.runner, RunnerTests.phases
+    ENDED = {'outcome': 'ran', 'text': 'Went on in the app', 'ops': [], 'results': [], 'told': False}
+
+    def setUp(self):
+        DesktopTests.setUp(self)
+
+    # The writer answers `script` (with `check` and `app`); the reviewer
+    # matches and rates nothing. `self.models`: every model call, in order.
+    def planned(self, script, check=None, app='', approval=None):
+        dumps = __import__('json').dumps
+        runner = self.runner(script, approval=approval)
+        self.models = []
+
+        def complete(feature, messages, json=False):
+            system = messages[0]['content']
+            if 'check an automated plan' in system:
+                self.models.append('reviewer')
+                return FakeResult(dumps({'matches': True, 'reason': ''}))
+            self.models.append('writer')
+            self.writer_sent = messages
+            return FakeResult(dumps({'understood': True, 'summary': 's', 'script': script, 'app': app,
+                                     'check': check or {}}))
+        runner.complete = complete
+        return runner
+
+    # Explore's loop, replaced: what it was called with.
+    def explore(self):
+        from koli.agent import app_steps
+        patch = unittest.mock.patch.object(app_steps.AppSteps, 'run', autospec=True, return_value=dict(self.ENDED))
+        self.addCleanup(patch.stop)
+        return patch.start()
+
+    def test_open_site_in_chrome_is_one_plan(self):
+        from koli.agent.runner import RAN
+        self.apps.controls['chrome'] = [('button', 'Reload', None)]
+        self.backend.window_list = [{'hwnd': 801, 'exe': 'chrome.exe', 'title': 'New Tab - Google Chrome',
+                                     'desktop': 1, 'minimized': False, 'front': True}]
+        loop = self.explore()
+        runner = self.planned('open("https://sketch.io/sketchpad/")')
+        self.assertEqual(runner.handle('open Chrome and open Sketch in the Chrome'), RAN)
+        self.assertEqual(self.models, ['writer'])
+        self.assertEqual(self.backend.opened, ['https://sketch.io/sketchpad/'])
+        self.assertNotIn('snapshot', self.apps.commands)
+        loop.assert_not_called()
+        self.assertEqual((runner.speed, self.events[-1]['speed']), ('plan', 'plan'))
+
+    def test_writer_sees_window_titles(self):
+        self.backend.window_list = [{'hwnd': 501, 'exe': 'soul.exe', 'title': 'Soul - Via · Inbox', 'desktop': 1,
+                                     'minimized': False, 'front': True}]
+        self.planned("say('hi')").handle('what is open')
+        sent = self.writer_sent[-1]['content']
+        self.assertIn('Open windows (most recent first):', sent)
+        self.assertIn('“Soul - Via · Inbox”', sent)
+
+    # A control the plan expects after window() isn't there: the plan still
+    # runs, the click is skipped, and Explore goes on from what was done.
+    def test_missing_control_hands_the_rest_to_explore(self):
+        from koli.agent.runner import RAN
+        self.open_windows()
+        self.apps.controls['Soul'] = [('button', 'Settings', None)]
+        loop = self.explore()
+        runner = self.planned('window("Soul")\nui_click(ui("soul", "Continue"))',
+                              approval=FakeApproval(answers=[(True, '')]))
+        self.assertEqual(runner.handle('go to Soul and press continue'), RAN)
+        results = runner.journal.runs(5)[0]['results']
+        self.assertEqual([r['status'] for r in results], ['done', 'skipped'])
+        loop.assert_called_once()
+        self.assertEqual(loop.call_args.args[2], 'Soul')
+        self.assertEqual(loop.call_args.kwargs['done'], ['Brought up “Soul”'])
+        self.assertEqual(runner.speed, 'explore')
+
+    # Found only when the steps run, a control is judged by its real name:
+    # "Place" planned, "Place order" found, nothing pressed.
+    def test_unseen_control_with_a_dangerous_real_name_is_not_pressed(self):
+        from koli.agent import actions
+        self.backend.window_list = [{'hwnd': 901, 'exe': 'shop.exe', 'title': 'Shop', 'desktop': 1,
+                                     'minimized': False, 'front': False}]
+        self.apps.controls['Shop'] = []
+        recorder = self.rehearse('window("Shop")\nui_click(ui("shop", "Place"))')
+        self.assertEqual(recorder.ops[1]['seen'], False)
+        self.apps.controls['Shop'] = [('button', 'Place order', None)]
+        results = actions.replay(recorder.ops, self.backend)
+        self.assertEqual([r['status'] for r in results], ['done', 'skipped'])
+        self.assertEqual(results[1]['detail'], 'it is called “Place order”: not pressed without a check')
+        self.assertNotIn('click', [d[0] for d in self.apps.done])
+        # Rated by the reviewer, a new danger in the real name still stops it;
+        # another harmless name runs.
+        from koli.agent import desktop
+        click = {'op': 'ui', 'action': 'click', 'app': 'Shop', 'name': 'Place', 'role': None, 'ref': '',
+                 'seen': False, 'risk': 'read'}
+        self.assertEqual(desktop.perform(dict(click), self.backend.desktop)[0], 'skipped')
+        self.apps.controls['Shop'] = [('button', 'Place card', None)]
+        self.assertEqual(desktop.perform(dict(click), self.backend.desktop), ('done', ''))
+        self.assertEqual(desktop.perform({**click, 'risk': None}, self.backend.desktop)[0], 'skipped', 'unrated')
+
+    def test_failed_check_goes_to_explore(self):
+        from koli.agent.runner import RAN
+        self.open_windows()
+        self.apps.controls['Soul'] = [('button', 'Settings', None)]
+        loop = self.explore()
+        runner = self.planned('window("Soul")', check={'window': 'Soul'})
+        self.assertEqual(runner.handle('go to Soul'), RAN)       # Soul never comes to the front here
+        loop.assert_called_once()
+        self.assertEqual(loop.call_args.kwargs['done'], ['Brought up “Soul”'])
+        self.assertEqual(runner.speed, 'explore')
+
+    # Without a look into apps, or with the password refused, nothing goes on
+    # to Explore: the plan's own ending stands.
+    def test_no_explore_without_apps_or_after_a_refused_password(self):
+        from koli.agent.runner import CANCELLED, RAN
+        self.open_windows()
+        self.apps.controls['Soul'] = [('button', 'Settings', None)]
+        loop = self.explore()
+        self.backend.desktop_state = 'off'
+        runner = self.planned('window("Soul")', check={'window': 'Plans'})
+        self.assertEqual(runner.handle('go to Soul'), RAN)
+        self.assertEqual((runner.speed, self.phases()[-1]), ('plan', 'done'))
+        self.backend.desktop_state = ''
+        runner = self.planned('window("Soul")\nui_click(ui("soul", "Continue"))', check={'window': 'Plans'},
+                              approval=FakeApproval(answers=[(False, 'wrong'), (False, 'wrong')]))
+        self.assertEqual(runner.handle('go to Soul and press continue'), CANCELLED)
+        loop.assert_not_called()
+        self.assertEqual(self.backend.fronted, [501], 'the refused plan brought nothing up')
+
+    def test_passed_check_ends_the_request(self):
+        from koli.agent.runner import RAN
+        self.open_windows()
+        self.backend.window_list[0]['front'] = True
+        loop = self.explore()
+        runner = self.planned('window("Soul")', check={'window': 'soul'})
+        self.assertEqual(runner.handle('go to Soul'), RAN)
+        loop.assert_not_called()
+        self.assertEqual((runner.speed, self.phases()[-1]), ('plan', 'done'))
+        # A text check asks agent-desktop to wait for the text in the app.
+        asked = []
+        runner.backend.desktop = lambda args: asked.append(args) or {'ok': True}
+        self.assertTrue(runner._check({'text': 'Saved', 'app': 'Notepad'}))
+        self.assertEqual(asked, [['wait', '--text', 'Saved', '--app', 'Notepad', '--timeout', '3000']])
+        runner.backend.desktop = lambda args: {'ok': False}
+        self.assertFalse(runner._check({'text': 'Saved', 'app': 'Notepad'}))
+        self.assertTrue(runner._check({}))
+
+    def test_the_plan_carries_its_check(self):
+        from koli.agent import planner
+        parse = lambda check: planner.parse_plan(__import__('json').dumps(
+            {'understood': True, 'script': "say('x')", 'check': check}))['check']
+        self.assertEqual(parse({'window': 'Soul'}), {'window': 'Soul'})
+        self.assertEqual(parse({'text': 'Saved', 'app': 'Notepad'}), {'text': 'Saved', 'app': 'Notepad'})
+        self.assertEqual(parse({'text': 'Saved'}), {})
+        self.assertEqual(parse('nonsense'), {})
+
+
 # ── Step by step in an app ───────────────────────────────────────────────────
 
 class AppStepsTests(AgentTestCase):
@@ -1772,7 +1927,8 @@ class AppStepsTests(AgentTestCase):
 
     # `rounds`: what the AI answers each round: {'steps': [(do, label, extra)],
     # 'final', 'done', 'stuck', 'not_here'}; labels become this round's numbers.
-    # `writer`: the script writer's answer when it is asked.
+    # `writer`: the script writer's answer when it is asked; by default it
+    # hands the request to the open app it names (the writer goes first).
     def stepper(self, rounds, writer=None, approval=None):
         runner = self.runner('', approval=approval)
         self.rounds_seen, self.writer_calls = [], 0
@@ -1795,7 +1951,13 @@ class AppStepsTests(AgentTestCase):
                                    for do, label, extra in answer.get('steps', [])]
                 return FakeResult(dumps(answer))
             self.writer_calls += 1
-            return FakeResult(dumps(writer or {'understood': False, 'reply': 'no'}))
+            if writer is None:
+                from koli.agent.desktop import named_app
+                request = messages[-1]['content'].split('Request: ', 1)[1].split('\n', 1)[0]
+                app = named_app(request, list(self.apps.controls))
+                return FakeResult(dumps({'understood': True, 'app': app, 'script': '', 'summary': 's'}
+                                        if app else {'understood': False, 'reply': 'no'}))
+            return FakeResult(dumps(writer))
         runner.complete = complete
         return runner
 
@@ -1808,7 +1970,7 @@ class AppStepsTests(AgentTestCase):
         self.assertEqual(runner.handle('Play Daily Mix 6 on Spotify.'), RAN)
         self.assertEqual(self.apps.done, [('click', 'Spotify', 'Daily Mix 6'), ('click', 'Spotify', 'Play Daily Mix 6')])
         self.assertEqual(self.events[-1]['text'], 'Daily Mix 6 is playing')
-        self.assertEqual(self.writer_calls, 0, 'the app was named: no script writer')
+        self.assertEqual(self.writer_calls, 1, 'the writer goes first and hands the app over')
         self.assertTrue(self.rounds_seen[0].get('images'), 'the AI sees the window')
         self.assertIn('Click “Daily Mix 6” in Spotify: done', self.rounds_seen[1]['content'])
         self.assertNotIn('old text', ' '.join(m['content'] for m in self.rounds_seen) + '',
@@ -1942,12 +2104,13 @@ class AppStepsTests(AgentTestCase):
         self.assertNotIn('old text', self.rounds_seen[0]['content'])
         self.assertEqual(self.apps.shots, 0)
 
-    # Named, but not about the app: the script writer takes it.
+    # Named, but not about the app: the writer's plan settles it and the app
+    # is never looked at (the writer goes first now).
     def test_a_request_not_about_the_app_goes_to_the_writer(self):
         from koli.agent.runner import RAN
         runner = self.stepper([{'not_here': True}], writer={'understood': True, 'summary': 's', 'script': "say('ok')"})
         self.assertEqual(runner.handle('how big is my spotify folder'), RAN)
-        self.assertEqual(self.writer_calls, 1)
+        self.assertEqual((self.writer_calls, self.rounds_seen), (1, []))
         self.assertEqual(self.events[-1]['text'], 'ok')
 
     # No app named: the writer hands the task to one.

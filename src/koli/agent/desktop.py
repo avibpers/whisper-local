@@ -805,6 +805,22 @@ def _perform_clipboard(op: dict, call) -> tuple:
     return 'done', f'read {len(text)} characters'
 
 
+# A control planned unseen (an earlier step was to make it appear) is judged
+# by the name it really has before it is pressed: the planned "Place" may be
+# "Place order". Returns that name when it may not be pressed: it differs from
+# the planned one and is on the danger list, or differs and the reviewer never
+# rated the step. The planned name itself was judged before the run (with your
+# password when it asked), so the same name passes. None when it may.
+def _unchecked_real_name(op: dict, control: dict) -> Optional[str]:
+    if op.get('seen') is not False:
+        return None
+    from .policy import ui_dangers
+    planned, real = str(op.get('name') or ''), str(control.get('name') or '')
+    if ' '.join(real.lower().split()) == ' '.join(planned.lower().split()):
+        return None
+    return real if ui_dangers(real) or not op.get('risk') else None
+
+
 # Runs one recorded step ({'op': 'ui', 'action', 'app', 'name', 'role', 'ref',
 # 'text', 'option', ...}). Returns (status, detail): 'done', 'skipped' (the
 # control isn't there, nothing was pressed) or 'failed'. A step that may have
@@ -897,6 +913,9 @@ def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep, headed:
             return 'skipped', f"“{op['name']}” isn't in {app}"
         if len(found) > 1:
             return 'skipped', f"{len(found)} controls in {app} are called “{op['name']}”"
+        unchecked = _unchecked_real_name(op, found[0])
+        if unchecked:
+            return 'skipped', f'it is called “{unchecked}”: not pressed without a check'
         ref = found[0]['ref_id']
         envelope = call(_ref_command(command, flags, ref, extra, op))
     # Automatic --headed fallback when headless delivery isn't supported by the control.

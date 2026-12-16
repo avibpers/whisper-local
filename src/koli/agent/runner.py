@@ -1,10 +1,10 @@
 # agent/runner.py
 # One AI action, start to finish: the writer's script, the code check and
 # rehearsal, the reviewer, the danger level, your approval when needed, the
-# real run, the log, and the offer to keep a repeated plan as a command. Work
-# inside another app goes to the step-by-step loop (agent/app_steps.py):
-# straight away when what you said names an open app, or when the writer hands
-# it over (after its script opened the app). Every
+# real run, the log, and the offer to keep a repeated plan as a command. The
+# writer goes first, with the open windows' titles; the step-by-step loop
+# (agent/app_steps.py) runs only when the writer hands an app over, a step in
+# an app didn't happen, or the plan's end check fails. Every
 # step tells the bubble what is happening (the 'agent' event). Runs in the
 # caller's thread: the wake word's worker or the command pipeline, which keeps
 # Koli from listening to anything else meanwhile.
@@ -91,6 +91,8 @@ class AgentRunner:
         self.busy = False
         self.watch = Stopwatch()
         self.speed = 'plan'
+        self._replayed = None     # (ops, results) of the last plan's real run
+        self._held = None         # its closing bubble, until the router says it
 
     # A new stopwatch and the default speed for the request that starts now.
     # `speed` is set by whichever path finishes it: 'plan' (the writer's script
@@ -137,30 +139,26 @@ class AgentRunner:
     # The writer may ask you something first ("Only today's pictures, or
     # all of them?"); your answer goes back to it with the request. The
     # rehearsal may ask too, about a folder name it didn't find. At most
-    # MAX_QUESTIONS in one request. A request naming an open app goes to the
-    # step-by-step loop first; the loop may give it back (not about the app)
-    # and the writer may hand one over, once each way.
+    # MAX_QUESTIONS in one request. The writer's one plan runs first, seeing
+    # the open windows; Explore (the step-by-step loop) takes over only when
+    # the plan hands an app over, a step in an app didn't happen, or the
+    # plan's end check fails.
     def _handle(self, sentence: str) -> str:
-        from . import desktop
         self._questions = 0
         self._say('thinking', 'Thinking…', heard=sentence)
         previous = self._previous()
         conversation: List[tuple] = []
         other_apps = self.backend.desktop_missing() or 'available'
         open_apps = self._open_apps() if other_apps == 'available' else []
-        in_app = desktop.named_app(sentence, open_apps) if open_apps else None
-        if in_app:
-            outcome = self._in_app(sentence, in_app)
-            if outcome != app_steps.NOT_HERE:
-                return outcome
-            other_apps = 'not for this request'
+        windows = self._window_lines()
         while True:
             started = time.monotonic()
             can_web = bool(self.web_search())
             result = self._complete('commands', planner.writer_messages(
                 sentence, self._folder_names(), self.commands(), self._recent(),
                 previous=self._brief(*previous) if previous else None, conversation=conversation,
-                other_apps=other_apps, open_apps=open_apps, web_search=can_web), json=True, web=can_web)
+                other_apps=other_apps, open_apps=open_apps, web_search=can_web, windows=windows),
+                json=True, web=can_web)
             if self._cancel.is_set():
                 return self._cancelled()
             if not result.ok:
@@ -195,23 +193,98 @@ class AgentRunner:
                 self.journal.add({'sentence': sentence, 'summary': reply, 'lines': [], 'results': [],
                                   'outcome': NOT_UNDERSTOOD})
                 return NOT_UNDERSTOOD
-            if plan['script'].strip():
-                outcome = self._run_script(plan['script'], sentence, plan.get('summary') or '',
-                                           plan.get('command_name') or '', review=True, previous=previous,
-                                           conversation=conversation)
-                if isinstance(outcome, tuple):
-                    # A folder question answered with something other than yes
-                    # ("no, the Pictures one"): the writer hears it and tries again.
-                    conversation.append(outcome)
-                    continue
-                if not handed or outcome != RAN:
-                    return outcome
-            # Its script opened the app (or it was open): the rest step by step.
-            outcome = self._in_app(sentence, handed, opened=bool(plan['script'].strip()))
-            if outcome == app_steps.NOT_HERE:
-                self._say('not_understood', f"I couldn't tell what to do in {handed}", heard=sentence)
-                return NOT_UNDERSTOOD
+            if not plan['script'].strip():
+                # Handed straight to an open app: the rest step by step.
+                return self._explore_handed(sentence, handed)
+            outcome = self._run_script(plan['script'], sentence, plan.get('summary') or '',
+                                       plan.get('command_name') or '', review=True, previous=previous,
+                                       conversation=conversation, hold_final=True)
+            if isinstance(outcome, tuple):
+                # A folder question answered with something other than yes
+                # ("no, the Pictures one"): the writer hears it and tries again.
+                conversation.append(outcome)
+                continue
+            return self._after_plan(sentence, plan, handed, outcome, other_apps)
+
+    # After the plan ran: Explore when the plan handed an app over (its script
+    # opened it), a step in an app ended skipped or failed, or the end check
+    # fails; else the plan's own bubble ends the request.
+    def _after_plan(self, sentence: str, plan: dict, handed: str, outcome: str, other_apps: str) -> str:
+        if self._replayed is None:
+            return outcome          # nothing ran (refused, cancelled, only an answer): already said
+        ops, results = self._replayed
+        if handed:
+            if outcome != RAN:
+                self._say_held()
+                return outcome
+            return self._explore_handed(sentence, handed, opened=True, done=self._done_lines(ops, results))
+        if other_apps != 'available':
+            # No look into apps (agent-desktop off or missing): no check, no Explore.
+            self._say_held()
             return outcome
+        missed = next((op for op, r in zip(ops, results)
+                       if op['op'] == 'ui' and r['status'] in ('skipped', 'failed')), None)
+        if missed is None and (outcome != RAN or self._check(plan.get('check') or {})):
+            self._say_held()
+            return outcome
+        # Where to go on looking: the app of the step that didn't happen, the
+        # check's app, else the program of the window the plan brought up.
+        window_op = next((op for op in reversed(ops) if op['op'] == 'window'), None)
+        app = ((missed or {}).get('app') or (plan.get('check') or {}).get('app')
+               or (window_op or {}).get('exe') or '')
+        from . import desktop
+        if not app or desktop.wait_for_app(self.backend.desktop, app, seconds=0.0) is None:
+            # Nothing to look in: what the plan did is the answer.
+            logger.info(f"AI action: the plan's check failed and {app or 'no app'} can't be looked in")
+            self._say_held()
+            return outcome
+        explored = self._in_app(sentence, app, done=self._done_lines(ops, results))
+        if explored == app_steps.NOT_HERE:
+            self._say_held()
+            return outcome
+        return explored
+
+    # The writer handed the request to `app`: the loop does it.
+    def _explore_handed(self, sentence: str, app: str, opened: bool = False, done: List[str] = ()) -> str:
+        outcome = self._in_app(sentence, app, opened=opened, done=done)
+        if outcome == app_steps.NOT_HERE:
+            self._say('not_understood', f"I couldn't tell what to do in {app}", heard=sentence)
+            return NOT_UNDERSTOOD
+        return outcome
+
+    # What the plan's run really did, as done lines for the loop's trail.
+    @staticmethod
+    def _done_lines(ops: list, results: list) -> List[str]:
+        return actions.describe([op for op, r in zip(ops, results) if r['status'] == 'done'], limit=100, past=True)
+
+    # Whether what the plan said should be true is: the window in front has
+    # the words in its title (the picture read again), or the text shows in
+    # the app within 3 s. No check is a pass.
+    def _check(self, check: dict) -> bool:
+        if not check:
+            return True
+        from ..utils import normalize_spoken
+        with self.watch.stage('check'):
+            if check.get('window'):
+                try:
+                    self.backend.world.refresh()
+                    front = next((w for w in self.backend.world.snapshot()['windows'] if w.get('front')), None)
+                except Exception as e:
+                    logger.info(f"AI action: the windows couldn't be read for the check ({e})")
+                    return False
+                if front is None:
+                    return False
+                title = normalize_spoken(front.get('title') or '').split()
+                return all(word in title for word in normalize_spoken(check['window']).split())
+            if check.get('text') and check.get('app'):
+                try:
+                    envelope = self.backend.desktop(['wait', '--text', check['text'], '--app', check['app'],
+                                                     '--timeout', '3000'])
+                except Exception as e:
+                    logger.info(f"AI action: the check couldn't ask the app ({e})")
+                    return False
+                return bool(envelope.get('ok'))
+        return True
 
     # A saved AI command: the same checks, no writer.
     def run_saved(self, script: str, phrase: str) -> str:
@@ -273,8 +346,11 @@ class AgentRunner:
 
     # `previous`: (run, places) of the action this one may follow on from;
     # `conversation`: the questions asked and your answers, for the history.
+    # `hold_final`: the closing bubble is kept (`_held`) for the router, which
+    # says it only when Explore doesn't take over.
     def _run_script(self, script: str, sentence: str, summary: str, name: str, review: bool, saved: bool = False,
-                    previous: Optional[tuple] = None, conversation: Optional[list] = None):
+                    previous: Optional[tuple] = None, conversation: Optional[list] = None, hold_final: bool = False):
+        self._replayed, self._held = None, None
         recorder = self._rehearse(script, previous, sentence)
         if not isinstance(recorder, actions.Recorder):
             return recorder
@@ -342,6 +418,7 @@ class AgentRunner:
         self._say('working', 'Working…', lines=lines)
         with self.watch.stage('act'):
             results = actions.replay(ops, self.backend, run_command=self.run_fixed)
+        self._replayed = (ops, results)
         done = sum(1 for r in results if r['status'] == 'done')
         skipped = [r['detail'] for r in results if r['status'] == 'skipped']
         failed = [r['detail'] for r in results if r['status'] == 'failed']
@@ -381,12 +458,22 @@ class AgentRunner:
         if offer is not None:
             # The offer takes the place of the done bubble, so it carries Undo too.
             phrase = name or sentence[:40]
-            self._say('offer_save', f"{text} · You've asked this {REPEATS_TO_OFFER} times. Save it as “{phrase}”?",
-                      run_id=run['id'], phrase=phrase, undo=undoable, show=show, lines=done_lines)
+            final = ('offer_save', f"{text} · You've asked this {REPEATS_TO_OFFER} times. Save it as “{phrase}”?",
+                     dict(run_id=run['id'], phrase=phrase, undo=undoable, show=show, lines=done_lines))
         else:
-            self._say('done' if done else 'failed', text, lines=done_lines or lines, run_id=run['id'],
-                      undo=undoable, show=show, reply=said[-1] if said else '')
+            final = ('done' if done else 'failed', text, dict(lines=done_lines or lines, run_id=run['id'],
+                                                              undo=undoable, show=show, reply=said[-1] if said else ''))
+        self._held = final
+        if not hold_final:
+            self._say_held()
         return RAN if done else FAILED
+
+    # Says the plan's closing bubble kept by _run_script, once.
+    def _say_held(self):
+        if self._held:
+            phase, text, extra = self._held
+            self._held = None
+            self._say(phase, text, **extra)
 
     # ── Approval ──
 
@@ -422,8 +509,8 @@ class AgentRunner:
 
     # ── Looking at an app ──
 
-    # The names of the apps open now, for the writer (names only, no windows'
-    # titles: those can hold a document's or a chat's name).
+    # The names of the apps open now, for the writer's "apps_open" (names
+    # only; the windows' titles go with the window lines, for window()).
     def _open_apps(self) -> list:
         from . import desktop
         try:
@@ -432,11 +519,21 @@ class AgentRunner:
             logger.info(f"AI action: couldn't list the open apps ({e})")
             return []
 
+    # The open windows for the writer, one line each, most recent first
+    # (titles included: window() picks by them). [] when they can't be read.
+    def _window_lines(self) -> List[str]:
+        try:
+            return self.backend.world.lines()
+        except Exception as e:
+            logger.info(f"AI action: couldn't list the open windows ({e})")
+            return []
+
     # A request done step by step in an app (agent/app_steps.py), `spoken` as
     # said or as the writer named it; `opened`: a script just started it, so
-    # Koli waits for its window. The outcome, or app_steps.NOT_HERE when the
-    # AI says the request isn't about this app.
-    def _in_app(self, sentence: str, spoken: str, opened: bool = False) -> str:
+    # Koli waits for its window; `done`: what the plan already did there. The
+    # outcome, or app_steps.NOT_HERE when the AI says the request isn't about
+    # this app.
+    def _in_app(self, sentence: str, spoken: str, opened: bool = False, done: List[str] = ()) -> str:
         from . import desktop
         app = desktop.wait_for_app(self.backend.desktop, spoken, seconds=10.0 if opened else 0.0)
         if app is None:
@@ -445,7 +542,7 @@ class AgentRunner:
         loop = app_steps.AppSteps(self.complete, self.backend, self.memory, self._say, self._approved, self._cancel,
                                   pictures=self.backend.pictures_enabled, watch=self.watch)
         self.speed = 'explore'
-        ended = loop.run(sentence, app, recent=self._recent())
+        ended = loop.run(sentence, app, recent=self._recent(), done=list(done))
         outcome = ended['outcome']
         if outcome == app_steps.NOT_HERE:
             self.speed = 'plan'         # the writer takes it

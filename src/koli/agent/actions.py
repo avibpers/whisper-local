@@ -905,8 +905,13 @@ class Recorder:
         self.ops = [op for op in self.ops
                     if not (op['op'] == 'open_app' and self._running_as(op['name']) in used)]
 
+    # Whether an earlier step may make a control appear that isn't there now:
+    # an app started, a step in this app, a window brought up, something
+    # opened, another desktop. Such a control is accepted unseen and judged by
+    # its real name when the steps run (desktop.perform).
     def _changed_app_before(self, app: str) -> bool:
-        return any(op['op'] == 'open_app' or (op['op'] == 'ui' and op['app'] == app) for op in self.ops)
+        return any(op['op'] in ('open_app', 'window', 'open', 'desktop') or (op['op'] == 'ui' and op['app'] == app)
+                   for op in self.ops)
 
     def apps_open(self) -> List[str]:
         return list(self._apps_running())
