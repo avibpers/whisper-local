@@ -415,15 +415,23 @@ def _read_desktop_registry():
     return ids, current_key
 
 
-# (current, count) of the virtual desktops, 1-based; (1, 1) when Windows can't say.
-def desktops() -> tuple:
+# (current or None, count) of the virtual desktops, 1-based. The current one is
+# None when Windows doesn't say which it is; the count is 1 when it says nothing.
+def _desktop_position() -> tuple:
     try:
         ids, current = _read_desktop_registry()
     except Exception:
-        return 1, 1
+        return None, 1
     if not ids:
-        return 1, 1
-    return (ids.index(current) + 1 if current in ids else 1), len(ids)
+        return None, 1
+    return (ids.index(current) + 1 if current in ids else None), len(ids)
+
+
+# (current, count) of the virtual desktops, 1-based, for showing; (1, 1) when
+# Windows can't say (the first, when only the current one is unknown).
+def desktops() -> tuple:
+    current, count = _desktop_position()
+    return current or 1, count
 
 
 # Every app window of every desktop, the most recently used first, as
@@ -455,10 +463,13 @@ def windows() -> list:
 
 # Moves to virtual desktop `number` (1-based) with Ctrl+Win+Left/Right and says
 # whether the desktop in view is now that one. Nothing is pressed for a number
-# there is no desktop for. The move is announced, so auto-dictation ignores it.
+# there is no desktop for, or when the desktop in view is unknown (the number
+# of presses would be a guess). The move is announced, so auto-dictation ignores it.
 def switch_desktop(number: int) -> bool:
-    current, count = desktops()
-    if not 1 <= number <= count:
+    if not isinstance(number, int) or isinstance(number, bool):
+        return False
+    current, count = _desktop_position()
+    if current is None or not 1 <= number <= count:
         return False
     if number == current:
         return True
@@ -470,9 +481,9 @@ def switch_desktop(number: int) -> bool:
             time.sleep(DESKTOP_KEY_GAP_SECONDS)
         # Windows records the new desktop a moment after the slide: look again for a while.
         deadline = time.monotonic() + DESKTOP_SWITCH_WAIT_SECONDS
-        while desktops()[0] != number and time.monotonic() < deadline:
+        while _desktop_position()[0] != number and time.monotonic() < deadline:
             time.sleep(0.05)
-        return desktops()[0] == number
+        return _desktop_position()[0] == number
     finally:
         _end_move()
 

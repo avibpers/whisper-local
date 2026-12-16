@@ -981,6 +981,136 @@ class TestOpenAddressAndChainedSteps(unittest.TestCase):
             asked.clear()
 
 
+class TestWindowsWithTheirDesktops(unittest.TestCase):
+    """windows(), desktops() and switch_desktop() with Windows itself patched out."""
+    A = '11111111-1111-1111-1111-111111111111'
+    B = '22222222-2222-2222-2222-222222222222'
+    WINDOWS = [(101, 'chrome.exe', 'One'), (102, 'cursor.exe', 'Two'), (103, 'chrome.exe', 'Three')]
+
+    def setUp(self):
+        from src.koli.platform.windows import window_focus
+        self.focus = window_focus
+        self.read_registry = window_focus._read_desktop_registry   # the real one, kept before it is patched
+        self.registry = ([self.A, self.B], self.B)          # order of desktops, the one in view
+        self.window_desktop = {101: '{22222222-2222-2222-2222-222222222222}',   # COM prints upper-case braces
+                               102: self.A.upper(), 103: self.B}
+
+        class Manager:
+            def GetWindowDesktopId(manager, hwnd):
+                return test.window_desktop[hwnd]
+        test = self
+        patches = [patch.object(window_focus, '_app_windows', return_value=self.WINDOWS),
+                   patch.object(window_focus, '_desktop_manager', return_value=Manager()),
+                   patch.object(window_focus, '_read_desktop_registry', side_effect=lambda: self.registry),
+                   patch.object(window_focus, '_user32'),
+                   patch.object(window_focus, 'DESKTOP_SWITCH_WAIT_SECONDS', 0.05),
+                   patch.object(window_focus, 'DESKTOP_KEY_GAP_SECONDS', 0)]
+        mocks = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
+        self.user32 = mocks[3]
+        self.user32.GetForegroundWindow.return_value = 102
+        self.user32.IsIconic.side_effect = lambda hwnd: hwnd == 103
+
+    def test_each_window_gets_the_number_of_its_desktop(self):
+        found = self.focus.windows()
+        self.assertEqual([w['desktop'] for w in found], [2, 1, 2])
+        self.assertEqual([w['hwnd'] for w in found], [101, 102, 103], 'most recently used first, as listed')
+        self.assertEqual([(w['exe'], w['title']) for w in found],
+                         [('chrome.exe', 'One'), ('cursor.exe', 'Two'), ('chrome.exe', 'Three')])
+        self.assertEqual([w['minimized'] for w in found], [False, False, True])
+        self.assertEqual([w['front'] for w in found], [False, True, False])
+        self.assertIn(True, [call.kwargs.get('every_desktop') for call in
+                             self.focus._app_windows.call_args_list], 'windows of every desktop')
+
+    def test_a_window_with_an_unknown_desktop_gets_none(self):
+        self.window_desktop[102] = '99999999-9999-9999-9999-999999999999'
+        self.assertEqual([w['desktop'] for w in self.focus.windows()], [2, None, 2])
+
+    def test_a_window_windows_cannot_place_gets_none(self):
+        del self.window_desktop[103]                   # the manager raises KeyError for it
+        self.assertEqual([w['desktop'] for w in self.focus.windows()], [2, 1, None])
+
+    def test_without_a_registry_list_every_desktop_is_none(self):
+        self.registry = ([], None)
+        self.assertEqual([w['desktop'] for w in self.focus.windows()], [None, None, None])
+
+    def test_the_desktop_in_view_and_how_many_there_are(self):
+        self.assertEqual(self.focus.desktops(), (2, 2))
+        self.registry = ([self.A, self.B], self.A)
+        self.assertEqual(self.focus.desktops(), (1, 2))
+
+    def test_desktops_is_one_of_one_when_windows_cannot_say(self):
+        self.registry = ([], None)
+        self.assertEqual(self.focus.desktops(), (1, 1))
+        self.registry = ([self.A, self.B], None)       # current unknown: shown as the first, of two
+        self.assertEqual(self.focus.desktops(), (1, 2))
+        with patch.object(self.focus, '_read_desktop_registry', side_effect=OSError):
+            self.assertEqual(self.focus.desktops(), (1, 1))
+
+    def test_switching_left_presses_ctrl_win_left_once_and_reports_the_reread(self):
+        def pressed(*keys):
+            self.registry = ([self.A, self.B], self.A)  # Windows moved
+        with patch.object(self.focus.keyboard, 'send_hotkey', side_effect=pressed) as keys:
+            self.assertTrue(self.focus.switch_desktop(1))
+        keys.assert_called_once_with('ctrl', 'win', 'left')
+
+    def test_a_switch_that_did_not_happen_reports_false(self):
+        with patch.object(self.focus.keyboard, 'send_hotkey') as keys:
+            self.assertFalse(self.focus.switch_desktop(1))
+        keys.assert_called_once_with('ctrl', 'win', 'left')
+
+    def test_switching_several_desktops_presses_once_per_step(self):
+        self.registry = ([self.A, self.B, '33333333-3333-3333-3333-333333333333'], self.A)
+        with patch.object(self.focus.keyboard, 'send_hotkey') as keys:
+            self.focus.switch_desktop(3)
+        self.assertEqual([c.args for c in keys.call_args_list], [('ctrl', 'win', 'right')] * 2)
+
+    def test_an_unknown_current_desktop_presses_nothing(self):
+        for registry in (([self.A, self.B], None),                                   # value missing or unparsable
+                         ([self.A, self.B], '99999999-9999-9999-9999-999999999999')):  # not in the list
+            self.registry = registry
+            with patch.object(self.focus.keyboard, 'send_hotkey') as keys:
+                self.assertFalse(self.focus.switch_desktop(2))
+                self.assertFalse(self.focus.switch_desktop(1))
+            keys.assert_not_called()
+
+    def test_a_number_that_is_not_an_int_presses_nothing(self):
+        with patch.object(self.focus.keyboard, 'send_hotkey') as keys:
+            for number in ('1', 1.0, None, True):
+                self.assertFalse(self.focus.switch_desktop(number))
+        keys.assert_not_called()
+
+    def test_the_registry_bytes_are_read_as_guids_in_order(self):
+        import uuid
+        first, second = uuid.UUID(self.A), uuid.UUID(self.B)
+        values = {'VirtualDesktopIDs': first.bytes_le + second.bytes_le + b'\x01\x02\x03',   # truncated tail
+                  'CurrentVirtualDesktop': second.bytes_le}
+
+        class Key:
+            def __enter__(key):
+                return key
+
+            def __exit__(key, *exc):
+                return False
+
+        def query(key, name):
+            if name not in values:
+                raise OSError(name)
+            return values[name], 3
+        with patch('winreg.OpenKey', return_value=Key()), patch('winreg.QueryValueEx', side_effect=query):
+            self.assertEqual(self.read_registry(), ([self.A, self.B], self.B))
+            del values['CurrentVirtualDesktop']
+            self.assertEqual(self.read_registry(), ([self.A, self.B], None))
+
+    def test_the_desktop_already_in_view_or_one_that_does_not_exist_presses_nothing(self):
+        with patch.object(self.focus.keyboard, 'send_hotkey') as keys:
+            self.assertTrue(self.focus.switch_desktop(2))
+            self.assertFalse(self.focus.switch_desktop(3))
+            self.assertFalse(self.focus.switch_desktop(0))
+        keys.assert_not_called()
+
+
 def app_steps_module():
     from src.koli.agent import app_steps
     return app_steps
