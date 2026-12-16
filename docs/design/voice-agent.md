@@ -70,13 +70,27 @@ timing line of the log (`agent/stopwatch.py`):
   no longer fits (its window is gone, nothing to do) it is forgotten and the
   writer takes the request; nothing was done.
 - **Reflex, by the small model**: a short request ("go to Soul and tell it
-  continue") goes first to a small model on this PC (`ai.reflex.model`, empty =
-  off; `agent/reflex.py`). It answers a few calls (`window`, `desktop`, `write`,
-  `send`, `open`, `recipe`), turned into a script of Koli's own actions and run
-  with no writer and no reviewer. Unsure, slow, an unreadable answer, a window
-  that isn't listed, anything the reviewer would look at or the password guards:
-  nothing runs and the writer takes the request. Its text is only the words you
-  said.
+  continue") goes first to a small model on this PC (`agent/reflex.py`). It is
+  **on by default** (`ai.reflex.model: ollama/gemma4:e4b`); to turn it off,
+  empty Settings › AI › AI actions › "Quick actions with" (`ai.reflex.model:
+  ''`). Warm, it answers in about 0.3–0.6 s; a cold model can take up to the
+  2 s limit (`ai.reflex.timeout`) and then the writer takes the request, which
+  is why the wake word loads it ahead (below). It is asked only for a sentence
+  of at most 25 words that names an open window (a word of its program or
+  title), a desktop, an address to open, or has the exact shape of one of your
+  recipes (`reflex.worth_asking`); anything else goes straight to the writer.
+  It answers a few calls (`window`, `desktop`, `write`, `send`, `open`,
+  `recipe`), turned into a script of Koli's own actions and run with no writer
+  and no reviewer. Unsure, slow, an unreadable answer, a window that isn't
+  listed, anything the reviewer would look at or the password guards: nothing
+  runs and the writer takes the request. Its text is only the words you said.
+  Calls that only bring something up (`window`, `desktop`, `open`, no `write`
+  or `send`) settle the request only when every word of it is a routing word
+  (go, to, switch, bring up, open, show, desktop, next, a number, the, please,
+  and their Hebrew: לך, עבור, פתח, שולחן העבודה, הבא...) or a word of the
+  window or address named, and the window's name was said
+  (`policy.routing_only`): "go to Soul and close it" answered with only
+  `window("Soul")` goes to the writer.
 - **Plan**: the writer's one script, with the open windows' titles, run as a
   batch, then the plan's own check (a window in front, a text in an app).
 - **Explore**: step by step in an app (`agent/app_steps.py`), only when the
@@ -469,15 +483,25 @@ sentence itself says, the memory also keeps it with a blank: "write hello
 world in notepad" is kept as `write {1} in notepad` with the step "write
 `{1}` in Text editor" (`app_memory.with_slots`). A step's text or option of
 three characters or more, a whole-word part of the sentence, becomes a blank;
-a control's name never does. The small model is shown these ("3: notepad ·
-write {1} in notepad", the 20 newest worked ones, one per pattern) and may
-answer `{"do": "recipe", "id": 3, "values": ["shopping list"]}` as its only
-call. Each value must be words of your request, in order, and the count must
-match the blanks, or the writer takes the request (the model never invents the
-text). The steps then replay with your words in the blanks, no model call
+a control's name never does, and a run where a fixed step holds a word of a
+blank (search "Dana", then click "Dana Cohen") makes no recipe: that click
+depends on the value. Only a run that did the whole request from the start
+becomes one (no plan's steps before the loop, no app a script opened; the
+entry is marked `whole_request`), since a replay would leave those steps out.
+The small model is shown these ("3: notepad · write {1} in notepad", the 10
+newest worked ones of at most 80 characters, one per pattern) and may answer
+`{"do": "recipe", "id": 3}` as its only call: it only picks the recipe. The
+values are read off the sentence, which must have the pattern's exact shape
+(`app_memory.values_from_pattern`: the fixed words all there, in place,
+nothing before or after, and only one way to split the blanks), or the writer
+takes the request: "don't write shopping list in notepad", "write X in
+notepad and email it to Dana" and "send hi to Avi" for `send {1} to Dana`
+don't fit. The steps then replay with your words in the blanks, no model call
 after the first, each through the same gate as a step of the loop (the
 window in front, the danger list, your password; text you said that is on the
-danger list asks too). A replay that does not complete goes to the writer
+danger list, or typed into a command line, asks too, with that reason, and the
+recipe keeps its own risk for the next value). The bubble says "Doing it the
+way that worked last time…" only once the first step happened. A replay that does not complete goes to the writer
 only when nothing was typed or clicked yet; after a change it stops and says
 it couldn't finish, never redoing it (as for a plan). A replay that worked is
 remembered like any run.

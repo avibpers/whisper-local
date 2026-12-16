@@ -11,9 +11,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
 - **Koli reuses what she learned in an app, with new words.** After "write hello world
   in Notepad" worked, "write shopping list in Notepad" is done by the same steps with your
   new words, no big AI call: a small model on this PC (Settings › AI › Quick actions)
-  picks the remembered recipe and fills the blank with your own words. The usual checks
-  stay: the right window in front, the danger list, your password; if it stops after
-  typing something, it says so and never types it twice.
+  picks the remembered recipe, and your words fill the blank only when the sentence has
+  the recipe's exact shape ("don't write…" or "…and email it to Dana" go to the big AI).
+  The usual checks stay: the right window in front, the danger list, your password; if
+  it stops after typing something, it says so and never types it twice.
+- **Quick actions are on by default.** Short requests that name an open window, a
+  desktop or an address ("go to Soul and tell it continue", "switch to desktop 2") are
+  settled by the small model on this PC (`ollama/gemma4:e4b`) in about 0.3–0.6 s when it
+  is loaded, up to 2 s when it is cold; other requests skip it. To turn it off, empty
+  Settings › AI › AI actions › "Quick actions with" (`ai.reflex.model`).
 - **AI actions you repeat start at once.** A request that worked is kept with its
   ratings: said again, it runs with no AI call, as long as it would do the same
   steps (a step rated dangerous still asks for your password every time). Plans
