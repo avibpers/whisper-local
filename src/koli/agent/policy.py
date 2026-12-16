@@ -666,19 +666,37 @@ def _named_address(url: str, sentence: str) -> bool:
     # a page can't smuggle words out through a link the person never spoke.
     # The search pages' own fixed words (google.com/search?q=, youtube.com/results?search_query=)
     # are the only ones that need not be said.
-    texts = [key for key, _ in pairs if key.lower() not in SEARCH_ADDRESS_WORDS]
-    texts += [value for _, value in pairs if value]
-    texts += [piece for piece in re.split(r'[/._~-]+', parts.path)
-              if piece and piece.lower() not in SEARCH_ADDRESS_WORDS]
+    # Nothing the check would strip may ride along: keys, values and path
+    # pieces hold only letters, digits and spaces; one query pair at most, a
+    # search word never twice, never a blank search key.
+    plain = re.compile(r'^[^\W_]+(?: [^\W_]+)*$')
+    pieces = [piece for piece in re.split(r'[/.-]+', parts.path) if piece]
+    if len(pairs) > 1 or any(not plain.match(key) or (value and not plain.match(value)) for key, value in pairs):
+        return False
+    if any(not plain.match(piece) for piece in pieces):
+        return False
+    if pairs and pairs[0][0].lower() in SEARCH_ADDRESS_WORDS and not pairs[0][1]:
+        return False
+    exempt = [piece.lower() for piece in pieces if piece.lower() in SEARCH_ADDRESS_WORDS]
+    if len(exempt) != len(set(exempt)) or len(exempt) > 1:
+        return False
+    query_words = [word for key, value in pairs
+                   for word in normalize_spoken(f"{'' if key.lower() in SEARCH_ADDRESS_WORDS else key} {value}").split()]
+    path_words = [word for piece in re.split(r'[/._~-]+', parts.path)
+                  if piece and piece.lower() not in SEARCH_ADDRESS_WORDS
+                  for word in normalize_spoken(piece).split()]
     said = set(normalize_spoken(sentence).split())
-
-    # A word counts as said when it was said, or grows by at most three letters
-    # from a said word of three letters or more ("sketch" → sketch.io/sketchpad),
-    # too little room to carry a secret out.
-    def was_said(word: str) -> bool:
-        return word in said or any(len(spoken) >= 3 and word.startswith(spoken) and len(word) <= len(spoken) + 3
-                                   for spoken in said)
-    return all(was_said(word) for text in texts for word in normalize_spoken(text).split())
+    # Query words must be said exactly.
+    if not all(word in said for word in query_words):
+        return False
+    # One path word may grow by at most three letters from a said word of three
+    # letters or more ("sketch" → sketch.io/sketchpad): too little to carry a
+    # secret out. Every other path word must be said exactly.
+    grown = [word for word in path_words if word not in said]
+    if not grown:
+        return True
+    return len(grown) == 1 and any(len(spoken) >= 3 and grown[0].startswith(spoken)
+                                   and len(grown[0]) <= len(spoken) + 3 for spoken in said)
 
 
 # What a plan acts on, as one key: two runs with the same fingerprint would

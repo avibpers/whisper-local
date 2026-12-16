@@ -891,7 +891,10 @@ class PolicyTests(AgentTestCase):
         for url in ('https://www.google.com/search?SECRETTOKEN123', 'https://www.google.com/' + 'a' * 41, 'https://www.google.com/%53ECRET',
                     'https://secrettoken123.google.com/', 'https://www.google.com/#SECRETTOKEN',
                     'https://www.google.com:8443/?q=weather', 'https://www.google.com/weather?SECRETTOKEN=tel',
-                    'https://www.google.com/SECRETTOKEN/search?q=weather', 'https://www.google.com/weatherSECRETTOKEN'):
+                    'https://www.google.com/SECRETTOKEN/search?q=weather', 'https://www.google.com/weatherSECRETTOKEN',
+                    'https://www.google.com/search?q=weatherABC+telDEF', 'https://www.google.com/weatherabc/telxyz',
+                    'https://www.google.com/search?q=weather&q=tel', 'https://www.google.com/search?q=',
+                    'https://www.google.com/search/search/results?q=weather', 'https://www.google.com/search?q=weather!!!'):
             self.assertFalse(policy.harmless({'op': 'open', 'url': url}, said), url)
         self.assertTrue(policy.harmless({'op': 'open', 'url': 'https://www.google.com/search?q=weather+tel+aviv'}, said))
 
