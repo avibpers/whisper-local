@@ -486,21 +486,52 @@ class TestEveryControl(unittest.TestCase):
             steps._end(app_steps.RAN, 'Drew a house')
             self.assertIsNone(memory.recipe('chrome', 'draw a house'))
 
-    # An app the Start menu doesn't know is started by its name, never a shell.
-    def test_open_app_starts_an_app_by_name_but_never_a_shell(self):
+    # Only a few harmless built-in apps start by name (agent-desktop's launch
+    # reaches only System32, where the shells live), by both ways of asking.
+    def test_only_harmless_built_in_apps_start_by_name(self):
         with tempfile.TemporaryDirectory() as tmp:
             backend = _FakeBackend(tmp, headed=True)
             backend.desktop_reply = lambda args: (
                 {'ok': True, 'data': {'apps': []}} if args[0] == 'list-apps' else {'ok': True, 'data': {}})
             backend.apps = lambda: {'google chrome': 'C:/Start/Google Chrome.lnk'}
             rec = actions.Recorder(backend)
-            sandbox.rehearse('open_app("Netflix")', rec)
-            self.assertEqual(rec.ops, [{'op': 'open_app', 'name': 'Netflix', 'launch': 'Netflix'}])
+            sandbox.rehearse('open_app("Paint")', rec)
             actions.replay(rec.ops, backend)
-            self.assertIn(['launch', '--activate', 'Netflix'], backend.desktop_calls)
-            for refused in ('powershell', 'C:\\\\tools\\\\x.exe', 'run.bat'):
+            self.assertIn(['launch', '--activate', '--', 'mspaint'], backend.desktop_calls)
+            for refused in ('powershell', 'cmd', 'diskpart', 'C:\\\\tools\\\\x.exe', 'run.bat', 'Netflix'):
                 with self.assertRaises(Exception, msg=refused):
                     sandbox.rehearse(f'open_app("{refused}")', actions.Recorder(backend))
+        calls = []
+        status, why = desktop.perform({'op': 'ui', 'action': 'launch', 'app': '', 'name': 'powershell'},
+                                      lambda a: calls.append(a) or {'ok': True})
+        self.assertEqual(status, 'failed', "the loop's open_app step is checked too")
+        self.assertEqual(calls, [])
+
+    # A step at a point is judged by every named control under it.
+    def test_every_control_under_a_point_counts_for_the_password(self):
+        hits = [{'name': 'Delete account', 'role': 'group', 'bounds': {'x': 0, 'y': 0, 'width': 200, 'height': 50}},
+                {'name': 'Icon', 'role': 'image', 'bounds': {'x': 10, 'y': 10, 'width': 20, 'height': 20}}]
+        self.assertEqual([c['name'] for c in desktop.controls_at(hits, 15, 15)], ['Icon', 'Delete account'])
+        click = {'op': 'ui', 'action': 'mouse_click', 'app': 'chrome', 'name': 'Icon', 'under': 'Icon Delete account',
+                 'live': True, 'risk': 'read'}
+        self.assertTrue(policy.ui_reasons(click))
+
+    # Reading the clipboard or notifications needs the request's own words.
+    def test_private_reads_need_the_request_to_ask(self):
+        import threading
+        from src.koli.agent import app_memory, app_steps
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = _FakeBackend(tmp)
+            steps = app_steps.AppSteps(lambda *a, **k: None, backend, app_memory.AppMemory(os.path.join(tmp, 'm')),
+                                       say=lambda *a, **k: None, approve=lambda *a: True, cancel=threading.Event())
+            steps.app, steps.ops, steps.results, steps.trail = 'chrome', [], [], []
+            read = {'steps': [{'action': 'clipboard_get', 'control': 0, 'risk': 'read'}], 'doing': ''}
+            steps.sentence = 'reply to the last message'
+            self.assertFalse(steps._round({'controls': []}, read))
+            self.assertEqual(backend.desktop_calls, [], 'a page asked, not you: nothing read')
+            steps.sentence = 'paste what I copied into the chat'
+            steps._round({'controls': []}, read)
+            self.assertEqual(backend.desktop_calls, [['clipboard-get']])
 
 
 if __name__ == '__main__':

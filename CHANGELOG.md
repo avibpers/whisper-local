@@ -13,8 +13,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
   to load, read and copy the clipboard, move and resize windows, and work in menus and
   pop-ups that open on top. Needs the keyboard and mouse fallback and "Show the AI the
   app's screen"; a spot is named after the button under it, so a click on "Delete" by
-  its spot still asks for your password. Apps that aren't in the Start menu (Store
-  apps) open by name.
+  its spot still asks for your password. Notepad, Paint, Calculator and a few other
+  built-in apps without a Start-menu shortcut open by name; she reads your clipboard or
+  notifications only when your own request asks for them.
 - **Koli in the meeting.** While a meeting runs, the panel has a Koli section with a
   mode picker. Insights keeps short notes (the topic now, decisions, tasks, open
   questions) and gives you What now?, What should I answer?, Catch me up and + Task.

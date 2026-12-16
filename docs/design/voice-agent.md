@@ -331,9 +331,11 @@ danger words catch a "Send" it was talked into. What's left is a click a page
 talked the AI into on a control whose label has no danger word (an arrow icon
 named "Go" after writing a message); a stricter gate (a click it calls a
 change asks too) was tried and taken back the same day. A step at a point is
-named after the smallest named control under it (`desktop.control_at`), so a
-click on "Delete all" by its spot asks like a click on it by number; on
-nothing named (a canvas) it is "a spot".
+named after the smallest named control under it (`desktop.control_at`), and
+the danger words are checked against every named control under it
+(`controls_at`), so a click on "Delete all" by its spot asks like a click on it
+by number. On nothing named (a canvas) it is "a spot" and runs: asking there
+would ask for every line of a drawing.
 
 **Undo.** A run keeps each step with its result, like file changes. A switch
 is switched again; a checked one goes back to the state it had when the control
@@ -364,9 +366,19 @@ did meanwhile is what the AI sees; it is told to go on from there.
 `ui_check()`, `ui_type()`, `ui_triple_click()`, `ui_drag()`, `ui_wait()`,
 `close_app()`…) stay for scripts written by hand in `commands.yaml`; the writer
 isn't shown them. Steps at a point are the loop's only: a script sees no
-picture. `open_app()` of a name the Start menu doesn't have (a Store app)
-starts it with agent-desktop's `launch`, never a shell or script host
-(`actions.NOT_LAUNCHED`).
+picture. `open_app()` (a script's, or the loop's "open_app" step) of a name
+the Start menu doesn't have starts it with agent-desktop's `launch` only when
+it is one of a few harmless built-in apps (`desktop.LAUNCHABLE`: Notepad,
+Paint, Calculator, Character Map, Magnifier, On-Screen Keyboard, WordPad,
+Snipping Tool). `launch` takes a bare name only from System32 or the Windows
+folder, which is where the shells and admin tools are, so an allow-list, not a
+block list: a name a page talked the AI into reaches nothing else.
+
+**Private reads.** "read_clipboard" and "read_notifications" run only when the
+request's own words ask for them (clipboard, copied, paste, notification;
+לוח, העתק, הודעה, התראה): a page can't talk the AI into reading a code off your
+clipboard and typing it into a chat. What they read reaches the AI's next round
+only, never the history or the log.
 
 **Not installed or off.** The writer is told (`other_apps` in its context);
 a script that uses an app anyway gets "install agent-desktop" or "turned off"

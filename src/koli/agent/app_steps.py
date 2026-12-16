@@ -30,6 +30,13 @@ NOT_REMEMBERED = planner.POINT_STEPS | {'drag', 'window_move', 'window_resize', 
                                         'open_surface', 'dismiss_notification', 'notification_action',
                                         'notifications', 'launch'}
 
+# Steps that read what may be private, allowed only when the request's own
+# words ask for it (English and Hebrew).
+ASKED_FOR = {
+    'clipboard_get': re.compile(r'clipboard|copied|copy|paste|לוח|העתק|הדבק', re.IGNORECASE),
+    'notifications': re.compile(r'notification|alert|התראה|התראות|הודעה|הודעות', re.IGNORECASE),
+}
+
 # Words of a request that don't help find a control out of view.
 _COMMON = {'the', 'and', 'on', 'in', 'to', 'of', 'a', 'my', 'it', 'is', 'for', 'with', 'please', 'את', 'של', 'על', 'ב'}
 
@@ -128,6 +135,13 @@ class AppSteps:
         by_number = {control['n']: control for control in view['controls']}
         steps = step['steps']
         for i, wanted in enumerate(steps):
+            if wanted['action'] in ASKED_FOR and not ASKED_FOR[wanted['action']].search(self.sentence or ''):
+                # Your clipboard and notifications may hold a password or a
+                # code: read only when your own words ask, never because a
+                # page talked the AI into it (and then into typing it out).
+                self.trail.append(f"{wanted['action'].replace('_', ' ')} only when the request asks for it: "
+                                  "nothing was read")
+                return False
             if wanted['action'] in planner.POINT_STEPS and not view.get('pointing'):
                 self.trail.append('a step at a point needs the picture and the keyboard and mouse fallback: nothing was done')
                 return False
@@ -240,6 +254,11 @@ class AppSteps:
                 op['direction'] = direction
         under = desktop.control_at(view.get('hits'), *first)
         op['name'], op['role'] = (under['name'], under['role']) if under else ('a spot', '')
+        # Every named control under the point, not only the smallest: a
+        # "Delete" button whose label sits in an unnamed child still asks.
+        op['under'] = ' '.join(c['name'] for c in desktop.controls_at(view.get('hits'), *first))
+        if action == 'drag_points':
+            op['under'] += ' ' + ' '.join(c['name'] for c in desktop.controls_at(view.get('hits'), *op['to']))
 
     # One step for real, after the policy. Returns the status ('done',
     # 'skipped', 'failed') or CANCELLED.
