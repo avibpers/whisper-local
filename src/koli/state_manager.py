@@ -2552,20 +2552,22 @@ class StateManager:
         from .online_stt.audio import language_name
         spec = llm.model_for('polish')
         code = (getattr(self.whisper_engine, 'last_info', None) or {}).get('language') or ''
+        info = getattr(self.whisper_engine, 'last_info', None) or {}
         outcome = smart_correction.correct(
             text, spec, llm.complete, llm.kind_of, self._correction_warmer(spec), language=language_name(code) if code else '',
             terms=self._correction_terms(code), show=self._show_correction, grammar=grammar, wait=llm.timeout_for('polish'),
-            **self._correction_window())
+            **self._correction_window(), **self._correction_learning(code, info))
         self._ai_outcome = outcome
         return outcome.text
 
     def _ai_translate(self, text: str) -> str:
         from . import llm, smart_correction
         spec = llm.model_for('polish')
-        code = (getattr(self.whisper_engine, 'last_info', None) or {}).get('language') or ''
+        info = getattr(self.whisper_engine, 'last_info', None) or {}
+        code = info.get('language') or ''
         outcome = smart_correction.translate(
             text, spec, llm.complete, llm.kind_of, self._correction_warmer(spec), terms=self._correction_terms(code),
-            show=self._show_correction, **self._correction_window())
+            show=self._show_correction, **self._correction_window(), **self._correction_learning(code, info))
         self._ai_outcome = outcome
         return outcome.text
 
@@ -2630,6 +2632,24 @@ class StateManager:
         if isinstance(corrections, dict):
             terms += list(corrections.keys())
         return [str(t) for t in terms if isinstance(t, str) and t.strip()]
+
+    # Phase 4 self-learning context for Smart Correction: past mishearing
+    # examples, per-language "how you speak" note, and low-confidence words.
+    def _correction_learning(self, language: str, info: Optional[dict]) -> dict:
+        from . import smart_correction
+        examples, note = [], ''
+        try:
+            from . import learned_vocabulary
+            vocab = learned_vocabulary.get()
+            examples = vocab.correction_examples(language or None)
+            note = vocab.note(language or None)
+        except Exception as e:
+            self.logger.debug(f"Learned examples skipped for correction: {e}")
+        return {
+            'examples': examples,
+            'speaker_note': note,
+            'uncertain': smart_correction.low_confidence_words(info),
+        }
 
     # The one warmer, for a model that can load ahead of use; None for others.
     def _correction_warmer(self, spec: str):

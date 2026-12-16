@@ -24,7 +24,7 @@ learned from. Uncertain clips are skipped, not guessed.
 | 1 | Keep clips: opt-in switch, FLAC store, disk cap and eviction ladder, delete buttons, free signals, Training screen | **Built** |
 | 2 | Night re-listen: idle/locked detection, two teachers per language, agreement → trusted label or skip, dashboard counts. Typed Cloud AI clips are trusted directly and skipped by Night Pass | **Built** |
 | 3 | Auto-learn (`learning/auto_learn.py`): mines favored words & corrections from night-pass agreements and Smart Correction diffs (`train` split only, >= 3 clips, miss-rate & known-vocab protection), gates every candidate on the 30% holdout set, applies for a 7-day trial watching fix rate, auto-rollbacks if fix rate rises, and marks clips `distilled_at` | **Built** |
-| 4 | Smart correction: the local AI fixes low-confidence words that don't fit the sentence, with your past corrections as examples | Planned |
+| 4 | Smart correction (`smart_correction.py`): fixes misheard words & grammar with your learned correction examples, per-language "how you speak" note, and low-confidence Whisper words | **Built** |
 | 5 | Your voice model: LoRA on the training pool, overnight on the GPU, merged and converted to CTranslate2; gated like phase 3 | Planned |
 
 ## Phase 1 (built)

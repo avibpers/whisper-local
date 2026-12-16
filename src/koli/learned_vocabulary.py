@@ -179,6 +179,31 @@ class LearnedVocabulary:
                     variants.append(heard)
         return merged
 
+    # Past (heard, term) correction pairs for Smart Correction examples, newest
+    # first so freshly auto-learned items appear right away.
+    def correction_examples(self, language: Optional[str] = None, limit: int = 12) -> list:
+        out, seen = [], set()
+        for item in reversed(self._for_language(self.items(), language)):
+            if item.get('kind') != 'correction' or not item.get('heard') or not item.get('term'):
+                continue
+            term = str(item['term']).strip()
+            for heard in item['heard']:
+                pair = (str(heard).strip(), term)
+                key = (pair[0].lower(), pair[1].lower())
+                if not pair[0] or not pair[1] or key in seen:
+                    continue
+                seen.add(key)
+                out.append(pair)
+                if len(out) >= limit:
+                    return out
+        return out
+
+    # The "how you speak" note for this language (from Practice), or ''.
+    def note(self, language: Optional[str]) -> str:
+        if not language:
+            return ''
+        return str((self.snapshot().get('notes') or {}).get(language) or '').strip()
+
 
 _instance = None
 _instance_lock = threading.Lock()

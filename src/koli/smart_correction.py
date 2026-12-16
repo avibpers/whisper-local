@@ -32,6 +32,9 @@ MAX_CHARS = 1200            # longer ones wouldn't finish in MAX_WAIT_S: not sen
 PREVIOUS_DICTATIONS = 4     # what you wrote just before in the same window
 PREVIOUS_CHARS = 300        # each of them, at most
 MAX_TERMS = 40
+MAX_EXAMPLES = 12
+LOW_CONF_PROB = 0.6
+MAX_UNCERTAIN = 10
 MAX_CHANGE = 0.3            # of the words, for fixing misheard words
 MAX_GRAMMAR_CHANGE = 0.35   # grammar touches more words; beyond this it was inventing
 MAX_RESCUE_CHANGE = 0.90    # low-score nonsense rescue may rewrite phonetic/mixed-script gibberish
@@ -155,15 +158,43 @@ def previous_in_window(entries: list, app: str, title: str) -> list:
     return [e['text'][-PREVIOUS_CHARS:] for e in same[-PREVIOUS_DICTATIONS:]]
 
 
+# Words the speech model was unsure about (word probability below threshold),
+# extracted from Whisper's last_info segments when word timestamps are present.
+def low_confidence_words(info: Optional[dict], threshold: float = LOW_CONF_PROB) -> list:
+    out, seen = [], set()
+    for seg in (info or {}).get('segments') or []:
+        for w in seg.get('words') or []:
+            prob = w.get('prob') if 'prob' in w else w.get('probability')
+            word = str(w.get('word') or '').strip()
+            if prob is None or not word or float(prob) >= threshold:
+                continue
+            key = word.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(word)
+                if len(out) >= MAX_UNCERTAIN:
+                    return out
+    return out
+
+
 # `private`: the window and journal history go only to a model on this PC.
 # `input_context` is the text right before the cursor in the active box (never
 # from password fields), passed whenever the user enabled input-box context.
 def messages(text: str, language: str = '', terms: Optional[list] = None, app: str = '', title: str = '',
              before: Optional[list] = None, private: bool = True, instruction: str = INSTRUCTION,
-             input_context: str = '') -> list:
+             input_context: str = '', examples: Optional[list] = None, speaker_note: str = '',
+             uncertain: Optional[list] = None) -> list:
     parts = [instruction]
     if terms:
         parts.append('Terms this speaker uses: ' + ', '.join(list(dict.fromkeys(terms))[:MAX_TERMS]))
+    if speaker_note:
+        parts.append(f'How this speaker gets misheard: {speaker_note.strip()}')
+    if examples:
+        pairs = [f'"{h}" -> "{t}"' for h, t in list(examples)[:MAX_EXAMPLES] if h and t]
+        if pairs:
+            parts.append('Past mishearings for this speaker (examples only, fix only when clearly heard): ' + '; '.join(pairs))
+    if uncertain:
+        parts.append('Words the speech model was unsure about (check these first): ' + ', '.join(list(dict.fromkeys(uncertain))[:MAX_UNCERTAIN]))
     if language:
         parts.append(f'Language of this dictation: {language}')
     if private and app:
@@ -565,7 +596,8 @@ def _ready(spec: str, warmer: Optional[Warmer], what: str, show: Callable[[str],
 def correct(text: str, spec: str, complete: Callable, kind_of: Callable, warmer: Optional[Warmer], language: str = '',
             terms: Optional[list] = None, app: str = '', title: str = '', before: Optional[list] = None,
             show: Callable[[str], None] = lambda message: None, grammar: bool = False, wait: float = 1.0,
-            input_context: str = '') -> Outcome:
+            input_context: str = '', examples: Optional[list] = None, speaker_note: str = '',
+            uncertain: Optional[list] = None) -> Outcome:
     if not text or not spec:
         return Outcome()
     private = kind_of(spec) == 'local'
@@ -580,7 +612,8 @@ def correct(text: str, spec: str, complete: Callable, kind_of: Callable, warmer:
     grammar = grammar and not _mostly_hebrew(text)
     instruction = GRAMMAR_INSTRUCTION if grammar else INSTRUCTION
     outcome = Outcome(kind='grammar' if grammar else 'correct', before=text)
-    sent = messages(text, language, terms, app, title, before, private, instruction, input_context=input_context)
+    sent = messages(text, language, terms, app, title, before, private, instruction, input_context=input_context,
+                    examples=examples, speaker_note=speaker_note, uncertain=uncertain)
     show(f"AI correction, what {spec} gets besides its instruction:\n{describe(sent, instruction)}")
     score = _start_score(text, language, before, spec, complete, options, private, limit, wait, input_context=input_context)
     result = complete('polish', sent, json=True, fallbacks=not private, options=options, timeout=limit)
@@ -614,7 +647,8 @@ def correct(text: str, spec: str, complete: Callable, kind_of: Callable, warmer:
     # run a dedicated rescue pass with fuller context.
     if outcome.score is not None and outcome.score <= HELD_SCORE and not outcome.text:
         rescue_msgs = messages(text, language, terms, app, title, before, private, RESCUE_INSTRUCTION,
-                               input_context=input_context)
+                               input_context=input_context, examples=examples, speaker_note=speaker_note,
+                               uncertain=uncertain)
         rescue_limit = max(limit or 0.0, 2.5) if private else limit
         rescue_res = complete('polish', rescue_msgs, json=True, fallbacks=not private,
                               options=options, timeout=rescue_limit)
@@ -635,13 +669,15 @@ def correct(text: str, spec: str, complete: Callable, kind_of: Callable, warmer:
 # accident in a chat that expects English.
 def translate(text: str, spec: str, complete: Callable, kind_of: Callable, warmer: Optional[Warmer], terms: Optional[list] = None,
               app: str = '', title: str = '', before: Optional[list] = None, show: Callable[[str], None] = lambda message: None,
-              input_context: str = '') -> Outcome:
+              input_context: str = '', examples: Optional[list] = None, speaker_note: str = '',
+              uncertain: Optional[list] = None) -> Outcome:
     outcome = Outcome(kind='translate', before=text, failed=True)
     if not text or not spec or not _ready(spec, warmer, 'translation', show):
         return outcome
     private = kind_of(spec) == 'local'
     options = OLLAMA_OPTIONS if warmer is not None else None
-    sent = messages(text, 'Hebrew', terms, app, title, before, private, TRANSLATE_INSTRUCTION, input_context=input_context)
+    sent = messages(text, 'Hebrew', terms, app, title, before, private, TRANSLATE_INSTRUCTION,
+                    input_context=input_context, examples=examples, speaker_note=speaker_note, uncertain=uncertain)
     show(f"AI translation, what {spec} gets besides its instruction:\n{describe(sent, TRANSLATE_INSTRUCTION)}")
     limit = TRANSLATE_TIMEOUT if private else time_limit(text, online=True)
     score = _start_score(text, 'Hebrew', before, spec, complete, options, private, limit, input_context=input_context)
@@ -668,8 +704,9 @@ def translate(text: str, spec: str, complete: Callable, kind_of: Callable, warme
     # pass left it unchanged (e.g. grammar guard blocked phonetic/alphabet fixes),
     # run a dedicated rescue pass with fuller context.
     if outcome.score is not None and outcome.score <= HELD_SCORE and not outcome.text:
-        rescue_msgs = messages(text, language, terms, app, title, before, private, RESCUE_INSTRUCTION,
-                               input_context=input_context)
+        rescue_msgs = messages(text, 'Hebrew', terms, app, title, before, private, RESCUE_INSTRUCTION,
+                               input_context=input_context, examples=examples, speaker_note=speaker_note,
+                               uncertain=uncertain)
         rescue_limit = max(limit or 0.0, 2.5) if private else limit
         rescue_res = complete('polish', rescue_msgs, json=True, fallbacks=not private,
                               options=options, timeout=rescue_limit)

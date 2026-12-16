@@ -643,5 +643,45 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(sm._ai_polish('hi'), 'Hi.')
 
 
+class Phase4LearningContextTests(unittest.TestCase):
+    def test_low_confidence_words_extracts_uncertain_tokens(self):
+        info = {'segments': [
+            {'words': [{'word': ' deploy', 'prob': 0.95}, {'word': ' cooper', 'prob': 0.32}, {'word': ' net', 'prob': 0.45}]},
+            {'words': [{'word': ' cooper', 'prob': 0.25}, {'word': ' now', 'prob': 0.88}]},
+        ]}
+        self.assertEqual(sc.low_confidence_words(info), ['cooper', 'net'])
+        self.assertEqual(sc.low_confidence_words({}), [])
+
+    def test_messages_includes_examples_speaker_note_and_uncertain_words(self):
+        sent = sc.messages(
+            'deploy cooper net',
+            language='English',
+            terms=['Kubernetes'],
+            examples=[('cooper net', 'Kubernetes')],
+            speaker_note='Often drops final s.',
+            uncertain=['cooper', 'net'],
+        )
+        system = sent[0]['content']
+        self.assertTrue(system.startswith(sc.INSTRUCTION))
+        self.assertIn('How this speaker gets misheard: Often drops final s.', system)
+        self.assertIn('"cooper net" -> "Kubernetes"', system)
+        self.assertIn('Words the speech model was unsure about (check these first): cooper, net', system)
+
+    def test_learned_vocabulary_examples_and_note_helpers(self):
+        import tempfile
+        from koli.learned_vocabulary import LearnedVocabulary
+        with tempfile.TemporaryDirectory() as tmp:
+            v = LearnedVocabulary(Path(tmp) / 'learned.json')
+            v.add([
+                {'kind': 'correction', 'language': 'en', 'term': 'Kubernetes', 'heard': ['cooper net']},
+                {'kind': 'correction', 'language': 'he', 'term': 'קולי', 'heard': ['כלי']},
+            ])
+            v.set_note('he', 'Confusion between א and ע.')
+            self.assertEqual(v.correction_examples('en'), [('cooper net', 'Kubernetes')])
+            self.assertEqual(v.correction_examples('he'), [('כלי', 'קולי')])
+            self.assertEqual(v.note('he'), 'Confusion between א and ע.')
+            self.assertEqual(v.note('en'), '')
+
+
 if __name__ == '__main__':
     unittest.main()
