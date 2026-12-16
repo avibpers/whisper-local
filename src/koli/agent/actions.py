@@ -29,9 +29,6 @@ MAX_WEIGHT_COUNT = 1000
 # a Chromium app; a ui() whose exact label misses makes two).
 MAX_UI_READS = 24
 MAX_UI_STEPS = 20         # steps in other apps in one request
-# Programs open_app() never starts by name: shells and script hosts.
-NOT_LAUNCHED = {'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'rundll32', 'regsvr32', 'regedit',
-                'python', 'pythonw', 'py', 'node', 'bash', 'wsl', 'sh', 'msiexec', 'schtasks', 'reg'}
 MAX_UNDO_TEXT = 2000      # a field's old text kept so Undo can put it back
 MAX_TEXT = 20000          # characters of selected or clipboard text one request works on
 MAX_AI_CALLS = 3          # ai() calls in one request (translate, then shorten...)
@@ -561,15 +558,11 @@ class Recorder:
                 if running:
                     self.notes.append(f"{running} is already open")
                     return
-                # Not in the Start menu by that name (a Store app, an app on
-                # the PATH): agent-desktop starts it by its name, when it can be used.
-                # Never a shell or a script host: those are system() commands,
-                # which the reviewer rates.
-                # Nor a path or a file ("C:\x\tool.exe", "run.bat"): open()
-                # refuses programs, and a name here must not go round that.
-                if Path(wanted).stem in NOT_LAUNCHED or re.search(r'[\\/:]|\.\w{1,4}$', wanted):
-                    raise ActionError(f"Koli doesn't start {name} as an app")
-                if not self.backend.desktop_missing() and str(name or '').strip():
+                # A few built-in apps that have no shortcut (Notepad, Paint)
+                # start by name; nothing else (desktop.launchable, the same
+                # check as the loop's "open_app" step).
+                from .desktop import launchable
+                if launchable(str(name or '')) and not self.backend.desktop_missing():
                     self.ops.append({'op': 'open_app', 'name': str(name).strip(), 'launch': str(name).strip()})
                     return
                 raise ActionError(f"No app called “{name}” in the Start menu")

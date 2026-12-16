@@ -474,9 +474,9 @@ def to_picture(geometry: dict, bounds: Optional[dict]) -> Optional[tuple]:
     return round(px), round(py)
 
 
-# The smallest named control under a point of the screen (the button, not the
-# toolbar around it), or None.
-def control_at(hits: List[dict], x: int, y: int) -> Optional[dict]:
+# Every named control under a point of the screen, smallest first (the button,
+# then the toolbar around it).
+def controls_at(hits: List[dict], x: int, y: int) -> List[dict]:
     under = []
     for control in hits or []:
         b = control.get('bounds') or {}
@@ -486,7 +486,13 @@ def control_at(hits: List[dict], x: int, y: int) -> Optional[dict]:
             continue
         if bw > 0 and bh > 0 and bx <= x < bx + bw and by <= y < by + bh:
             under.append((bw * bh, control))
-    return min(under, key=lambda item: item[0])[1] if under else None
+    return [control for _, control in sorted(under, key=lambda item: item[0])]
+
+
+# The smallest named control under a point, or None.
+def control_at(hits: List[dict], x: int, y: int) -> Optional[dict]:
+    under = controls_at(hits, x, y)
+    return under[0] if under else None
 
 
 # Other names some apps go by when spoken ("edge" is the process "msedge").
@@ -687,6 +693,27 @@ def _perform_point(op: dict, call) -> tuple:
     return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
 
 
+# ── Starting an app by name ──
+
+# agent-desktop's `launch` starts a bare name only from System32 or the
+# Windows folder (it can't start Store apps by name), and that is where the
+# shells and admin tools live (cmd, PowerShell, diskpart, shutdown...). So
+# only these harmless built-in apps are started by name; anything else is a
+# Start-menu shortcut or a system() command, which the reviewer rates. A name a
+# page talked the AI into can't reach more. {spoken name: program}.
+LAUNCHABLE = {'notepad': 'notepad', 'paint': 'mspaint', 'mspaint': 'mspaint', 'calculator': 'calc',
+              'calc': 'calc', 'character map': 'charmap', 'charmap': 'charmap', 'magnifier': 'magnify',
+              'magnify': 'magnify', 'on-screen keyboard': 'osk', 'osk': 'osk', 'wordpad': 'write',
+              'snipping tool': 'snippingtool', 'snippingtool': 'snippingtool'}
+
+
+# The program to start for a spoken name, or None when Koli doesn't start it
+# by name. One check for every way an app is started by name (a script's
+# open_app(), the loop's "open_app" step).
+def launchable(name: str) -> Optional[str]:
+    return LAUNCHABLE.get(' '.join(str(name or '').lower().replace('.exe', '').split()))
+
+
 # ── Waiting and the clipboard ──
 
 # A pause, or until a text shows in the app (a page that loads, "Saved").
@@ -778,7 +805,11 @@ def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep, headed:
     if action in ('clipboard_get', 'clipboard_set'):
         return _perform_clipboard(op, call)
     if action == 'launch':
-        envelope = call(['launch', '--activate', str(op.get('name') or app)])
+        name = str(op.get('name') or app).strip()
+        program_name = launchable(name)
+        if not program_name:
+            return 'failed', f"Koli doesn't start {name} by name: open it from the Start menu"
+        envelope = call(['launch', '--activate', '--', program_name])
         return ('done', '') if envelope.get('ok') else ('failed', message_of(envelope))
     if action in HEADED_ONLY and not headed:
         return 'failed', HEADED_OFF_MSG
