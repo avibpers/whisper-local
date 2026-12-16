@@ -34,6 +34,9 @@
 - **The reviewer cannot run beside the rehearsal:** it rates the operations the rehearsal produces. Dropped; the approved rules in Task 9 remove the call instead.
 - **No `agent.engine` setting yet.** A setting with one value shows nothing. `AgentRunner.handle(sentence)` is already the one interface; project B adds the setting with its second value.
 - **Streamed execution is not in this plan** (the spec lists it as droppable).
+- **No first look at the wake word.** In the log the wake word came 10 s before the sentence, and the writer now runs before Explore, so a look taken then is stale when it is needed. Part 4 keeps the window list and the local model ready instead; a look taken beside the writer can be judged later from the stopwatch's numbers.
+- **A planned control is still looked up in the rehearsal when its app is open.** Looking it up only when it runs would let the AI's own word for a control ("Place") pass the danger check and then press "Place order". Only a control that an earlier step makes appear stays unseen, and it is checked again by its real name before it is pressed (Task 8).
+- **Two files the spec did not list:** `agent/stopwatch.py` and `agent/known.py` (the owner's rule is to be asked before files are added; they are named in the hand-over).
 
 ## Review Focus
 
@@ -54,9 +57,9 @@
 | `src/koli/agent/skills.py` + `skills/*.md` (new) | Per-app instruction files and which ones a request gets |
 | `agent/runner.py` | The router |
 | `agent/planner.py` | Prompts: writer gets windows and skills; loop gets the new step and rule |
-| `agent/actions.py` | `window`, `desktop`, `write`, `send`; lazy `ui()` |
+| `agent/actions.py` | `window`, `desktop`, `write`, `send`; a control a step makes appear stays unseen |
 | `agent/policy.py` | `harmless`, `fingerprint`, own-words send |
-| `agent/desktop.py`, `agent/app_steps.py` | Explore: right window, confirmed focus, cheaper looks, chained steps, first look ready |
+| `agent/desktop.py`, `agent/app_steps.py` | Explore: right window, confirmed focus, cheaper looks, chained steps, the gated open-address step |
 | `agent/app_memory.py` | Recipes with slots |
 | `platform/{windows,macos}/window_focus.py` | Window list with desktops, desktop number, switch |
 
@@ -99,7 +102,10 @@ Stages with 0 s are left out of the line; `total` is from creation to `line()`.
 
 **Files:** Modify `agent/desktop.py` (`perform`, the `press` branch near line 816; reuse `_point_window_ready`); test `tests/test_agent_tools.py`.
 
-**Interfaces — Produces:** `desktop._window_in_front(op, call) -> Optional[str]`: `None` when the op's window (or app) was brought to the front and `list-windows` shows it focused, else the sentence to report. `_point_window_ready` calls it for its focus part.
+**Interfaces — Produces:**
+- `desktop.perform(op, call, sleep=time.sleep, headed=False, bring_front: Callable[[int], bool] = None)`. Every caller in `actions.py` and `app_steps.py` passes `backend.bring_front`.
+- `Backend.bring_front(hwnd: int) -> bool`: `window_focus.show_window(hwnd)` (Task 5 moves it out of `open_window`; for this task call `window_focus._bring_to_front` between `_begin_move()`/`_end_move()`), False when Windows refuses. This is the road "app Soul" already uses; it claims the last input first, which a background process needs. `FakeBackend.bring_front` returns what the test sets.
+- `desktop._window_in_front(op, call, bring_front) -> Optional[str]`: `None` when the op's window is in front, else the sentence to report. The handle is the number in the window id (`w-<hwnd>`); with only an app name, the id comes from `_main_window`. Without `bring_front` (tests, macOS) it falls back to agent-desktop's `focus-window` and its answer. `_point_window_ready` uses it for its focus part.
 
 - [ ] **Step 1: Failing tests** in `TestEveryControl`:
 
@@ -108,8 +114,9 @@ def test_key_not_pressed_when_focus_refused(self):
     calls = []
     def call(args):
         calls.append(args)
-        return {'ok': False, 'error': {'code': 'FOCUS_DENIED', 'message': 'denied'}} if args[0] == 'focus-window' else {'ok': True}
-    status, detail = desktop.perform({'op': 'ui', 'action': 'press', 'app': 'chrome', 'window': 'w-1', 'keys': 'ctrl+t'}, call, headed=True)
+        return {'ok': True}
+    status, detail = desktop.perform({'op': 'ui', 'action': 'press', 'app': 'chrome', 'window': 'w-1', 'keys': 'ctrl+t'},
+                                     call, headed=True, bring_front=lambda hwnd: False)
     self.assertEqual(status, 'skipped')
     self.assertIn("didn't let Koli", detail)
     self.assertFalse([a for a in calls if a[0] == 'press'])
@@ -124,7 +131,8 @@ def test_key_to_current_focus_still_pressed(self):
 ```
 - [ ] **Step 2:** Run; first test fails (`press` is called).
 - [ ] **Step 3:** Implement. Message: `Windows didn't let Koli bring {app} to the front: no key was pressed`.
-- [ ] **Step 4:** Run agent test modules; commit `fix(agent): no key press unless its window is in front`.
+- [ ] **Step 4: Live check (owner told first):** open a Notepad window of your own, put another window over it, and from a background process call `bring_front` on it, then agent-desktop's `focus-window` on it. Record which of the two Windows allows. If Koli's own is also refused from a script, stop and report: every key press in Explore depends on it.
+- [ ] **Step 5:** Run agent test modules; commit `fix(agent): no key press unless its window is in front`.
 
 ### Task 3: Explore works in the window you see, and looks cost less
 
@@ -142,7 +150,7 @@ def test_key_to_current_focus_still_pressed(self):
   - `_main_window` with windows `w-1` (not focused), `w-2` (not focused) and `order` giving `[2, 1]` returns `'w-2'`; with one focused it returns that one whatever the order.
   - `see(..., surfaces=False)` makes no `list-surfaces` call.
   - With `surfaces=True`, `list-surfaces` is called from a second thread while `snapshot` runs: the fake `call` records `threading.get_ident()` per command; assert the two idents differ.
-  - `AppSteps.run`: round 1's `focus-window --window-id <picked>` is called before the first `snapshot`; when it fails the run ends `FAILED` with "Windows didn't let Koli bring chrome to the front" and no model call was made.
+  - `AppSteps.run`: round 1 calls `backend.bring_front(<picked handle>)` before the first `snapshot`; when it fails the run ends `FAILED` with "Windows didn't let Koli bring chrome to the front" and no model call was made.
   - `AppSteps.run`: round 2 asks for surfaces only when round 1's last step was one of `MENU_OPENERS`.
 - [ ] **Step 2:** Run; all fail.
 - [ ] **Step 3:** Implement. `MENU_OPENERS = {'click', 'right_click', 'press', 'mouse_click', 'expand', 'select'}` in `app_steps.py`; round 1 always asks. The surfaces thread is started with the painter thread and joined with `RUN_SECONDS`.
@@ -154,13 +162,16 @@ def test_key_to_current_focus_still_pressed(self):
 **Files:** Modify `agent/planner.py` (`STEP_RULES`, `STEP_ACTIONS`, `NO_CONTROL_ACTIONS`, `_step_fields`), `agent/app_steps.py` (`_op`, `_do`, `_round`, `NOT_REMEMBERED`), `agent/actions.py` (`ui_line`, `PAST`); tests in `tests/test_agent_tools.py`.
 
 **Interfaces — Produces:**
-- Step `{"action": "open_address", "text": "https://…"}` → internal action `open_url`, op `{'op': 'ui', 'action': 'open_url', 'app', 'url', 'name': url, 'live': True}`. Only `http://` or `https://`; anything else is refused in `parse_step` (the step is dropped). Done with `backend.open_path(url)`, never through agent-desktop. After it the loop forgets its pinned window (`window = None`) and waits 1.5 s. In `NOT_REMEMBERED`.
+- Step `{"action": "open_address", "text": "https://…"}` → internal action `open_url`, op `{'op': 'ui', 'action': 'open_url', 'app', 'url', 'name': <host only>, 'live': True}`. Only `http://` or `https://`; anything else is dropped in `parse_step`. Done with `backend.open_path(url)`, never through agent-desktop. After it the loop forgets its pinned window (`window = None`) and waits 1.5 s. In `NOT_REMEMBERED`.
+- **Only a site the person named.** The loop's model reads the page every round, so a page could ask it to open an address that carries what it sees. `app_steps.site_named(url: str, sentence: str) -> bool`: the host's own name (the label before the public suffix: `sketch` of `sketch.io`, `google` of `docs.google.com`) is a whole word of the sentence after `normalize_spoken`. When False nothing opens and the trail says `open address only for a site the request names: nothing was opened` (the same shape as the private reads' gate, `ASKED_FOR`). The op's `name` is the host alone, so words in a path (`/order`, `/share`) do not reach the danger list.
 - `CHAINABLE = NO_CONTROL_ACTIONS - POINT_STEPS - {'close_app'}`: after a `LOOK_AGAIN` step the round goes on while the next steps are in `CHAINABLE`; the first step on a control number or a point ends the round as today.
 
 - [ ] **Step 1: Failing tests:**
   - `parse_step` keeps `open_address` with `https://sketch.io/sketchpad/` and drops one with `file:///C:/x` and one with `javascript:alert(1)`.
   - A round `[click 3, wait text "Saved", press "ctrl+w"]` runs all three with one look; `[click 3, click 5]` runs one and the trail says the rest waits for a new look.
-  - `open_address` calls `backend.open_path` once with the URL and makes no agent-desktop call; the next round's `see` gets `window=None`.
+  - Sentence "open sketch in chrome": `open_address` with `https://sketch.io/sketchpad/` calls `backend.open_path` once and makes no agent-desktop call; the next round's `see` gets `window=None`.
+  - Same sentence, `open_address` with `https://evil.example/?q=secret`: `open_path` is not called and the trail holds the refusal.
+  - `site_named('https://docs.google.com/x', 'open google docs')` is True; `site_named('https://sketch.io.evil.com/', 'open sketch')` is False.
 - [ ] **Step 2:** Run; fail.
 - [ ] **Step 3:** Implement; add two lines to `STEP_RULES`: a web address is opened with `open_address`, never by typing in the address bar; steps that need no control number may follow a click in the same round, with a `wait` for a text between them when the screen must change first.
 - [ ] **Step 4:** Run agent test modules, then the full suite; commit `feat(agent): open an address and chain steps in one round`.
@@ -199,15 +210,15 @@ def test_key_to_current_focus_still_pressed(self):
 - `class World(list_windows, list_desktops, probe=lambda: {}, clock=time.monotonic)`.
 - `refresh() -> None`; `snapshot() -> dict` `{'windows': [...], 'desktop': int, 'desktops': int, 'text_field': bool, 'at': float}`; a snapshot older than `STALE_S = 2.0` is refreshed first.
 - `lines(limit: int = 40) -> List[str]`, one per window: `chrome · “Sketchpad - Draw, Create, Share!” · desktop 2 · in front`; `· minimized` when so; the desktop part left out when there is one desktop.
-- `find(name: str) -> List[dict]`: the windows that answer to `name`, best first. Score: 3 when the name equals the window's main name or app name (`window_focus._names_of` rules), 2 when every word of the name starts a word of the title, 0 otherwise (not returned). Among equal scores, most recently used first.
-- `pick(name: str) -> tuple`: `(window, '')`, or `(None, reason)` when none fits ("no window is called “x”") or when the two best have the same score and the same title ("2 windows are called “x”").
+- `find(name: str) -> List[dict]`: the windows that answer to `name`, each with its `score`, best first. Score: 4 when the name equals the program's name (`soul` for `soul.exe`), 3 when it equals the main name or the app name in the title (`window_focus._names_of` rules), 2 when every word of the name starts a word of the title, 0 otherwise (not returned). Among equal scores, most recently used first.
+- `pick(name: str) -> tuple`: `(window, '')` only when one window alone has the best score. No window: `(None, 'no window is called “x”')`. Two or more share the best score: `(None, '3 windows are called “x”: “title a”, “title b”, “title c”')` (at most three titles), so the writer can use more of a title's words or ask. It never chooses among equals: text may be written and sent into what it returns.
 - `Backend.world` (a `World` built from the platform; `FakeBackend.world` built from a list the test sets).
 
 - [ ] **Step 1: Failing tests:**
-  - `find('soul')` with a Soul app window and a Chrome window titled "Soul - Via · Inbox" returns both (each answers by its main name, score 3), the most recently used first; `pick('soul')` returns that first one, because the titles differ.
-  - `find('sketchpad draw')` returns the Chrome window titled "Sketchpad - Draw, Create, Share!" with score 2.
-  - `pick("dave's studio")` with two windows titled exactly "Dave's Studio - 🔴 2 things wait for you" returns `(None, '2 windows are called “dave's studio”')`.
+  - With `soul.exe` titled "Soul" and a Chrome window titled "Soul - Via · Inbox": `pick('soul')` returns the `soul.exe` window (score 4 against 3).
+  - With three Chrome windows "Dave's Studio - 🔴 2 things wait for you", "Dave's Studio - (2) Step review · Dave's Studio", "Dave's Studio - (2) slideshow from for organizations": `pick("dave's studio")` returns `(None, reason)` and the reason holds "3 windows" and the three titles; `pick("dave's studio step review")` returns the second.
   - `pick('nothing')` returns `(None, 'no window is called “nothing”')`.
+  - `find('sketchpad draw')` returns the window titled "Sketchpad - Draw, Create, Share!" with score 2.
   - `lines()` formats as above.
   - A second `snapshot()` within 2 s does not call `list_windows` again; one after 2.1 s does.
 - [ ] **Step 2–4:** Run, implement, run.
@@ -217,7 +228,7 @@ def test_key_to_current_focus_still_pressed(self):
 
 **Files:** Modify `agent/actions.py` (`Recorder.__init__`, `functions`, new methods, `describe`/`PAST`, `replay`), `agent/policy.py`, `agent/runner.py` (pass the sentence to `Recorder`); tests in `tests/test_agent.py` (`RehearsalTests`, `PolicyTests`, `ReplayTests`).
 
-**Interfaces — Consumes:** `Backend.world.pick`, `window_focus.show_window`, `switch_desktop` (through new `Backend.show_window(hwnd)`, `Backend.switch_desktop(n)`, `Backend.front_window() -> int`, `Backend.press_enter() -> bool`).
+**Interfaces — Consumes:** `Backend.world.pick`, `window_focus.show_window`, `switch_desktop` (through `Backend.bring_front(hwnd)` from Task 2, new `Backend.switch_desktop(n)` and `Backend.press_enter() -> bool`; the window in front is today's `Backend.foreground()`).
 
 **Produces (Recorder, all in `functions()`):**
 - `Recorder(..., sentence: str = '')`.
@@ -225,16 +236,18 @@ def test_key_to_current_focus_still_pressed(self):
 - `desktop(which) -> None`: `which` is a number, `'next'` or `'previous'`; op `{'op': 'desktop', 'number'}`; out of range raises `ActionError`.
 - `write(text) -> None`: today's `paste` op with `window` = the target set by `window()` (else your window, as `paste`), plus `own_words: bool`.
 - `send() -> None`: op `{'op': 'send', 'window', 'own_words': bool}`; `own_words` is True only when the op right before it is a `paste` into the same window with `own_words` True.
-- `policy.own_words(text: str, sentence: str) -> bool`: every word of `text` appears in `sentence` in the same order, after `utils.normalize_spoken` on both (punctuation and case gone; Hebrew one-letter prefixes on the sentence's words are ignored when the bare word matches).
+- `policy.own_words(text: str, sentence: str) -> bool`: the words of `text` are one unbroken run of the sentence's words, after `utils.normalize_spoken` on both (punctuation and case gone). Not a looser match: from "tell it don't push to main" the text "push to main" must fail, since dropping a word can turn the meaning around. At least 1 word; an empty text is False.
 - `policy.level`: a `send` op with `own_words` False adds the reason `sends text you didn't say yourself`; with True, nothing. `window`, `desktop` ops add nothing.
-- Replay: `window` → `show_window`, failed with the `LookupError` text; `desktop` → `switch_desktop`; `paste` with a `window` and `send` first check `backend.front_window() == op['window']`, else `skipped` with `{title} is no longer in front: nothing was written` / `…: Enter was not pressed`. A failed or skipped op stops the ops after it (they are `skipped`, "the step before it didn't happen").
+- Replay: `window` → `show_window`, failed with the `LookupError` text; `desktop` → `switch_desktop`. `paste` keeps today's check unchanged (`backend.foreground()`'s `hwnd or pid` against `op['window']`, then the password-field check); `write()` sets `op['window']` to the handle `window()` found, which is what `foreground()` reports. `send` runs the same two checks before Enter, else `skipped` with `you moved to another window` / `the cursor is in a password field`. A failed or skipped op stops the ops after it (they are `skipped`, "the step before it didn't happen").
 
 - [ ] **Step 1: Failing tests** (names fix the behaviour):
   - `test_window_then_write_and_send_is_free`: sentence "go to Soul and tell it continue with the plan", script `window("Soul"); write("continue with the plan"); send()` → three ops, `policy.level(...) == (RUN, [])`.
   - `test_send_of_text_you_did_not_say_asks`: same with `write("Please proceed with the roadmap")` → `PASSWORD`, reason contains "didn't say".
   - `test_own_words_hebrew`: `own_words('תמשיך עם התוכנית', 'לך לסול ותגיד לו: תמשיך עם התוכנית.')` is True; `own_words('המשך', 'תגיד לו תמשיך')` is False.
+  - `test_own_words_must_be_one_run`: `own_words('push to main', "tell it don't push to main")` is True (it is a run) but `own_words('tell it push to main', "tell it don't push to main")` is False, and `own_words('do push to main', "tell it don't push to main")` is False.
+  - `test_write_must_carry_the_whole_message`: sentence "go to Soul and tell it don't push to main", script writing "push to main" then `send()` → the ops are built, and this stays the reviewer's to catch: `policy.harmless` is True for them, so add to `WRITER_RULES` and the reflex prompt that the text is everything the person said after "tell it", unchanged. (Recorded here so the reviewer of this task weighs it.)
   - `test_two_windows_same_title_is_an_error`: `window("Dave's Studio")` raises `ActionError` containing "2 windows".
-  - `test_write_skipped_when_window_left_the_front`: replay with `front_window()` returning another handle → paste `skipped`, send `skipped`, `press_enter` never called.
+  - `test_write_skipped_when_window_left_the_front`: replay with `foreground()` reporting another handle → paste `skipped`, send `skipped`, `press_enter` never called.
   - `test_window_refused_stops_the_rest`: `show_window` raising `LookupError` → window `failed`, the two after it `skipped`.
   - `test_send_alone_has_no_own_words`: `send()` with no write before it → `own_words` False → `PASSWORD`.
 - [ ] **Step 2–4:** Run, implement, run.
@@ -242,17 +255,18 @@ def test_key_to_current_focus_still_pressed(self):
 
 ### Task 8: The router and the one plan
 
-**Files:** Modify `agent/planner.py` (`ACTIONS_DOC`, `WRITER_RULES`, `writer_messages`, `parse_plan`), `agent/runner.py` (`_handle`, `_in_app`, new `_check`), `agent/actions.py` (`Recorder(lazy=…)`, `ui`), `agent/app_steps.py` (`run(..., done=())`); tests in `tests/test_agent.py` (`RunnerTests`, `HandOffTests`).
+**Files:** Modify `agent/planner.py` (`ACTIONS_DOC`, `WRITER_RULES`, `writer_messages`, `parse_plan`), `agent/runner.py` (`_handle`, `_in_app`, new `_check`), `agent/actions.py` (`_changed_app_before`), `agent/desktop.py` (`perform`: the real-name check), `agent/app_steps.py` (`run(..., done=())`); tests in `tests/test_agent.py` (`RunnerTests`, `HandOffTests`).
 
 **Interfaces — Consumes:** `World.lines()`, Task 7's actions, `Stopwatch`.
 
 **Produces:**
 - `planner.writer_messages(..., windows: List[str] = (), skills: str = '')`: the window lines under "Open windows (most recent first):", the skills text under "How these apps work:".
 - `parse_plan` returns also `check`: `{'window': str}` or `{'text': str, 'app': str}` or `{}`.
-- `Recorder(..., lazy: bool = False)`: with `lazy`, `ui(app, name, role)` does not search; it returns `Element(found=False)` and the control is found when the step runs (the existing unseen path). `ui_find` is unchanged (it reads).
+- `Recorder.ui()` keeps looking the control up in the rehearsal whenever its app is open: the op then carries the control's real name, which is what the danger list judges. What changes: `_changed_app_before(app)` also counts a `window`, `open` or `desktop` op earlier in the script, so a control that such a step makes appear is accepted unseen (`seen: False`) instead of failing the plan.
+- **An unseen control is judged by its real name before it is pressed.** In `desktop.perform`, when an op with `seen: False` is found at run time, `policy.ui_dangers` runs on the name found; a hit, or a found name that differs from the planned one for an op that was not rated by the reviewer, gives `skipped` with `it is called “{found name}”: not pressed without a check`. (`policy.harmless` in Task 9 is False for every `seen: False` op, so they are also rated by the reviewer as today.)
 - `AgentRunner._check(check: dict) -> bool`: `window` → the front window's title contains the words (through `backend.world`, refreshed); `text` → `backend.desktop(['wait', '--text', text, '--app', app, '--timeout', '3000'])` is ok; `{}` → True. Timed as `'check'`.
 - `_in_app(sentence, spoken, opened=False, done: List[str] = ())` → `AppSteps.run(sentence, app, recent, done=done)`: `done` seeds the trail as "already done: …".
-- `_handle` order: (Reflex, Part 3) → writer → `_run_script(..., lazy=True)` → `_check` → Explore when: the plan names `app` (as today), a `ui` op ended `failed`/`skipped`, or the check is False. The block that sent a request naming an open app straight to the loop (`in_app = desktop.named_app(...)`) is deleted; `other_apps` stays `'available'`.
+- `_handle` order: (Reflex, Part 3) → writer → `_run_script` → `_check` → Explore when: the plan names `app` (as today), a `ui` op ended `failed`/`skipped`, or the check is False. The block that sent a request naming an open app straight to the loop (`in_app = desktop.named_app(...)`) is deleted; `other_apps` stays `'available'`.
 - `self.speed = 'plan'` unless Explore ran (`'explore'`).
 
 `WRITER_RULES` additions (exact intent; wording is the builder's): a web address is opened with `open()`; a window is brought up with `window()` using a name from the list, never guessed; to tell another window something: `window()`, `write()`, `send()`; set `"check"` to what should be true after; name `"app"` only when the request needs looking inside an app.
@@ -260,7 +274,8 @@ def test_key_to_current_focus_still_pressed(self):
 - [ ] **Step 1: Failing tests:**
   - `test_open_site_in_chrome_is_one_plan`: sentence "open Chrome and open Sketch in the Chrome", Chrome open, fake writer answers `open("https://sketch.io/sketchpad/")` → one model call, `backend.opened == ['https://sketch.io/sketchpad/']`, no agent-desktop `snapshot`, speed `'plan'`.
   - `test_writer_sees_window_titles`: the writer's messages contain `“Soul - Via · Inbox”`.
-  - `test_missing_control_hands_the_rest_to_explore`: script `window("Soul"); ui_click(ui("soul", "Continue"))`, the control not there at replay → `AppSteps.run` called with `done` holding the window line.
+  - `test_missing_control_hands_the_rest_to_explore`: script `window("Soul"); ui_click(ui("soul", "Continue"))`, the control not there in the rehearsal nor at replay → the plan is accepted, the click is `skipped`, and `AppSteps.run` is called with `done` holding the window line.
+  - `test_unseen_control_with_a_dangerous_real_name_is_not_pressed`: script `window("Shop"); ui_click(ui("shop", "Place"))`, at replay the only match is “Place order” → `skipped`, no `click` call was made.
   - `test_failed_check_goes_to_explore`, `test_passed_check_ends_the_request`.
   - Update `HandOffTests` that assert the old "named app goes to the loop first" order: the new expected order is writer first.
 - [ ] **Step 2–4:** Run, implement, run agent modules and the full suite.
@@ -272,12 +287,13 @@ def test_key_to_current_focus_still_pressed(self):
 
 **Interfaces — Produces:**
 - `policy.HARMLESS_UI = {'click', 'focus', 'hover', 'scroll', 'scroll_to', 'expand', 'collapse', 'wait', 'window_focus', 'window_minimize', 'window_maximize', 'window_restore', 'window_move', 'window_resize'}`.
-- `policy.harmless(op: dict) -> bool`: `open` with a `url`; `open_app`; `window`; `desktop`; `paste` and `send` with `own_words`; a `ui` op whose action is in `HARMLESS_UI` and for which `ui_dangers` over name, option, `to_name`, `under` finds nothing. Everything else False (every `system` op, `close_app`, `set_text`, `type`, `press`, points).
+- `policy.harmless(op: dict) -> bool`: `open` with a `url`; `open_app`; `window`; `desktop`; `paste` and `send` with `own_words`; a `ui` op that was seen in the rehearsal (`seen` True), whose action is in `HARMLESS_UI` and for which `ui_dangers` over name, option, `to_name`, `under` finds nothing. Everything else False (every `system` op, `close_app`, `set_text`, `type`, `press`, points).
 - In `_run_script`: harmless `ui` ops get `risk='read'`; `commands` (what the reviewer rates) is the system and ui ops that are not harmless; the reviewer is called only when `commands` is non-empty or `review and policy.changes_anything([op for op in ops if not policy.harmless(op)])`.
 - `policy.fingerprint(ops) -> str`: sha1 over each op's kind and what it acts on (`command`; ui `action`, `app`, `name`, `role`; `window` exe and title; file ops' kind only). Texts written are not in it.
 - `class Known(folder: Path = None)` at `<data>/agent/known.json`: `get(sentence) -> Optional[dict]` by `app_memory.normalize`; `add(sentence, script, check, fingerprint, ratings)`; `forget(sentence)`; at most 300, oldest out. `ratings`: for each rated op in order, `{'risk', 'explain', 'risk_reason', 'undo'}` as the reviewer gave them.
 - `_run_script(..., known: dict = None)`: when the rehearsal's `fingerprint` equals `known['fingerprint']`, the stored ratings are put on the ops and the reviewer is not called; when it differs, the reviewer runs as usual and the entry is replaced. A stored rating never skips the password: `policy.level` runs on the ops every time.
-- Saved after a run when: every result is `done`, the reviewer said it matches (or was not needed), no question was asked, it follows no earlier action, and there is at least one op.
+- Saved after a run when: every result is `done`, the check held, the reviewer said it matches (or was not needed), no question was asked, the writer was given no earlier conversation and no follow-on action for this request, the writer's call could not search the web, and there is at least one op. (A script written from a web search or from the conversation holds what was true then; the bare sentence must not bring it back.)
+- Forgotten (`forget`) when a run from the store fails, skips a step or fails its check, and when the owner presses Undo on a run that came from it.
 - `run_saved` uses the same store with the command's phrase as the key.
 
 - [ ] **Step 1: Failing tests:**
@@ -286,7 +302,9 @@ def test_key_to_current_focus_still_pressed(self):
   - `test_rated_once`: a script with a `system` read command: first run calls writer + reviewer; the same sentence again makes **no** model call and runs; the bubble lines are the same.
   - `test_changed_operations_are_reviewed_again`: second rehearsal yields a different command → the reviewer is called; the stored entry is replaced.
   - `test_dangerous_rating_asks_every_time`: stored rating `danger` → the approval is asked on the repeat too.
-  - `test_failed_run_is_not_kept`.
+  - `test_failed_run_is_not_kept`; `test_run_after_a_web_search_is_not_kept`; `test_run_inside_a_conversation_is_not_kept`.
+  - `test_known_script_that_fails_is_forgotten`: a stored script whose window is gone → the request goes on to the writer and `Known.get` is None after.
+  - `test_undo_forgets`.
 - [ ] **Step 2–4:** Run, implement (the lookup happens at the top of `_handle`: a `Known` hit goes straight to `_run_script(known=…)` with `self.speed = 'reflex'`), run agent modules and the full suite.
 - [ ] **Step 5:** Update `docs/design/voice-agent.md` (the three speeds, what is reviewed, rated once, the new actions), `docs/project-index.md` (AI Actions row), `CHANGELOG.md`. Commit `feat(agent): reviewer only where it decides; a request rated once`.
 - [ ] **Step 6: Live check with the owner** (he restarts Koli): "open sketch.io in Chrome", "go to Soul" and a write-and-send into a test window. Report the three timing lines. Merge to `master` and push as in Task 4 Step 6.
@@ -322,7 +340,7 @@ def test_key_to_current_focus_still_pressed(self):
 - `reflex.messages(sentence: str, window_lines: List[str], recipes: List[str]) -> list`.
 - `reflex.parse(text: str) -> Optional[List[dict]]`: `{"calls": [{"do": "window", "name": "Soul"}, {"do": "write", "text": "…"}, {"do": "send"}]}` → the list; `{"calls": []}`, an unknown `do`, a missing field or unreadable text → `None`. Allowed `do`: `window(name)`, `desktop(which)`, `write(text)`, `send`, `open(url)`, `recipe(id, values)`. At most 6 calls.
 - `reflex.to_script(calls) -> str`: one script line per call, arguments written with `repr()`. `open` only for `http(s)://`.
-- `_handle`: after the `Known` lookup and before the writer: when a reflex model is set, ask it; a parsed answer runs through `_run_script(review=False, lazy=True)`. If the rehearsal raises (no such window, two windows) or the policy says `PASSWORD`, nothing runs and the request goes to the writer with no message shown. `self.speed = 'reflex'`.
+- `_handle`: after the `Known` lookup and before the writer: when a reflex model is set, ask it; a parsed answer runs through `_run_script(review=False)`. If the rehearsal raises (no such window, two windows) or the policy says `PASSWORD`, nothing runs and the request goes to the writer with no message shown. `self.speed = 'reflex'`.
 
 The prompt (the builder writes it) must say: answer `{"calls": []}` unless the whole request is covered by these calls; a window name must come from the list; the text of `write` is the person's own words, unchanged.
 
@@ -358,18 +376,17 @@ The prompt (the builder writes it) must say: answer `{"calls": []}` unless the w
 
 ### Task 13: Ready at the wake word
 
-**Files:** Modify `agent/runner.py`, `agent/app_steps.py`, `state_manager.py` (where the wake word is reported heard, near the `Wake word heard` log and the runner built at line ~2076); tests in `tests/test_agent.py`.
+**Files:** Modify `agent/runner.py`, `state_manager.py` (where the wake word is reported heard, near the `Wake word heard` log; the runner is built near line 2076); tests in `tests/test_agent.py`.
 
 **Interfaces — Produces:**
-- `AgentRunner.prepare() -> None`: returns at once; on a daemon thread refreshes `backend.world` and, when "Use other apps" is on and the front app is not Koli, runs `desktop.see` for the front window and keeps `(window_id, view, at)`.
-- `AgentRunner._ready_view(window_id) -> Optional[dict]`: that view when it is for this window and younger than `READY_VIEW_S = 10.0`; given once (then cleared).
-- `AppSteps(..., first_view: Callable[[str], Optional[dict]] = None)`: round 1 uses it instead of `desktop.see` when it returns a view.
-- `prepare()` does nothing while `self.busy`.
+- `AgentRunner.prepare() -> None`: returns at once; on a daemon thread refreshes `backend.world` and, when a reflex model is set, makes sure it is loaded (use the call smart correction uses to load its local model without waiting; read `smart_correction.py` for it. If there is none, one `complete('reflex', …)` with a one-word message and `timeout=10`).
+- `World.STALE_S` does not apply to a snapshot `prepare()` took less than `PREPARED_S = 15.0` ago: the first read in `_handle` uses it, then refreshes in the background.
+- `prepare()` does nothing while `self.busy`, and never raises.
 
-- [ ] **Step 1: Failing tests:** `prepare()` then a loop in the same window makes one `snapshot` call in total for round 1 (the prepared one); a view for another window is not used; a view 11 s old is not used; `prepare()` while busy starts no thread; an exception in the prepared look is swallowed and logged.
+- [ ] **Step 1: Failing tests:** `prepare()` then `handle()` 9 s later lists the windows once in total before the first model call; `prepare()` while busy starts no thread; an exception inside the prepared work is swallowed and logged; with no reflex model set, no `'reflex'` call is made.
 - [ ] **Step 2–4:** Run, implement, run the full suite.
 - [ ] **Step 5:** Call `runner.prepare()` from the wake-word path in `state_manager.py` (not from the command hotkey: there the sentence is already spoken).
-- [ ] **Step 6:** Docs, commit `feat(agent): ready when the wake word is heard`, final live check with the owner: the timing lines of five of his own requests, compared with the 2026-12-16 baseline in the spec. Merge, push, set the task `merged`, update the memory files (`agent-desktop.md` or a new `agent-speed.md`, and `MEMORY.md`).
+- [ ] **Step 6:** Docs, commit `feat(agent): ready when the wake word is heard`, final live check with the owner: the timing lines of five of his own requests, compared with the 2026-12-16 baseline in the spec. From those numbers, say whether a look taken beside the writer would pay. Merge, push, set the task `merged`, update the memory files (`agent-desktop.md` or a new `agent-speed.md`, and `MEMORY.md`).
 
 ---
 
