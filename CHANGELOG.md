@@ -5,6 +5,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
 ## [Unreleased]
 
 ### Added
+- **AI actions open a web address.** "Open Chrome and open Sketch" no longer types into the
+  address bar for eight rounds: the step loop has an open-address step, used only for a
+  site your request names, and steps that need no control number (a key press, a wait,
+  an address) may follow a click in the same round. Every request also logs one timing
+  line (plan, AI, look, act).
 - **Koli uses every control in your apps, the mouse too.** Working in an app, she can now
   click, drag and draw at any spot she sees in the window's picture, not only on named
   buttons: a drawing canvas, a map, a game, an icon with no label. "Draw a house" draws
@@ -122,6 +127,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
 - **A word already in the chat is no longer thrown away online.** Saying "תודה רבה" in a
   chat that already had it was dropped as Whisper "repeating its prompt", after the online
   model had transcribed it and been paid. That guard is for local Whisper only now.
+- **AI actions could press keys into the wrong window.** A refused focus was ignored and
+  the keys went to whatever app was in front. Keys and points now go only into a window
+  Koli has confirmed is in front; otherwise the step is skipped and she says so.
 - **Online transcription keeps to the languages you speak.** With Hebrew and English set,
   Gemini wrote a one-word clip in Hindi. An online answer in a language outside
   "Languages I speak" is now asked again in your chat's language (or your first one), and

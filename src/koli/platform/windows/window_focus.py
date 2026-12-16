@@ -189,10 +189,27 @@ def open_window(name: str) -> None:
         raise LookupError(f"no open app is called “{name}”")
     if hwnd == _user32.GetForegroundWindow():
         return
+    if not show_window(hwnd):
+        raise LookupError(f"Windows didn't let Koli switch to “{name}”")
+
+
+# The handles of an app's windows, the ones on the desktop you're looking at
+# first, each group most recently used first: "the window you see" for an app
+# with many (thirteen Chrome windows). `exe` may be "chrome" or "Chrome.exe".
+def window_order(exe: str) -> list:
+    wanted = exe.strip().lower()
+    wanted = wanted if wanted.endswith('.exe') else wanted + '.exe'
+    mine = [hwnd for hwnd, name, _ in _app_windows(every_desktop=True) if name == wanted]
+    here = [hwnd for hwnd in mine if _on_current_desktop(hwnd)]
+    return here + [hwnd for hwnd in mine if hwnd not in here]
+
+
+# Brings the window `hwnd` to the front and says whether it is there. The
+# move is announced, so auto-dictation doesn't take it for the user's own.
+def show_window(hwnd: int) -> bool:
     _begin_move()
     try:
-        if not _bring_to_front(hwnd):
-            raise LookupError(f"Windows didn't let Koli switch to “{name}”")
+        return _bring_to_front(hwnd)
     finally:
         _end_move()
 

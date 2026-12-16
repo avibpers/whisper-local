@@ -13,9 +13,12 @@ import logging
 import re
 import threading
 import time
+import urllib.parse
 from typing import Callable, List, Optional
 
 from . import actions, app_memory, desktop, planner, policy
+from .stopwatch import Stopwatch
+from .. import utils
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +31,18 @@ RAN, FAILED, CANCELLED, NOT_HERE = 'ran', 'failed', 'cancelled', 'not_here'
 # Steps a recipe can't replay by label (see _end).
 NOT_REMEMBERED = planner.POINT_STEPS | {'drag', 'window_move', 'window_resize', 'wait', 'clipboard_get',
                                         'open_surface', 'dismiss_notification', 'notification_action',
-                                        'notifications', 'launch'}
+                                        'notifications', 'launch', 'open_url'}
+KNOWN_SUBDOMAINS = {'www', 'm', 'app', 'docs', 'drive', 'mail', 'web', 'en', 'he'}   # the only labels before the site's name
+MAX_ADDRESS_PATH = 40         # characters of the path of an address the loop opens: a place, not a message
+OPEN_ADDRESS_SETTLE_S = 1.5   # the browser's moment to show the page before the next look
+
+# Hosts that hand out a name under their own domain (evil.github.io): there the
+# label before the suffix belongs to whoever registered it, not to the service.
+SHARED_HOST_SUFFIXES = ('github.io', 'gitlab.io', 'vercel.app', 'netlify.app', 'pages.dev', 'workers.dev',
+                        'web.app', 'firebaseapp.com', 'herokuapp.com', 'blogspot.com', 'appspot.com',
+                        'azurewebsites.net', 'onrender.com', 'glitch.me', 'repl.co')
+# Second-level labels under a country code ("co" in bbc.co.uk).
+_COUNTRY_SECOND_LEVEL = {'co', 'com', 'org', 'net', 'gov', 'ac', 'edu', 'or', 'ne', 'go'}
 
 # Steps that read what may be private, allowed only when the request's own
 # words clearly ask for it (English and Hebrew), as whole words: "message"
@@ -45,6 +59,58 @@ ASKED_FOR = {
         rf'|{_NO_HEBREW_BEFORE}(התראה|התראות|נוטיפיקציה|נוטיפיקציות){_NO_HEBREW_AFTER}', re.IGNORECASE),
 }
 
+# The site's own name in an address, and the labels in front of it: for
+# docs.google.com (["docs"], "google"), for www.bbc.co.uk (["www"], "bbc"), for a
+# shared host the page's name (evil.github.io -> ([], "evil")). ([], '') for an
+# address with no name (an IP number) or one that isn't clean.
+def site_parts(url: str) -> tuple:
+    clean = planner.web_address(url)         # the same reading the browser will have
+    host = (urllib.parse.urlsplit(clean).hostname or '').strip('.') if clean else ''
+    labels = host.split('.')
+    if len(labels) < 2 or all(label.isdigit() for label in labels):
+        return [], ''
+    position = len(labels) - 2
+    for suffix in SHARED_HOST_SUFFIXES:
+        tail = suffix.split('.')
+        if labels[-len(tail):] == tail and len(labels) > len(tail):
+            position = len(labels) - len(tail) - 1
+            break
+    else:
+        if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _COUNTRY_SECOND_LEVEL:
+            position = len(labels) - 3
+    return labels[:position], labels[position]
+
+
+# The site's own name in an address ("sketch" for sketch.io); '' when it has none.
+def site_label(url: str) -> str:
+    return site_parts(url)[1]
+
+
+# Whether the loop may open this address for this request: a site the request
+# names, with no query string or fragment, a short path and only usual subdomains, so nothing a page
+# put in the AI's mind (a secret, a token) can travel in the address.
+def address_allowed(url: str, sentence: str) -> bool:
+    clean = planner.web_address(url)
+    if not clean or not site_named(clean, sentence):
+        return False
+    parts = urllib.parse.urlsplit(clean)
+    if parts.query or parts.fragment or len(parts.path) > MAX_ADDRESS_PATH:
+        return False
+    # Labels in front of the site's name carry data as well as a path does:
+    # only the usual ones ("www", "docs") are allowed.
+    return all(label in KNOWN_SUBDOMAINS for label in site_parts(clean)[0])
+
+
+# Whether the request itself names the site of an address, as a whole word:
+# the loop's AI reads pages, and a page could ask it to open an address that
+# carries what it sees; only a site the person said is opened.
+def site_named(url: str, sentence: str) -> bool:
+    label = utils.normalize_spoken(site_label(url))
+    if not label:
+        return False
+    return re.search(rf'(?<!\w){re.escape(label)}(?!\w)', utils.normalize_spoken(sentence)) is not None
+
+
 # Words of a request that don't help find a control out of view.
 _COMMON = {'the', 'and', 'on', 'in', 'to', 'of', 'a', 'my', 'it', 'is', 'for', 'with', 'please', 'את', 'של', 'על', 'ב'}
 
@@ -56,7 +122,8 @@ class AppSteps:
     # AI may see the app's window; `cancel`: set when you cancel.
     def __init__(self, complete: Callable, backend: actions.Backend, memory: app_memory.AppMemory,
                  say: Callable, approve: Callable, cancel: threading.Event,
-                 pictures: Callable[[], bool] = lambda: True, clock: Callable[[], float] = time.monotonic):
+                 pictures: Callable[[], bool] = lambda: True, clock: Callable[[], float] = time.monotonic,
+                 watch: Stopwatch = None, sleep: Callable[[float], None] = time.sleep):
         self.complete = complete
         self.backend = backend
         self.memory = memory
@@ -65,6 +132,9 @@ class AppSteps:
         self.cancel = cancel
         self.pictures = pictures
         self.clock = clock
+        self.watch = watch or Stopwatch()       # the request's stopwatch: looking, asking the AI, doing
+        self.sleep = sleep
+        self.opened_address = False             # an address was opened: the pinned window is not the one to look in
 
     # One request in `app` (its running name). `recent`: the conversation so far
     # ({'you', 'koli'} turns) so references like "dial this number" make sense.
@@ -96,7 +166,16 @@ class AppSteps:
                 return self._end(FAILED, f"It took longer than {int(TIME_LIMIT_S)} seconds")
             self.say('thinking', f"Looking at {app}…" if round_no == 1 else f"Looking at {app} again…")
             try:
-                view = desktop.see(self.backend.desktop, app, words, picture=self.pictures(), window=window)
+                with self.watch.stage('look'):
+                    if round_no == 1:
+                        # The window you see, in front, before anything is read.
+                        window, refusal = self._window_in_view(app)
+                        if refusal:
+                            return self._end(FAILED, refusal)
+                    # Open menus are read on every look (beside the controls, so it
+                    # costs no time): the danger check must see what a step lands on.
+                    view = desktop.see(self.backend.desktop, app, words, picture=self.pictures(), window=window,
+                                       order=self.backend.window_order)
             except desktop.DesktopError as e:
                 return self._end(FAILED, str(e))
             window = view.get('window') or window
@@ -105,8 +184,9 @@ class AppSteps:
             view['pointing'] = bool(view.get('geometry')) and headed
             view['screens'] = screens
             started = self.clock()
-            answer = self.complete('commands', planner.step_messages(
-                sentence, view, self.trail, worked_before, round_no, MAX_ROUNDS, recent=recent), json=True)
+            with self.watch.stage('ai'):
+                answer = self.complete('commands', planner.step_messages(
+                    sentence, view, self.trail, worked_before, round_no, MAX_ROUNDS, recent=recent), json=True)
             if self.cancel.is_set():
                 return self._end(CANCELLED, '')
             if not answer.ok:
@@ -124,6 +204,9 @@ class AppSteps:
                 return self._end(FAILED, step['stuck'] or 'The AI gave no step', learned=bool(step['stuck']))
             before = len(self.ops)
             ran_all = self._round(view, step)
+            if self.opened_address:
+                # The browser may have made a window or tab of its own: look again, pinned to none.
+                window, self.opened_address = None, False
             if ran_all == CANCELLED:
                 return self._end(CANCELLED, '', told=True)
             if ran_all and step['final']:
@@ -135,14 +218,34 @@ class AppSteps:
                 return self._end(FAILED, f"The AI couldn't find what to press in {app}")
         return self._end(FAILED, f"Not finished after {MAX_ROUNDS} looks at {app}")
 
+    # The app's window you'd see (the focused one, else the most recently used
+    # one in view), brought to the front. (window id or None, why not): None
+    # with no reason when the program can't name a window (the app is read by
+    # name, as before); steps that send keys or points bring their window up
+    # again themselves.
+    def _window_in_view(self, app: str) -> tuple:
+        window = desktop._main_window(self.backend.desktop, app, self.backend.window_order)
+        handle = desktop._window_handle(window)
+        if handle is None:
+            return None, ''
+        if not self.backend.bring_front(handle):
+            return None, f"Windows didn't let Koli bring {app} to the front"
+        return window, ''
+
     # ── A round's steps ──
 
     # Runs the steps in order. True when all ran and the screen was looked at
-    # for each (no click came before another step); CANCELLED when you said no.
+    # for each (nothing that needs the control list or a point came after a
+    # step that changed the screen); CANCELLED when you said no. Steps that
+    # need neither (a key press, a wait, an address) follow a click without a look.
     def _round(self, view: dict, step: dict):
         by_number = {control['n']: control for control in view['controls']}
         steps = step['steps']
-        for i, wanted in enumerate(steps):
+        screen_changed = False
+        for wanted in steps:
+            if screen_changed and wanted['action'] not in planner.CHAINABLE:
+                self.trail.append('the steps after that step were left for after a new look')
+                return False
             if wanted['action'] in ASKED_FOR and not ASKED_FOR[wanted['action']].search(self.sentence or ''):
                 # Your clipboard and notifications may hold a password or a
                 # code: read only when your own words ask, never because a
@@ -152,6 +255,12 @@ class AppSteps:
                 return False
             if wanted['action'] in planner.POINT_STEPS and not view.get('pointing'):
                 self.trail.append('a step at a point needs the picture and the keyboard and mouse fallback: nothing was done')
+                return False
+            if wanted['action'] == 'open_url' and not address_allowed(wanted['text'], self.sentence or ''):
+                # Never an address a page put in the AI's mind: only a site named in the request,
+                # with nothing in it but a short path.
+                self.trail.append('open address only for a site the request names, with a short path and '
+                                  'nothing after it: nothing was opened')
                 return False
             if wanted['action'] in planner.NO_CONTROL_ACTIONS:
                 op = self._op(view, None, wanted)
@@ -171,10 +280,15 @@ class AppSteps:
                 return CANCELLED
             if status != 'done':
                 return False
-            # A click, key press, drag or close may change the screen: look again first.
-            if op['action'] in planner.LOOK_AGAIN and i < len(steps) - 1:
-                self.trail.append('the steps after that step were left for after a new look')
-                return False
+            # A click, key press, drag or close may change the screen: what needs
+            # the control list or a point waits for a new look. An opened
+            # address changes the window itself: nothing goes on without one.
+            if op['action'] == 'open_url':
+                if wanted is not steps[-1]:
+                    self.trail.append('the steps after that step were left for after a new look')
+                    return False
+            elif op['action'] in planner.LOOK_AGAIN:
+                screen_changed = True
         return True
 
     # The step as Koli's own op (the same shape as a script's ui step, so the
@@ -182,6 +296,11 @@ class AppSteps:
     def _op(self, view: dict, control: Optional[dict], wanted: dict) -> dict:
         op = {'op': 'ui', 'action': wanted['action'], 'app': self.app, 'seen': True, 'live': True,
               'risk': wanted['risk']}
+        if control is None and wanted['action'] == 'open_url':
+            # Named by its host alone: words in the path ("/order", "/share") are not a control's name.
+            host = urllib.parse.urlsplit(wanted['text']).hostname or ''
+            op.update(name=host, role='', ref='', url=wanted['text'])
+            return op
         if control is None:
             op.update(name=wanted.get('keys') or self.app, role='', ref='')
             if view.get('window'):
@@ -289,7 +408,14 @@ class AppSteps:
             return CANCELLED
         self.say('working', doing or line, lines=[line])
         headed = bool(getattr(self.backend, 'headed_enabled', lambda: False)())
-        status, detail = desktop.perform(op, self.backend.desktop, headed=headed)
+        # Only the machine's work counts as 'act': waiting for your password or
+        # click (above) is your time, not Koli's.
+        with self.watch.stage('act'):
+            if op['action'] == 'open_url':
+                status, detail = self._open_address(op)
+            else:
+                status, detail = desktop.perform(op, self.backend.desktop, headed=headed,
+                                                  bring_front=self.backend.bring_front)
         entry = {'op': 'ui', 'status': status, 'detail': detail, 'undo': None}
         if status == 'done':
             entry['undo'] = actions._ui_undo(op)
@@ -302,6 +428,18 @@ class AppSteps:
                           + (f': “{read}”' if read else ''))
         logger.info(f"AI action: {line}: {status}{f' ({detail})' if detail else ''}")
         return status
+
+    # An address opened with the system's own way of opening a link (the default
+    # browser), never through agent-desktop. Then the page gets a moment, and the
+    # loop forgets the window it had pinned: the browser may have made its own.
+    def _open_address(self, op: dict) -> tuple:
+        try:
+            self.backend.open_path(op['url'])
+        except Exception as e:
+            return 'failed', str(e) or e.__class__.__name__
+        self.opened_address = True
+        self.sleep(OPEN_ADDRESS_SETTLE_S)
+        return 'done', ''
 
     # ── From memory ──
 

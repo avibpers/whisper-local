@@ -135,7 +135,7 @@ class ChatSession:
                 self.state = 'working'
                 self._cancel_timer()
         elif phase in FINISHED:
-            self._add('koli', text, phase, lines=payload.get('lines') or [])
+            self._add('koli', text, phase, lines=payload.get('lines') or [], speed=payload.get('speed') or '')
 
     # ── For the page ────────────────────────────────────────────────────────
 

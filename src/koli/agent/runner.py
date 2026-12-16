@@ -20,6 +20,7 @@ from .app_memory import AppMemory
 from .approval import Approval
 from .desktop import UNCONFIRMED
 from .journal import REPEATS_TO_OFFER, Journal, signature
+from .stopwatch import Stopwatch
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,10 @@ ANSWERED = 'answered'
 # this many characters (a long translation needn't travel whole every time).
 CONVERSATION_S = 1800.0
 CONVERSATION_ANSWER_CHARS = 1500
+
+# The phases that end a request: each carries the speed it ran at ('reflex',
+# 'plan' or 'explore') for the chat to show.
+FINAL_PHASES = ('done', 'failed', 'not_understood', 'nothing', 'undone', 'cancelled', 'needs_password', 'offer_save')
 
 
 # Whether a spoken answer is a yes ("Yes.", "yeah, that one", "כן").
@@ -84,16 +89,26 @@ class AgentRunner:
         self._cancel = threading.Event()
         self._click = threading.Event()
         self.busy = False
+        self.watch = Stopwatch()
+        self.speed = 'plan'
+
+    # A new stopwatch and the default speed for the request that starts now.
+    # `speed` is set by whichever path finishes it: 'plan' (the writer's script
+    # or answer), 'explore' (step by step in an app), later 'reflex'.
+    def _start_watch(self):
+        self.watch = Stopwatch()
+        self.speed = 'plan'
 
     # Calls `self.complete`, passing `web=True` when requested and supported by
     # the callback (test fakes often accept only `(feature, messages, json=)`).
     def _complete(self, feature: str, messages: list, json: bool = True, web: bool = False):
-        if web:
-            try:
-                return self.complete(feature, messages, json=json, web=True)
-            except TypeError:
-                pass
-        return self.complete(feature, messages, json=json)
+        with self.watch.stage('ai'):
+            if web:
+                try:
+                    return self.complete(feature, messages, json=json, web=True)
+                except TypeError:
+                    pass
+            return self.complete(feature, messages, json=json)
 
     # ── From the bubble ──
 
@@ -107,6 +122,7 @@ class AgentRunner:
 
     def handle(self, sentence: str) -> str:
         self._cancel.clear()
+        self._start_watch()
         self.busy = True
         try:
             return self._handle(sentence)
@@ -116,6 +132,7 @@ class AgentRunner:
             return FAILED
         finally:
             self.busy = False
+            logger.info(self.watch.line(self.speed))
 
     # The writer may ask you something first ("Only today's pictures, or
     # all of them?"); your answer goes back to it with the request. The
@@ -200,6 +217,7 @@ class AgentRunner:
     def run_saved(self, script: str, phrase: str) -> str:
         self._cancel.clear()
         self._questions = 0
+        self._start_watch()
         self.busy = True
         try:
             outcome = self._run_script(script, phrase, '', phrase, review=False, saved=True)
@@ -212,6 +230,7 @@ class AgentRunner:
             return FAILED
         finally:
             self.busy = False
+            logger.info(self.watch.line(self.speed))
 
     # The script rehearsed. When it got nowhere because a folder name wasn't
     # found and a real one is close ("API" for "avi"), Koli asks; a yes
@@ -285,8 +304,9 @@ class AgentRunner:
         # system commands and app steps: what they do is judged every time they run.
         if (review and policy.changes_anything(ops)) or commands:
             self._say('checking', 'Checking…', lines=lines)
-            answer = self.complete('commands', planner.reviewer_messages(
-                sentence, lines, ops, previous=previous[0].get('sentence') or '' if follows else ''), json=True)
+            with self.watch.stage('ai'):
+                answer = self.complete('commands', planner.reviewer_messages(
+                    sentence, lines, ops, previous=previous[0].get('sentence') or '' if follows else ''), json=True)
             if answer.ok:
                 matches, reason, ratings = planner.parse_review(answer.text)
                 if not matches:
@@ -310,7 +330,8 @@ class AgentRunner:
             if not self._approved(lines, reasons, detail=detail):
                 return CANCELLED
         self._say('working', 'Working…', lines=lines)
-        results = actions.replay(ops, self.backend, run_command=self.run_fixed)
+        with self.watch.stage('act'):
+            results = actions.replay(ops, self.backend, run_command=self.run_fixed)
         done = sum(1 for r in results if r['status'] == 'done')
         skipped = [r['detail'] for r in results if r['status'] == 'skipped']
         failed = [r['detail'] for r in results if r['status'] == 'failed']
@@ -412,10 +433,12 @@ class AgentRunner:
             self._say('failed', f"{spoken} isn't open", heard=sentence)
             return FAILED
         loop = app_steps.AppSteps(self.complete, self.backend, self.memory, self._say, self._approved, self._cancel,
-                                  pictures=self.backend.pictures_enabled)
+                                  pictures=self.backend.pictures_enabled, watch=self.watch)
+        self.speed = 'explore'
         ended = loop.run(sentence, app, recent=self._recent())
         outcome = ended['outcome']
         if outcome == app_steps.NOT_HERE:
+            self.speed = 'plan'         # the writer takes it
             return outcome
         if outcome == app_steps.CANCELLED:
             return CANCELLED if ended['told'] else self._cancelled()
@@ -510,6 +533,8 @@ class AgentRunner:
         return CANCELLED
 
     def _say(self, phase: str, text: str, **extra):
+        if phase in FINAL_PHASES:
+            extra.setdefault('speed', self.speed)
         try:
             self.publish({'phase': phase, 'text': text, **extra})
         except Exception as e:

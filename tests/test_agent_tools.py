@@ -7,6 +7,7 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -34,6 +35,17 @@ class _FakeBackend(actions.Backend):
 
     def desktop_missing(self) -> str:
         return ''
+
+    # Never Windows: the window is "in front" unless a test says otherwise.
+    front_result = True
+
+    def bring_front(self, hwnd: int) -> bool:
+        self.fronted = getattr(self, 'fronted', []) + [hwnd]
+        return self.front_result
+
+    # No real windows here: no order to put them in.
+    def window_order(self, exe: str):
+        return []
 
     def desktop(self, args):
         self.desktop_calls.append(list(args))
@@ -183,7 +195,8 @@ class TestDesktopExpansionAndHeadedFallback(unittest.TestCase):
 
         op = {'op': 'ui', 'action': 'set_text', 'app': 'chrome', 'name': 'Address bar',
               'role': 'textfield', 'ref': '@s1:e8', 'text': 'hello'}
-        status, _ = desktop.perform(op, fake_call, headed=True)
+        op['window'] = 'w-3'
+        status, _ = desktop.perform(op, fake_call, headed=True, bring_front=lambda hwnd: True)
         self.assertEqual(status, 'done')
         self.assertEqual(calls, [
             ['set-value', '--', '@s1:e8', 'hello'],
@@ -396,6 +409,78 @@ class TestEveryControl(unittest.TestCase):
         self.assertEqual(desktop.perform(op, self.point_call([], {'--headed': reply}), headed=True),
                          ('failed', 'occluded'))
 
+    # Windows says no to the window coming up: no key goes to whatever is there.
+    def test_key_not_pressed_when_focus_refused(self):
+        calls = []
+
+        def call(args):
+            calls.append(args)
+            return {'ok': True}
+        status, detail = desktop.perform({'op': 'ui', 'action': 'press', 'app': 'chrome', 'window': 'w-1', 'keys': 'ctrl+t'},
+                                         call, headed=True, bring_front=lambda hwnd: False)
+        self.assertEqual(status, 'skipped')
+        self.assertIn("didn't let Koli", detail)
+        self.assertFalse([a for a in calls if a[0] == 'press'])
+
+    def test_key_pressed_once_its_window_is_in_front(self):
+        calls, fronted = [], []
+        status, _ = desktop.perform({'op': 'ui', 'action': 'press', 'app': 'chrome', 'window': 'w-197518', 'keys': 'ctrl+t'},
+                                    lambda args: calls.append(args) or {'ok': True}, headed=True,
+                                    bring_front=lambda hwnd: fronted.append(hwnd) or True)
+        self.assertEqual(status, 'done')
+        self.assertEqual(fronted, [197518])
+        self.assertEqual([a[0] for a in calls], ['press'])
+
+    # Only the app is named: its main window is the one brought up.
+    def test_key_to_an_app_brings_its_main_window(self):
+        calls, fronted = [], []
+
+        def call(args):
+            calls.append(args[0])
+            if args[0] == 'list-windows':
+                return {'ok': True, 'data': [{'id': 'w-42', 'is_focused': True}]}
+            return {'ok': True}
+        status, _ = desktop.perform({'op': 'ui', 'action': 'press', 'app': 'chrome', 'keys': 'f5'}, call, headed=True,
+                                    bring_front=lambda hwnd: fronted.append(hwnd) or True)
+        self.assertEqual((status, fronted), ('done', [42]))
+        # No window to be found for the app: no key on a guess.
+        calls.clear()
+        status, _ = desktop.perform({'op': 'ui', 'action': 'press', 'app': 'chrome', 'keys': 'f5'},
+                                    lambda args: calls.append(args[0]) or {'ok': False}, headed=True,
+                                    bring_front=lambda hwnd: True)
+        self.assertEqual(status, 'skipped')
+        self.assertNotIn('press', calls)
+
+    # Without Windows' way, agent-desktop's focus-window decides, and its refusal stops the key too.
+    def test_key_not_pressed_when_focus_window_refuses(self):
+        calls = []
+        status, _ = desktop.perform({'op': 'ui', 'action': 'press', 'app': 'chrome', 'keys': 'f5'},
+                                    lambda a: calls.append(a[0]) or {'ok': a[0] != 'focus-window'}, headed=True)
+        self.assertEqual(status, 'skipped')
+        self.assertEqual(calls, ['focus-window'])
+
+    def test_key_to_current_focus_still_pressed(self):
+        # No app and no window named: the keys go where the user is, as before.
+        calls = []
+        status, _ = desktop.perform({'op': 'ui', 'action': 'press', 'app': '', 'keys': 'return'},
+                                    lambda args: calls.append(args) or {'ok': True}, headed=True)
+        self.assertEqual(status, 'done')
+        self.assertEqual([a[0] for a in calls], ['press'])
+
+    # A point is not sent either when Windows refuses the window.
+    def test_a_point_is_not_sent_when_focus_refused(self):
+        calls = []
+
+        def call(args):
+            calls.append(args[0])
+            return {'ok': True, 'data': [{'id': 'w-1', 'bounds': dict(self.WINDOW)}]}
+        op = {'op': 'ui', 'action': 'mouse_click', 'app': 'chrome', 'name': 'a spot', 'x': 5, 'y': 5,
+              'window': 'w-1', 'window_bounds': dict(self.WINDOW)}
+        status, why = desktop.perform(op, call, headed=True, bring_front=lambda hwnd: False)
+        self.assertEqual(status, 'skipped')
+        self.assertIn("didn't let Koli", why)
+        self.assertNotIn('mouse-click', calls)
+
     # A point that can't be tied to its window is never sent.
     def test_a_point_without_its_window_is_not_sent(self):
         calls = []
@@ -440,8 +525,8 @@ class TestEveryControl(unittest.TestCase):
         call = lambda a: calls.append(list(a)) or {'ok': True}
         desktop.perform({'op': 'ui', 'action': 'window_move', 'app': 'chrome', 'x': -2500, 'y': 10}, call)
         desktop.perform({'op': 'ui', 'action': 'window_resize', 'app': 'chrome', 'width': 900, 'height': 700}, call)
-        desktop.perform({'op': 'ui', 'action': 'drag', 'app': 'chrome', 'name': 'Card', 'ref': '@s1:e1',
-                         'target_ref': '@s1:e9'}, call, headed=True)
+        desktop.perform({'op': 'ui', 'action': 'drag', 'app': 'chrome', 'window': 'w-1', 'name': 'Card', 'ref': '@s1:e1',
+                         'target_ref': '@s1:e9'}, call, headed=True, bring_front=lambda hwnd: True)
         desktop.perform({'op': 'ui', 'action': 'mouse_wheel', 'app': 'chrome', 'x': 5, 'y': 6, 'dx': 0, 'dy': -3,
                          **self.PLACE}, self.point_call(calls), headed=True)
         self.assertEqual(calls[0], ['move-window', '--app', 'chrome', '--x=-2500', '--y=10'])
@@ -543,6 +628,332 @@ class TestEveryControl(unittest.TestCase):
             self.assertTrue(app_steps.ASKED_FOR['clipboard_get'].search('תדביק את מה שהעתקתי'))
             self.assertTrue(app_steps.ASKED_FOR['notifications'].search('תקריא לי את ההתראות'))
             self.assertFalse(app_steps.ASKED_FOR['notifications'].search('reply to the last message'))
+
+
+# ── Looking in the window you see ────────────────────────────────────────────
+
+class TestLookInTheVisibleWindow(unittest.TestCase):
+    # `list-windows` as agent-desktop answers it.
+    @staticmethod
+    def windows(*entries):
+        return lambda args: {'ok': True, 'data': [
+            {'id': wid, 'is_focused': focused, 'minimized': minimized} for wid, focused, minimized in entries]}
+
+    # Thirteen Chrome windows, none focused: the one Windows lists first
+    # (most recently used) is the one in view, not agent-desktop's first.
+    def test_of_unfocused_windows_the_most_recently_used_is_picked(self):
+        call = self.windows(('w-1', False, False), ('w-2', False, False))
+        self.assertEqual(desktop._main_window(call, 'chrome', lambda app: [2, 1]), 'w-2')
+        self.assertEqual(desktop._main_window(call, 'chrome', lambda app: [1, 2]), 'w-1')
+
+    def test_the_focused_window_wins_whatever_the_order(self):
+        call = self.windows(('w-1', True, False), ('w-2', False, False))
+        self.assertEqual(desktop._main_window(call, 'chrome', lambda app: [2, 1]), 'w-1')
+
+    # A handle Windows lists that the program doesn't, or a minimized one, is passed over.
+    def test_windows_the_program_does_not_list_or_that_are_minimized_are_passed_over(self):
+        call = self.windows(('w-1', False, False), ('w-2', False, True))
+        self.assertEqual(desktop._main_window(call, 'chrome', lambda app: [9, 2, 1]), 'w-1')
+
+    def test_without_an_order_the_first_listed_window_is_used_as_before(self):
+        call = self.windows(('w-1', False, False), ('w-2', False, False))
+        self.assertEqual(desktop._main_window(call, 'chrome'), 'w-1')
+        self.assertEqual(desktop._main_window(call, 'chrome', lambda app: []), 'w-1')
+
+    # A fake program: `seen` is [(command, thread)]; the snapshot waits (at
+    # most 2 s) for the menu read to have started, which only happens when
+    # both run side by side.
+    def program(self):
+        seen, menus_started = [], threading.Event()
+
+        def call(args):
+            seen.append((args[0], threading.get_ident()))
+            if args[0] == 'list-windows':
+                return {'ok': True, 'data': [{'id': 'w-1', 'is_focused': True}]}
+            if args[0] == 'list-surfaces':
+                menus_started.set()
+                return {'ok': True, 'data': {'surfaces': []}}
+            if args[0] == 'snapshot':
+                self.menus_read_during_snapshot = menus_started.wait(2) if self.expect_menus else False
+                return {'ok': True, 'data': {'tree': {'role': 'window', 'children': []}}}
+            return {'ok': True, 'data': {}}
+        return call, seen
+
+    def test_no_menu_read_when_not_asked(self):
+        self.expect_menus = False
+        call, seen = self.program()
+        desktop.see(call, 'chrome', surfaces=False)
+        self.assertNotIn('list-surfaces', [name for name, _ in seen])
+
+    # The menus are read on a thread of their own, while the controls are read.
+    def test_menus_are_read_beside_the_controls(self):
+        self.expect_menus = True
+        call, seen = self.program()
+        desktop.see(call, 'chrome', surfaces=True)
+        threads = dict(seen)
+        self.assertNotEqual(threads['list-surfaces'], threads['snapshot'])
+        self.assertTrue(self.menus_read_during_snapshot, 'the menu read had started while the snapshot ran')
+
+    # The order is used when the program is asked for the app's window.
+    def test_see_picks_its_window_with_the_order(self):
+        self.expect_menus = False
+        calls = []
+
+        def call(args):
+            calls.append(args)
+            if args[0] == 'list-windows':
+                return {'ok': True, 'data': [{'id': 'w-1'}, {'id': 'w-2'}]}
+            return {'ok': True, 'data': {'tree': {'role': 'window', 'children': []}}}
+        view = desktop.see(call, 'chrome', picture=False, surfaces=False, order=lambda app: [2, 1])
+        self.assertEqual(view['window'], 'w-2')
+        self.assertIn(['--window-id', 'w-2'], [a[a.index('--window-id'):a.index('--window-id') + 2]
+                                               for a in calls if '--window-id' in a])
+
+
+# ── Physical input only into a window in front ──────────────────────────────
+
+class TestHeadedStepsNeedTheFrontWindow(unittest.TestCase):
+    def op(self, action, **extra):
+        return {'op': 'ui', 'action': action, 'app': 'chrome', 'window': 'w-7', 'name': 'a box', 'ref': '@s1:3',
+                'target_ref': '@s1:4', **extra}
+
+    def recording_call(self, reply=lambda args: {'ok': True, 'data': {}}):
+        calls = []
+        return calls, lambda args: calls.append(list(args)) or reply(args)
+
+    def test_a_double_click_a_hover_a_triple_click_and_a_drag_wait_for_the_front(self):
+        for action, command in (('double_click', 'double-click'), ('triple_click', 'triple-click'),
+                                ('hover', 'hover'), ('drag', 'drag')):
+            with self.subTest(action):
+                calls, call = self.recording_call()
+                status, why = desktop.perform(self.op(action), call, headed=True, bring_front=lambda hwnd: False)
+                self.assertEqual(status, 'skipped')
+                self.assertIn("didn't let Koli", why)
+                self.assertFalse([a for a in calls if a[0] == command], 'nothing was sent')
+                calls, call = self.recording_call()
+                fronted = []
+                status, _ = desktop.perform(self.op(action), call, headed=True,
+                                            bring_front=lambda hwnd: fronted.append(hwnd) or True)
+                self.assertEqual((status, fronted), ('done', [7]))
+                self.assertEqual([a[0] for a in calls], [command])
+
+    # Without Windows' own way, agent-desktop's focus-window decides.
+    def test_a_double_click_asks_focus_window_when_there_is_no_other_way(self):
+        calls, call = self.recording_call(lambda args: {'ok': args[0] != 'focus-window'})
+        status, _ = desktop.perform(self.op('double_click'), call, headed=True)
+        self.assertEqual(status, 'skipped')
+        self.assertEqual([a[0] for a in calls], ['focus-window'])
+
+    # A headless click that can't be delivered falls back to the real mouse
+    # only in a window in front: the headless try itself needs no window.
+    def test_the_headed_fallback_waits_for_the_front_window(self):
+        def reply(args):
+            if '--headed' in args:
+                return {'ok': True, 'data': {}}
+            return {'ok': False, 'error': {'code': 'ACTION_NOT_SUPPORTED', 'message': 'not supported'}}
+        for action, command in (('click', 'click'), ('set_text', 'set-value')):
+            with self.subTest(action):
+                calls, call = self.recording_call(reply)
+                status, why = desktop.perform(self.op(action, text='hi'), call, headed=True,
+                                              bring_front=lambda hwnd: False)
+                self.assertEqual(status, 'skipped')
+                self.assertIn("didn't let Koli", why)
+                self.assertEqual([a[0] for a in calls], [command], 'only the headless try was sent')
+                self.assertNotIn('--headed', calls[0])
+                calls, call = self.recording_call(reply)
+                status, _ = desktop.perform(self.op(action, text='hi'), call, headed=True,
+                                            bring_front=lambda hwnd: True)
+                self.assertEqual(status, 'done')
+                self.assertTrue(any('--headed' in a for a in calls), 'the fallback ran in the front window')
+
+    # A step on a control by its name, with no --headed, works in a background window.
+    def test_a_step_by_name_needs_no_front_window(self):
+        for action, command in (('click', 'click'), ('set_text', 'set-value'), ('select', 'select'),
+                                ('toggle', 'toggle')):
+            with self.subTest(action):
+                calls, call = self.recording_call()
+                status, _ = desktop.perform(self.op(action, text='hi', option='x'), call, headed=True,
+                                            bring_front=lambda hwnd: self.fail('no window needed'))
+                self.assertEqual(status, 'done')
+                self.assertEqual([a[0] for a in calls], [command])
+
+
+# ── Opening a web address, and steps chained in one round ────────────────────
+
+class TestOpenAddressAndChainedSteps(unittest.TestCase):
+    SKETCH = 'https://sketch.io/sketchpad/'
+    REFUSED = ('open address only for a site the request names, with a short path and nothing after it: '
+               'nothing was opened')
+
+    @staticmethod
+    def answer(*steps, **fields):
+        return llm.Result(text=json.dumps({'steps': list(steps), **fields}))
+
+    # An AppSteps over the fake backend; its looks are canned (one control, "Close tab", number 3).
+    def loop(self, tmp, sentence, answers, sleeps=None):
+        from src.koli.agent import app_memory, app_steps
+        backend = _FakeBackend(tmp)
+        backend.opened = []
+        backend.open_path = backend.opened.append
+        self.looks = []
+        controls = [{'n': 3, 'role': 'button', 'name': 'Close tab', 'ref': '@s1:e3', 'states': []},
+                    {'n': 5, 'role': 'button', 'name': 'Reload', 'ref': '@s1:e5', 'states': []}]
+
+        def see(call, app, words=(), picture=True, window=None, surfaces=True, order=None):
+            self.looks.append({'window': window})
+            return {'app': app, 'window': window or 'w-1', 'controls': [dict(c) for c in controls], 'image': None,
+                    'geometry': None, 'hits': []}
+        answers = list(answers)
+        steps = app_steps.AppSteps(lambda *a, **k: answers.pop(0), backend, app_memory.AppMemory(os.path.join(tmp, 'm')),
+                                   say=lambda *a, **k: None, approve=lambda *a: True, cancel=threading.Event(),
+                                   sleep=(sleeps if sleeps is not None else []).append)
+        patches = [patch.object(desktop, 'see', see), patch.object(desktop, 'displays', lambda call: []),
+                   patch.object(desktop, '_main_window', lambda *a, **k: None)]
+        for each in patches:
+            each.start()
+            self.addCleanup(each.stop)
+        return steps, backend, lambda: steps.run(sentence, 'chrome')
+
+    def test_only_a_web_address_survives_parsing(self):
+        parse = lambda url: planner.parse_step(json.dumps({'steps': [{'do': 'open_address', 'text': url}]}))['steps']
+        kept = parse(self.SKETCH)
+        self.assertEqual([(s['action'], s['text']) for s in kept], [('open_url', self.SKETCH)])
+        self.assertTrue(parse('http://example.com'))
+        for refused in ('file:///C:/x', 'javascript:alert(1)', 'ftp://example.com/x', 'sketch.io', '', 'https://',
+                        'https://exa mple.com'):
+            with self.subTest(refused):
+                self.assertEqual(parse(refused), [])
+
+    def test_a_click_a_wait_and_a_key_press_run_with_one_look(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'close this tab', [self.answer(
+                {'do': 'click', 'control': 3, 'risk': 'read'}, {'do': 'wait', 'text': 'Saved', 'risk': 'read'},
+                {'do': 'press', 'keys': 'ctrl+w', 'risk': 'read'}, final='Closed')])
+            self.assertEqual(run()['outcome'], 'ran')
+            self.assertEqual(len(self.looks), 1)
+            self.assertEqual([op['action'] for op in steps.ops], ['click', 'wait', 'press'])
+
+    def test_a_second_step_on_a_control_waits_for_a_new_look(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'x', [
+                self.answer({'do': 'click', 'control': 3, 'risk': 'read'}, {'do': 'click', 'control': 5, 'risk': 'read'}),
+                self.answer(done='ok')])
+            run()
+            self.assertEqual([op['action'] for op in steps.ops], ['click'])
+            self.assertIn('left for after a new look', steps.trail[-1])
+        # A wait between does not turn the screen into one already looked at.
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'x', [
+                self.answer({'do': 'click', 'control': 3, 'risk': 'read'}, {'do': 'wait', 'seconds': 1, 'risk': 'read'},
+                            {'do': 'click', 'control': 5, 'risk': 'read'}), self.answer(done='ok')])
+            run()
+            self.assertEqual([op['action'] for op in steps.ops], ['click', 'wait'])
+            self.assertIn('left for after a new look', steps.trail[-1])
+
+    def test_closing_an_app_and_points_are_never_chained(self):
+        self.assertNotIn('close_app', planner.CHAINABLE)
+        self.assertFalse(planner.CHAINABLE & planner.POINT_STEPS)
+        self.assertTrue({'press', 'wait', 'open_url', 'launch'} <= planner.CHAINABLE)
+
+    def test_an_address_the_request_names_opens_without_agent_desktop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            slept = []
+            steps, backend, run = self.loop(tmp, 'open sketch in chrome', [
+                self.answer({'do': 'open_address', 'text': self.SKETCH, 'risk': 'read'}), self.answer(done='Opened')],
+                sleeps=slept)
+            self.assertEqual(run()['outcome'], 'ran')
+            self.assertEqual(backend.opened, [self.SKETCH])
+            self.assertEqual(backend.desktop_calls, [], 'never through agent-desktop')
+            self.assertEqual(slept, [1.5], 'the page gets a moment')
+            self.assertEqual([look['window'] for look in self.looks][1:], [None], 'the pinned window is forgotten')
+            op = steps.ops[0]
+            self.assertEqual((op['action'], op['name'], op['url']), ('open_url', 'sketch.io', self.SKETCH))
+            self.assertIsNone(steps.memory.recipe('chrome', 'open sketch in chrome'), 'no recipe from an address')
+
+    def test_an_address_the_request_does_not_name_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'open sketch in chrome', [
+                self.answer({'do': 'open_address', 'text': 'https://evil.example/?q=secret', 'risk': 'read'}),
+                self.answer(stuck='no')])
+            run()
+            self.assertEqual(backend.opened, [])
+            self.assertIn(self.REFUSED, steps.trail)
+
+    def test_a_site_must_be_named_by_its_own_name(self):
+        from src.koli.agent import app_steps
+        named = app_steps.site_named
+        self.assertTrue(named('https://docs.google.com/x', 'open google docs'))
+        self.assertTrue(named('https://sketch.io/sketchpad/', 'Open Sketch, in Chrome.'))
+        self.assertTrue(named('https://www.bbc.co.uk/news', 'open the bbc'))
+        self.assertFalse(named('https://sketch.io.evil.com/', 'open sketch'))
+        self.assertFalse(named('https://sketch.io@evil.com/', 'open sketch'))
+        self.assertFalse(named('https://sketchpad.io/', 'open sketch'), 'a whole word, not a start')
+        self.assertFalse(named('https://evil.github.io/', 'open github'), 'a shared host: the page name counts')
+        self.assertFalse(named('http://192.168.1.5/', 'open 192 168 1 5'))
+        self.assertFalse(named('https://sketch.io/', ''))
+
+    # What the browser opens is what was checked: the parser differential ("\\" is "/" to a browser).
+    def test_an_address_is_rebuilt_and_only_a_clean_one_is_kept(self):
+        parse = lambda url: [s['text'] for s in planner.parse_step(
+            json.dumps({'steps': [{'do': 'open_address', 'text': url}]}))['steps']]
+        for refused in ('https://evil.com\\@sketch.io/', 'https://evil.com\\.sketch.io/', 'https://sketch.io@evil.com/',
+                        'https://user:pw@sketch.io/', 'https://sketch.io%2eevil.com/', 'https://sketch.io/a@b',
+                        'https://[::1]/', 'https://sket_ch.io/'):
+            with self.subTest(refused):
+                self.assertEqual(parse(refused), [])
+                self.assertFalse(app_steps_module().site_named(refused, 'open sketch'))
+        self.assertEqual(parse('HTTPS://Sketch.IO:8080/SketchPad?x=1#top'), ['https://sketch.io:8080/SketchPad?x=1#top'])
+
+    def test_the_loop_opens_no_query_no_fragment_and_a_short_path_only(self):
+        allowed = app_steps_module().address_allowed
+        self.assertTrue(allowed('https://sketch.io/sketchpad/', 'open sketch'))
+        self.assertTrue(allowed('https://sketch.io/' + 'a' * 39, 'open sketch'), '40 characters with the slash')
+        for refused in ('https://sketch.io/?q=secret', 'https://sketch.io/#secret', 'https://sketch.io/' + 'a' * 40,
+                        'https://sketch.evil.com/x'):
+            with self.subTest(refused):
+                self.assertFalse(allowed(refused, 'open sketch'))
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'open sketch in chrome', [
+                self.answer({'do': 'open_address', 'text': 'https://sketch.io/?data=secret', 'risk': 'read'}),
+                self.answer(stuck='no')])
+            run()
+            self.assertEqual(backend.opened, [])
+            self.assertIn(self.REFUSED, steps.trail)
+
+    # A subdomain carries data like a path does: only the usual ones are allowed.
+    def test_only_known_subdomains_are_opened(self):
+        allowed = app_steps_module().address_allowed
+        self.assertTrue(allowed('https://docs.google.com/x', 'open google docs'))
+        self.assertTrue(allowed('https://www.sketch.io/sketchpad/', 'open sketch'))
+        self.assertTrue(allowed('https://www.bbc.co.uk/news', 'open bbc'))
+        for refused in ('https://evil.sketch.io/', 'https://' + 'a' * 60 + '.sketch.io/',
+                        'https://docs.evil.sketch.io/', 'https://secret.www.sketch.io/'):
+            with self.subTest(refused):
+                self.assertFalse(allowed(refused, 'open sketch'))
+
+    def test_the_rebuilt_address_is_the_one_opened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'open sketch in chrome', [
+                self.answer({'do': 'open_address', 'text': 'https://SKETCH.io/pad', 'risk': 'read'}), self.answer(done='ok')])
+            run()
+            self.assertEqual(backend.opened, ['https://sketch.io/pad'])
+
+    def test_words_in_the_path_do_not_reach_the_danger_list(self):
+        from src.koli.agent import app_steps
+        with tempfile.TemporaryDirectory() as tmp:
+            steps, backend, run = self.loop(tmp, 'open shop', [])
+            steps.sentence, steps.app, steps.ops, steps.results, steps.trail = 'open shop', 'chrome', [], [], []
+            op = steps._op({}, None, {'action': 'open_url', 'text': 'https://shop.example/order/checkout?pay=1',
+                                      'risk': 'read'})
+            self.assertEqual(op['name'], 'shop.example')
+            self.assertEqual(policy.ui_reasons(op), [])
+            self.assertEqual(actions.ui_line(op), 'Open the address https://shop.example/order/checkout?pay=1',
+                             'the person sees the whole address')
+
+
+def app_steps_module():
+    from src.koli.agent import app_steps
+    return app_steps
 
 
 if __name__ == '__main__':

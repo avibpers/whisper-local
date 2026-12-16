@@ -12,6 +12,9 @@ import { Icon } from './ui.js';
 const chat = createStore({ id: 0, open: false, state: 'closed', status: '', turns: [], closes_after: 20,
                            approve: null });   // approve: the step waiting for a click
 
+// How fast a finished request ran (agent/runner.py `speed`), in plain words.
+const SPEED_WORDS = { reflex: 'reflex', plan: 'one plan', explore: 'explored' };
+
 function dir(text) { return /[֐-׿؀-ۿ]/.test(text || '') ? 'rtl' : 'ltr'; }
 
 function wire() {
@@ -34,6 +37,7 @@ function wire() {
 function Turn({ t }) {
   return html`<div class=${`turn ${t.who} ${t.kind || ''}`} dir=${dir(t.text)}>${t.text}
     ${t.lines && t.lines.length > 0 && html`<ul class="lines">${t.lines.slice(0, 6).map((l) => html`<li dir=${dir(l)}>${l}</li>`)}</ul>`}
+    ${SPEED_WORDS[t.speed] && html`<div class="speed">${SPEED_WORDS[t.speed]}</div>`}
   </div>`;
 }
 

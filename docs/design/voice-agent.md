@@ -289,10 +289,36 @@ shows a "Play Daily Mix 6" button. So work inside an app is a loop
    question about what the app shows), `stuck` (why), or `not_here` (not about
    this app).
 3. Koli does the steps in order. A click may change the screen, so steps
-   planned after a click wait for a new look. The AI may mark its steps
+   planned after a click that need a control number or a point wait for a new
+   look; steps that need neither (`press`, `wait`, `open_address`, window
+   steps: `planner.CHAINABLE`) go on in the same round, with a `wait` for a
+   text between them when the screen must change first. The AI may mark its steps
    `final`: when they all happen, the request ends without another look
    ("write hello in Notepad" is one round).
 4. Up to 8 looks and 120 s per request.
+
+**Open this address** (*2026-12-16*, after "open Chrome and open Sketch" typed
+into the address bar for 8 rounds). The step `open_address` ("text": an
+`http://` or `https://` address; anything else is dropped when the answer is
+read) is done with the system's own way of opening a link (`backend.open_path`),
+never through agent-desktop. Afterwards the loop forgets the window it had
+pinned, waits 1.5 s and looks again. Because the loop's AI reads pages, which
+could ask it to open an address that carries what it sees, an address opens only
+for a site the request names (`app_steps.site_named`: the host's own name, such
+as `sketch` of `sketch.io`, is a whole word of the sentence), with no query
+string, no fragment and a path of at most 40 characters (`MAX_ADDRESS_PATH`), so
+nothing a page put in the AI's mind can travel in the address; otherwise nothing
+opens and the trail says so. The address is rebuilt from its parsed parts
+(`planner.web_address`: lowercase IDNA host of letters, digits, dots and hyphens;
+no backslash, `@`, user name or `%` in the host), so the host that was checked is
+the host the browser opens, and the bubble shows the whole address. Only the usual
+subdomains may stand before the site's name (`KNOWN_SUBDOMAINS`: `www`, `m`, `app`,
+`docs`, `drive`, `mail`, `web`, `en`, `he`), since a subdomain can carry data as a
+path does. What stays accepted: the loop can still open a path of at most 40
+characters on a domain whose name the person spoke (for example a look-alike domain
+with another ending). The step is named after its host alone, so words in
+a path (`/order`) never reach the danger list, and it is never kept as a recipe.
+Every request logs its time by stage (`agent/stopwatch.py`).
 
 **Which requests.** One whose words name an open app ("…on Spotify",
 "WhatsApp", "edge" for msedge; the app's whole name or first word, not any

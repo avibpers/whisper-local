@@ -61,6 +61,18 @@ class FakeBackend:
     def can_recycle(self, path):
         return 'usb' not in str(path).lower()
 
+    # The window brought to the front: what happened (True = it is there) and
+    # which handles were asked for.
+    front_result = True
+
+    def bring_front(self, hwnd):
+        self.fronted = getattr(self, 'fronted', []) + [hwnd]
+        return self.front_result
+
+    # An app's window handles, most recently used first: none known here.
+    def window_order(self, exe):
+        return []
+
     # Other apps: '' (usable), 'off' or 'not installed'; the fake program.
     desktop_state = ''
 
@@ -134,6 +146,9 @@ class FakeDesktop:
         self.on = {('Spotify', 'Shuffle'): False}     # checkboxes' states
         self.offscreen = set()          # "Spotify0": that app's control 0 is scrolled out of view
         self.shots = 0                  # pictures taken
+        # {app: [window as list-windows reports it]}: apps whose windows are listed;
+        # `commands`: every command it was given, in order.
+        self.listed, self.commands = {}, []
 
     def _refs(self):
         self.snap += 1
@@ -150,6 +165,7 @@ class FakeDesktop:
 
     def run(self, args):
         cmd = args[0]
+        self.commands.append(cmd)
         if cmd == 'list-apps':
             return {'ok': True, 'data': {'apps': [{'name': f"{a}.exe"} for a in self.controls]}}
         if cmd == 'list-displays':
@@ -158,11 +174,14 @@ class FakeDesktop:
         if cmd == 'list-surfaces':
             return {'ok': True, 'data': {'surfaces': []}}
         opt = lambda flag: args[args.index(flag) + 1] if flag in args else None
+        if cmd == 'list-windows' and opt('--app') in self.listed:
+            return {'ok': True, 'data': list(self.listed[opt('--app')])}
         if cmd in ('find', 'snapshot'):
             app = opt('--app')
             window = opt('--window-id')
             if window:
-                app = next(a for a, ws in self.split.items() if window in [w for w, _ in ws])
+                app = next((a for a, ws in self.split.items() if window in [w for w, _ in ws]), None) or next(
+                    a for a, ws in self.listed.items() if window in [w['id'] for w in ws])
                 self.windows_used.append(window)
             elif app in self.split:
                 return {'ok': False, 'error': {'code': 'AMBIGUOUS_TARGET', 'message': 'More than one window',
@@ -722,6 +741,25 @@ class RunnerTests(AgentTestCase):
 
     def phases(self):
         return [e['phase'] for e in self.events]
+
+    # Every stage of a request is timed; stages that took no time stay out of the line.
+    def test_stopwatch_line(self):
+        from koli.agent.stopwatch import Stopwatch
+        ticks = iter([0.0, 0.0, 3.4, 3.4, 4.9, 5.0])
+        watch = Stopwatch(clock=lambda: next(ticks))
+        with watch.stage('ai'):
+            pass
+        with watch.stage('act'):
+            pass
+        self.assertEqual(watch.line('plan'), 'AI action timing: plan · ai 3.4s · act 1.5s · total 5.0s')
+
+    # A request the writer's script settles is the "plan" speed, told to the chat.
+    def test_a_writer_only_run_reports_the_plan_speed(self):
+        self.file(self.downloads, 'a.jpg')
+        runner = self.runner("move(find_files('downloads'), 'pictures')")
+        runner.handle('move my downloads to pictures')
+        self.assertEqual(self.events[-1]['speed'], 'plan')
+        self.assertEqual(runner.speed, 'plan')
 
     def test_a_move_runs_with_undo_and_the_writer_never_sees_file_names(self):
         from koli.agent.runner import RAN
@@ -1392,6 +1430,64 @@ class AppStepsTests(AgentTestCase):
         runner.handle('open daily mix 6 in spotify')
         self.assertEqual(self.apps.done, [('click', 'Spotify', 'Daily Mix 6')])
         self.assertIn('left for after a new look', self.rounds_seen[1]['content'])
+
+    # A request finished by the step-by-step loop is the "explore" speed.
+    def test_an_app_request_reports_the_explore_speed(self):
+        runner = self.stepper([{'steps': [('click', 'Daily Mix 6', {'risk': 'read'})]},
+                               {'steps': [('click', 'Play Daily Mix 6', {'risk': 'read'})], 'final': 'Playing'}])
+        runner.handle('Play Daily Mix 6 on Spotify.')
+        self.assertEqual(self.events[-1]['speed'], 'explore')
+        self.assertEqual(runner.speed, 'explore')
+
+    # Fifteen windows of an app: the one the look is in is brought to the front
+    # before anything is read, and read in by its handle.
+    def test_the_first_look_brings_the_picked_window_to_the_front(self):
+        from koli.agent.runner import RAN
+        self.apps.listed['Spotify'] = [{'id': 'w-5', 'is_focused': False}, {'id': 'w-9', 'is_focused': False}]
+        self.backend.window_order = lambda exe: [9, 5]
+        asked = []
+        front = self.backend.bring_front
+        self.backend.bring_front = lambda hwnd: asked.append((hwnd, list(self.apps.commands))) or front(hwnd)
+        runner = self.stepper([{'done': 'Looked'}])
+        self.assertEqual(runner.handle('what is on spotify'), RAN)
+        self.assertEqual([hwnd for hwnd, _ in asked][:1], [9])
+        self.assertNotIn('snapshot', asked[0][1], 'brought up before the first read')
+        self.assertEqual(set(self.apps.windows_used), {'w-9'}, 'the controls are read in that window')
+
+    def test_a_window_that_will_not_come_up_ends_the_request_without_asking_the_ai(self):
+        from koli.agent.runner import FAILED
+        self.apps.listed['Spotify'] = [{'id': 'w-5', 'is_focused': True}]
+        self.backend.front_result = False
+        runner = self.stepper([])
+        self.assertEqual(runner.handle('what is on spotify'), FAILED)
+        self.assertEqual(self.events[-1]['text'], "Windows didn't let Koli bring Spotify to the front")
+        self.assertEqual(self.rounds_seen, [], 'no model call')
+        self.assertNotIn('snapshot', self.apps.commands)
+
+    # Whatever a step did, a menu it may have opened is read by the next look.
+    def test_every_round_reads_the_open_menus(self):
+        self.stepper([{'steps': [('write', 'Text editor', {'text': 'hi', 'risk': 'change'})]},
+                      {'steps': [('write', 'Text editor', {'text': 'ho', 'risk': 'change'})]},
+                      {'done': 'Written'}]).handle('write hi in notepad')
+        self.assertEqual(self.apps.commands.count('list-surfaces'), 3, 'a look each round')
+
+    # Waiting for your password or click is your time: it never counts as `act`.
+    def test_an_approval_wait_is_not_act_time(self):
+        from unittest import mock
+        from koli.agent.runner import RAN
+        from koli.agent.stopwatch import Stopwatch
+        now = [0.0]
+        runner = self.stepper([{'steps': [('click', 'Send feedback', {'risk': 'read'})], 'final': 'Sent'}])
+
+        def approve_after_a_long_wait(lines, reasons, detail=''):
+            now[0] += 30.0
+            return True
+        runner._approved = approve_after_a_long_wait
+        with mock.patch('koli.agent.runner.Stopwatch', lambda: Stopwatch(clock=lambda: now[0])):
+            self.assertEqual(runner.handle('send feedback in spotify'), RAN)
+        self.assertEqual(self.apps.done, [('click', 'Spotify', 'Send feedback')])
+        self.assertEqual(runner.watch.seconds['act'], 0.0)
+        self.assertEqual(runner.watch.line('explore'), 'AI action timing: explore · total 30.0s')
 
     def test_a_risky_step_waits_for_the_password(self):
         from koli.agent.runner import CANCELLED
