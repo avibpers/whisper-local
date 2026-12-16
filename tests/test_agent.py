@@ -609,7 +609,6 @@ class PolicyTests(AgentTestCase):
         ('continue with the plan', 'write continue with the plan in Soul', 'Soul'),
         ('continue with the plan', 'go to Soul and write continue with the plan in Soul and send it', 'Soul'),
         ("don't push to main", "go to Soul and tell it don't push to main", 'Soul'),
-        ('dont push to main', "go to Soul and tell it don't push to main", 'Soul'),
         ('Continue with the plan.', 'tell Soul to continue with the plan.', 'Soul'),
         ('yes', 'tell Soul that yes', 'Soul'),
         ('yes', 'reply to Soul yes and press enter', 'Soul'),
@@ -618,6 +617,10 @@ class PolicyTests(AgentTestCase):
         ('תמשיך עם התוכנית', 'תגיד לסול תמשיך עם התוכנית ותשלח', 'סול'),
         ('כן', 'תגיד לסול כן ושלח', 'סול'),
         ('כן', 'תכתוב כן בסול', 'סול'),
+        # Punctuation you said is kept; only a final '.' may go (Ruling 15).
+        ('continue with the plan', 'go to Soul and tell it continue with the plan.', 'Soul'),
+        ('yes?', 'tell Soul yes?', 'Soul'),
+        ('no, push', 'tell Soul no, push', 'Soul'),
     ]
     # The review's probes (round 2 and 3): words before the shape, punctuation
     # the AI added, a name only inside the message, grammar words as names.
@@ -677,6 +680,12 @@ class PolicyTests(AgentTestCase):
         ('yes', 'tell Soul yes Soul', 'Soul'),
         ('push', 'tell Soul push in main', 'main Soul'),
         ('yes', 'tell Soul - yes', 'Soul'),
+        # Punctuation you said, dropped: "No, push" (do push) is not "no push".
+        ('no push', 'tell Soul no, push', 'Soul'),
+        ('no push', 'tell Soul no, push.', 'Soul'),
+        ('לא תדחוף', 'תגיד לסול לא, תדחוף', 'סול'),
+        ('yes', 'tell Soul yes?', 'Soul'),
+        ('dont push to main', "go to Soul and tell it don't push to main", 'Soul'),
     ]
 
     def test_own_words_only_for_a_sentence_of_a_known_shape(self):

@@ -234,10 +234,13 @@ def _parses(words: list, name: list) -> list:
 
 
 # Whether the text's tokens are the sentence's tokens from `start`: the same
-# letters word for word, each mark of punctuation on the same spoken token,
-# a dash only between letters, nothing that starts a command (- ! /).
+# letters word for word, each token's punctuation exactly as you said it (a
+# dropped comma flips "no, push" into "no push"; only a final '.' on the last
+# word may go, never a '?' or '!'), a dash only between letters, nothing that
+# starts a command (- ! /).
 def _same_text(text: str, tokens: list, start: int) -> bool:
     from ..utils import normalize_spoken
+    marks = lambda token: ''.join(ch for ch in token if not ch.isalnum())
     parts = text.split(' ')
     if start + len(parts) > len(tokens):
         return False
@@ -248,7 +251,9 @@ def _same_text(text: str, tokens: list, start: int) -> bool:
         if any(ch == '-' and not (0 < k < len(part) - 1 and part[k - 1].isalpha() and part[k + 1].isalpha())
                for k, ch in enumerate(part)):
             return False
-        if not {ch for ch in part if not ch.isalnum()} <= set(raw):
+        said, written = marks(raw), marks(part)
+        last = i == len(parts) - 1
+        if written != said and not (last and said.endswith('.') and written == said[:-1]):
             return False
     return True
 
