@@ -1,6 +1,6 @@
 # The conversation with the agent
 
-*2026-11-06. `agent/chat.py`, the wake listener's `CHAT` state, the window
+*2026-11-06. `agent/chat.py`, `agent/inbox.py`, the wake listener's `CHAT` state, the window
 `ui/web/agent.html` and `js/agent.js`. The owner described the flow and left the
 rest to these decisions.*
 
@@ -23,6 +23,7 @@ word.
 | In the conversation, anything | No wake word: a fixed command if one matches, otherwise the AI |
 | Quiet for `wake_word.chat_silence_seconds` (20) | It closes. The time doesn't run while the AI works or waits for your answer |
 | × in the window, or saying only "stop", "cancel", "abort", "that's all" (or עצור, די, ביטול) | It closes, and an AI action still running stops. "Stop the music" is a command, not a stop |
+| Anything else while the AI works | Her request stops, and yours runs; joined with hers when she had changed nothing yet |
 
 ## Decisions
 
@@ -42,7 +43,28 @@ word.
 - **The music goes down while it is open**, to your dictation level
   (`audio.lower_volume`), never paused, and back up when it closes. On 2026-11-08 a
   song playing on Spotify reached the AI as "Scabibar" and "A Morte".
-- **While the AI works, saying "stop" isn't heard**: the action runs on the
-  listener's thread. Cancel in the window stops it.
+- **You can talk while she works** (2026-12-16, `agent/inbox.py`). A request
+  runs on a worker thread of its own, so the listener goes straight back to
+  hearing you (same rules: your voice, no wake word while the window is open).
+  What you say then:
+  - only "stop" (or another stop word): the request stops, and nothing you said
+    meanwhile starts;
+  - a fixed command ("music"): it runs, and she goes on with her request;
+  - anything else: the request is stopped (between its steps: a model call or a
+    step already started finishes first), then your message runs. When the
+    stopped request had changed nothing yet (bringing up a window or opening an
+    address doesn't count), the two become one request, "open sketch in
+    chrome. no, in edge", so you can correct or extend it. When it had already
+    written, sent or changed something, your message is a request of its own;
+    her 30-minute memory of the conversation gives it the context. The window
+    says "Stopped: … · now: …", and the log has one line saying what was
+    stopped, whether it had done anything, and what runs next;
+  - several messages before the next request starts are joined in order.
+  Two requests never run at once: the next waits for the stopped one to end,
+  and after 5 s the window says "Still stopping the last request…".
+- **Her question or password comes first.** While she listens for your answer
+  or your password, what you say is that answer, never a new message.
+- **Dictation waits while she works**, as before: a dictation would type into
+  the app she is working in. Noise Whisper wasn't sure of never stops her.
 - **Not in this version:** typing in the window, moving it to a remembered place,
   and a conversation in a meeting (the wake word doesn't listen during one).

@@ -986,6 +986,10 @@ class WakeListener:
             self._after_command()
 
     def _on_end(self, burst: Burst) -> None:
+        # The agent is listening for your answer or password (capture_word):
+        # what you say is that answer, never a new message for her.
+        if self._enrolling:
+            return
         if burst.is_wake:
             if self.state == AWAKE:
                 said_more = burst.speech_frames - burst.wake_frames >= self.MIN_SPEECH_S / FRAME_S

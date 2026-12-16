@@ -106,6 +106,29 @@ class StateManager:
     def agent_chat(self, chat):
         self.__dict__['_agent_chat'] = chat
 
+    # What goes to the agent, one request at a time on its own thread
+    # (agent/inbox.py), made on first use.
+    @property
+    def agent_inbox(self):
+        inbox = self.__dict__.get('_agent_inbox')
+        if inbox is None:
+            from .agent.inbox import AgentInbox
+            inbox = self.__dict__['_agent_inbox'] = AgentInbox(runner=lambda: self.agent,
+                                                               chat=lambda: self.agent_chat)
+        return inbox
+
+    @agent_inbox.setter
+    def agent_inbox(self, inbox):
+        self.__dict__['_agent_inbox'] = inbox
+
+    # The agent is working on (or about to start) a spoken request. Dictation
+    # waits meanwhile, as it did when the request ran on the wake listener's
+    # thread: a dictation would type into the app she is working in. The wake
+    # listener still hears you (it reads is_idle, which this leaves out).
+    def _agent_working(self) -> bool:
+        inbox = self.__dict__.get('_agent_inbox')
+        return bool(inbox is not None and inbox.busy())
+
     _key_profile = None   # the profile whose key is held for this recording
     # ── Recordings nobody started with a key ─────────────────────────────────
     # Auto-dictation sessions are numbered, and each phrase is tied to the
@@ -552,6 +575,8 @@ class StateManager:
             current_state = self.get_current_state()
             if self.is_processing:
                 print("⏳ Still processing previous recording...")
+            elif self._agent_working():
+                print("⏳ The AI is still working (say stop to cancel it)...")
             elif self.is_model_loading:
                 print("⏳ Still loading model...")
             else:
@@ -1931,8 +1956,10 @@ class StateManager:
 
         chat = self.agent_chat if self.agent_chat.is_open() else None
         from .agent.chat import is_stop
-        if chat is not None and is_stop(text):
-            chat.koli('Stopped.', 'cancelled')
+        working = self._agent_working()
+        if (chat is not None or working) and is_stop(text):
+            if chat is not None:
+                chat.koli('Stopped.', 'cancelled')
             self.close_agent_chat('you said stop')
             return True
         matched = self.voice_command_manager.match_command(text, only=only)
@@ -1975,23 +2002,36 @@ class StateManager:
             chat.open('the AI took a command')
             chat.you(text)
         pieces = (info or {}).get('segments') or []
-        if pieces and all(unsure_piece(p) for p in pieces):
+        unsure = bool(pieces) and all(unsure_piece(p) for p in pieces)
+        if unsure and self._agent_working():
+            # A cough or a word from the TV never stops the request she works on.
+            self.logger.info("AI action: Whisper wasn't sure of what was heard while she works; her request goes on")
+            return AGENT
+        if unsure:
             payload = {'phase': 'not_understood', 'text': "Sorry, I didn't understand", 'heard': text}
             publish('agent', payload)
             chat.on_agent(payload)
             self.logger.info("AI action: Whisper wasn't sure of the words; not sent to the model")
             return AGENT
         print(f"   🤖 No command matched: asking the AI (\"{text[:60]}\")")
-        try:
-            self.agent.handle(text)
-        finally:
-            chat.listening()
+        # On the inbox's own thread: the wake listener goes back to hearing
+        # you at once, and what you say next can stop or change this request.
+        self.agent_inbox.submit(text)
         return AGENT
 
-    # The conversation's Close button, or "stop": anything the AI is still doing stops.
-    def close_agent_chat(self, why: str = 'closed'):
+    # The bubble's Cancel: the running request stops and nothing waiting starts.
+    def cancel_agent(self):
+        stopped = self.agent_inbox.stop()
         agent = getattr(self, 'agent', None)
-        if agent is not None and getattr(agent, 'busy', False):
+        if not stopped and agent is not None:
+            agent.cancel()      # a saved AI command runs outside the inbox
+
+    # The conversation's Close button, or "stop": anything the AI is still
+    # doing stops, and nothing you said meanwhile starts.
+    def close_agent_chat(self, why: str = 'closed'):
+        stopped = self.agent_inbox.stop()
+        agent = getattr(self, 'agent', None)
+        if not stopped and agent is not None and getattr(agent, 'busy', False):
             agent.cancel()
         self.agent_chat.close(why)
 
@@ -2435,7 +2475,8 @@ class StateManager:
 
     def can_start_recording(self) -> bool:
         with self._state_lock:
-            return not (self.is_processing or self.is_model_loading or self.audio_recorder.get_recording_status())
+            return not (self.is_processing or self.is_model_loading or self.audio_recorder.get_recording_status()
+                        or self._agent_working())
     
     def get_current_state(self) -> str:
         with self._state_lock:

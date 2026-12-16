@@ -1436,6 +1436,18 @@ class RunnerTests(AgentTestCase):
         self.assertEqual(runner.handle('do it'), FAILED)
         self.assertEqual(self.events[-1]['text'], "I couldn't do that safely")
 
+    # The inbox joins a stopped request with your next message only when it
+    # had changed nothing (agent/inbox.py).
+    def test_it_tells_whether_the_request_changed_anything(self):
+        from koli.agent.runner import CANCELLED, RAN
+        self.file(self.downloads, 'a.jpg')
+        runner = self.runner("move(find_files('downloads'), 'pictures')")
+        self.assertEqual(runner.handle('move my downloads to pictures'), RAN)
+        self.assertTrue(runner.changed_anything())
+        runner.cancel()
+        self.assertEqual(runner.handle('move them back', fresh=False), CANCELLED)
+        self.assertFalse(runner.changed_anything(), 'a new request starts with nothing done')
+
     def test_a_delete_needs_the_password(self):
         from koli.agent.runner import CANCELLED, RAN
         a = self.file(self.downloads, 'a.tmp')
@@ -1663,6 +1675,7 @@ class HandOffTests(unittest.TestCase):
         for source in ('personal', 'hotkey'):
             sm = self._sm()
             self.assertEqual(self.run_(sm, source=source)[0], AGENT)
+            self.assertTrue(sm.agent_inbox.wait_idle(2))     # on the inbox's own thread
             sm.agent.handle.assert_called_once()
 
     def test_hey_koli_and_follow_ups_never_do(self):

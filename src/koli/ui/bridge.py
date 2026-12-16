@@ -1506,7 +1506,8 @@ class Bridge:
 
     @_api
     def agent_cancel(self):
-        self._agent.cancel()
+        self._agent      # raises when AI actions aren't available
+        self._sm.cancel_agent()
 
     @_api
     def agent_approve(self):

@@ -5,6 +5,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
 ## [Unreleased]
 
 ### Added
+- **You can talk to Koli while she works.** What you say during an AI request is heard
+  (your voice, no wake word while her window is open). A new message stops her request
+  and runs next; when she had changed nothing yet, it joins the first, so "open sketch in
+  chrome", then "no, in edge" opens it in Edge. When she had already done something,
+  your message is a request of its own. "Stop" only stops; a fixed command ("music") runs
+  without stopping her; your answer to her question or your password is never taken as a
+  new message. Two requests never run at once. Dictation still waits while she works.
 - **Koli's AI is ready when she hears "Hey Koli".** The windows are read and the small quick-actions
   model is loaded right then, so the request that follows a few seconds later starts warm instead of
   waiting for a cold model.

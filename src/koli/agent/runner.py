@@ -140,6 +140,10 @@ class AgentRunner:
         self._held = None         # its closing bubble, until the router says it
         self._rated = None        # {'fingerprint', 'ratings', 'ok'} of the last plan's run, for the store
         self._settled = False     # the last plan's run ended it: its check held, nothing went on to Explore
+        # What this request ran, to tell whether it changed anything: (ops,
+        # results) of each replayed plan and each step-by-step loop, read
+        # whenever asked (a loop's lists grow as it goes, cancelled or not).
+        self._did: list = []
 
     # A new stopwatch and the default speed for the request that starts now.
     # `speed` is set by whichever path finishes it: 'plan' (the writer's script
@@ -164,6 +168,23 @@ class AgentRunner:
 
     def cancel(self):
         self._cancel.set()
+
+    # Forgets an old Cancel before a request starts. The agent inbox clears it
+    # under its own lock when it takes a request, so a message that arrives
+    # just then still stops that request (agent/inbox.py).
+    def clear_cancel(self):
+        self._cancel.clear()
+
+    # Whether the request running now (or just ended) wrote, sent or changed
+    # something a second run could do again; bringing up a window or opening
+    # an address doesn't count (_changed_something). The inbox reads it to
+    # decide whether a new message joins the stopped request.
+    def changed_anything(self) -> bool:
+        for item in list(self._did):
+            ops, results = (item.ops, item.results) if hasattr(item, 'ops') else item
+            if self._changed_something(list(ops), list(results)):
+                return True
+        return False
 
     def approve_click(self):
         self._click.set()
@@ -198,8 +219,12 @@ class AgentRunner:
 
     # ── A spoken request ──
 
-    def handle(self, sentence: str) -> str:
-        self._cancel.clear()
+    # `fresh=False`: the caller (agent/inbox.py) already cleared Cancel, and a
+    # Cancel set since then must stop this request.
+    def handle(self, sentence: str, fresh: bool = True) -> str:
+        if fresh:
+            self._cancel.clear()
+        self._did = []
         self._start_watch()
         self.busy = True
         try:
@@ -420,6 +445,7 @@ class AgentRunner:
     def _in_app_recipe(self, sentence: str, app: str, steps: List[dict]) -> Optional[str]:
         loop = app_steps.AppSteps(self.complete, self.backend, self.memory, self._say, self._approved, self._cancel,
                                   pictures=self.backend.pictures_enabled, watch=self.watch, skills=self.skills)
+        self._did.append(loop)
         self.speed = 'reflex'
         ended = loop.run_recipe(sentence, app, steps)
         if ended is None:
@@ -600,6 +626,7 @@ class AgentRunner:
     # saved is the one rehearsed every time.
     def run_saved(self, script: str, phrase: str) -> str:
         self._cancel.clear()
+        self._did = []
         self._questions = 0
         self._start_watch()
         self.busy = True
@@ -793,6 +820,7 @@ class AgentRunner:
         with self.watch.stage('act'):
             results = actions.replay(ops, self.backend, run_command=self.run_fixed)
         self._replayed = (ops, results)
+        self._did.append((ops, results))
         done = sum(1 for r in results if r['status'] == 'done')
         skipped = [r['detail'] for r in results if r['status'] == 'skipped']
         failed = [r['detail'] for r in results if r['status'] == 'failed']
@@ -917,6 +945,7 @@ class AgentRunner:
             return FAILED
         loop = app_steps.AppSteps(self.complete, self.backend, self.memory, self._say, self._approved, self._cancel,
                                   pictures=self.backend.pictures_enabled, watch=self.watch, skills=self.skills)
+        self._did.append(loop)
         self.speed = 'explore'
         # Only a run that does the whole request from the start may become a
         # recipe with a blank: after a plan's steps, it would leave them out.
@@ -932,10 +961,20 @@ class AgentRunner:
     # history: the outcome of the request.
     def _finish_in_app(self, sentence: str, app: str, ended: dict) -> str:
         outcome = ended['outcome']
-        if outcome == app_steps.CANCELLED:
-            return CANCELLED if ended['told'] else self._cancelled()
         ops, results = ended['ops'], ended['results']
         done = [op for op, r in zip(ops, results) if r['status'] == 'done']
+        if outcome == app_steps.CANCELLED:
+            if done:
+                # Steps done before the stop stay in the history, so the next
+                # request (perhaps the message that stopped this one) knows them.
+                done_lines = actions.describe(done, limit=100, past=True)
+                self.journal.add({'sentence': sentence, 'summary': 'Stopped after: ' + '; '.join(done_lines),
+                                  'lines': done_lines, 'app': app, 'ops': ops, 'results': results,
+                                  'signature': '', 'outcome': 'partial'})
+                if not ended['told']:
+                    self._say('cancelled', f"Stopped after: {done_lines[-1]}", lines=done_lines)
+                    return CANCELLED
+            return CANCELLED if ended['told'] else self._cancelled()
         done_lines = actions.describe(done, limit=100, past=True)
         text = ended['text'] or (done_lines[0] if len(done_lines) == 1 else
                                  f"{done_lines[0]} + {len(done_lines) - 1} more" if done_lines else 'Nothing was done')

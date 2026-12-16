@@ -4,6 +4,7 @@
 
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -195,7 +196,8 @@ class PipelineTests(unittest.TestCase):
         manager.execute_command = mock.Mock()
         sm.voice_command_manager = manager
         sm.agent = mock.Mock(busy=False)
-        sm.agent.handle.side_effect = lambda text: sm.agent_chat.on_agent({'phase': 'done', 'text': f'Did: {text}'})
+        sm.agent.handle.side_effect = lambda text, fresh=True: sm.agent_chat.on_agent(
+            {'phase': 'done', 'text': f'Did: {text}'})
         sm._agent_enabled = lambda: agent_enabled
         self.events = []
         sm.agent_chat = ChatSession(publish=self.events.append, timer=FakeTimer)
@@ -211,13 +213,15 @@ class PipelineTests(unittest.TestCase):
         sm = self._sm()
         sm.agent_chat.open()
         sm._handle_command_transcription('make a folder called Invoices', source='personal')
-        sm.agent.handle.assert_called_once_with('make a folder called Invoices')
+        self.assertTrue(sm.agent_inbox.wait_idle(2))
+        sm.agent.handle.assert_called_once_with('make a folder called Invoices', fresh=False)
         self.assertEqual(sm.agent_chat.turns[-1]['text'], 'Did: make a folder called Invoices')
         self.assertEqual(sm.agent_chat.state, 'listening')
 
     def test_the_ai_taking_a_first_command_opens_the_conversation(self):
         sm = self._sm()
         sm._handle_command_transcription('make a folder called Invoices', source='personal')
+        self.assertTrue(sm.agent_inbox.wait_idle(2))
         self.assertTrue(sm.agent_chat.is_open())
         self.assertEqual([t['who'] for t in sm.agent_chat.turns], ['you', 'koli'])
 
@@ -240,7 +244,8 @@ class PipelineTests(unittest.TestCase):
     def test_stop_outside_the_conversation_is_an_ordinary_command(self):
         sm = self._sm()
         sm._handle_command_transcription('stop', source='personal')
-        sm.agent.handle.assert_called_once_with('stop')
+        self.assertTrue(sm.agent_inbox.wait_idle(2))
+        sm.agent.handle.assert_called_once_with('stop', fresh=False)
 
     def test_the_music_control_lowers_to_your_level_and_never_pauses(self):
         sm = self._sm()
@@ -269,6 +274,225 @@ class PipelineTests(unittest.TestCase):
         sm.run_wake_command(audio=[0.0], only_media=False, report_miss=False, chat=True)
         self.assertTrue(sm.agent_chat.is_open())
         self.assertEqual([t['text'] for t in sm.agent_chat.turns], ['open download folder', 'Done: open downloads'])
+
+
+# ── Talking while she works (agent/inbox.py) ─────────────────────────────────
+
+class FakeRunner:
+    """A request that runs until it is cancelled (once `may_stop` is set) or
+    `finish` is set; counts how many run at once."""
+
+    def __init__(self, changes=False, obeys_cancel=True):
+        self._cancel = threading.Event()
+        self.may_stop = threading.Event()
+        self.may_stop.set()
+        self.finish = threading.Event()
+        self.begin = threading.Event()        # handle waits for it before anything
+        self.begin.set()
+        self.changes = changes
+        self.obeys_cancel = obeys_cancel
+        self.started, self.inside, self.most_inside, self.cancels = [], 0, 0, 0
+        self._lock = threading.Lock()
+        self.busy = False
+
+    def cancel(self):
+        self.cancels += 1
+        self._cancel.set()
+
+    def clear_cancel(self):
+        self._cancel.clear()
+
+    def changed_anything(self):
+        return self.changes
+
+    def handle(self, request, fresh=True):
+        from koli.agent.runner import CANCELLED, RAN
+        self.begin.wait(2)
+        if fresh:
+            self._cancel.clear()
+        with self._lock:
+            self.started.append(request)
+            self.inside += 1
+            self.most_inside = max(self.most_inside, self.inside)
+        try:
+            while not self.finish.is_set():
+                if self.obeys_cancel and self._cancel.is_set() and self.may_stop.is_set():
+                    return CANCELLED
+                time.sleep(0.002)
+            return RAN
+        finally:
+            with self._lock:
+                self.inside -= 1
+
+
+def wait_for(condition, seconds=2.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.002)
+    return False
+
+
+class InboxTests(unittest.TestCase):
+    def make(self, **runner_args):
+        from koli.agent.inbox import AgentInbox
+        FakeTimer.made = []
+        self.runner = FakeRunner(**runner_args)
+        self.chat = ChatSession(publish=lambda payload: None, timer=FakeTimer)
+        self.chat.open()
+        self.inbox = AgentInbox(runner=lambda: self.runner, chat=lambda: self.chat, timer=FakeTimer)
+        self.addCleanup(lambda: (self.runner.finish.set(), self.inbox.wait_idle(2)))
+        return self.inbox
+
+    def koli_turns(self):
+        return [t['text'] for t in self.chat.turns if t['who'] == 'koli']
+
+    def test_messages_join_by_rule(self):
+        from koli.agent.inbox import join_messages
+        self.assertEqual(join_messages(['open sketch in chrome', 'no, in edge']), 'open sketch in chrome. no, in edge')
+        self.assertEqual(join_messages(['what time is it?', ' in Paris ', '']), 'what time is it? in Paris')
+
+    # "open sketch in chrome", then "no, in edge": nothing was done yet, so
+    # the second corrects the first in one request.
+    def test_a_second_message_stops_the_run_and_joins_it_when_nothing_was_done(self):
+        inbox = self.make()
+        inbox.submit('open sketch in chrome')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        inbox.submit('no, in edge')
+        self.assertTrue(wait_for(lambda: len(self.runner.started) == 2))
+        self.assertEqual(self.runner.started[1], 'open sketch in chrome. no, in edge')
+        self.runner.finish.set()
+        self.assertTrue(inbox.wait_idle(2))
+        self.assertEqual(self.runner.most_inside, 1, 'never two requests at once')
+        self.assertIn('Stopped: open sketch in chrome · now: open sketch in chrome. no, in edge', self.koli_turns())
+        self.assertFalse(inbox.busy())
+        self.assertEqual(self.chat.state, 'listening', 'listening again once nothing waits')
+
+    def test_after_a_change_the_new_message_is_its_own_request(self):
+        inbox = self.make(changes=True)
+        inbox.submit('write hello in notepad')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        inbox.submit('and save it')
+        self.assertTrue(wait_for(lambda: len(self.runner.started) == 2))
+        self.assertEqual(self.runner.started[1], 'and save it')
+        self.runner.finish.set()
+        self.assertTrue(inbox.wait_idle(2))
+        self.assertTrue(any('already done' in t for t in self.koli_turns()))
+
+    # The run ended on its own before the stop landed: it isn't run again.
+    def test_a_run_that_finished_anyway_is_never_joined(self):
+        inbox = self.make(obeys_cancel=False)
+        inbox.submit('what time is it')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        inbox.submit('open downloads')
+        self.runner.finish.set()
+        self.assertTrue(inbox.wait_idle(2))
+        self.assertEqual(self.runner.started, ['what time is it', 'open downloads'])
+
+    # Two messages while the first is still stopping: one request, in order.
+    def test_messages_said_while_it_stops_are_joined_in_order(self):
+        inbox = self.make()
+        self.runner.may_stop.clear()
+        inbox.submit('open sketch')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        inbox.submit('in edge')
+        inbox.submit('and make it full screen')
+        self.assertEqual(self.runner.cancels, 1, 'asked to stop once')
+        # Still running after the wait: the chat says so, nothing else starts.
+        live_timer().fire()
+        self.assertEqual(self.chat.status, 'Still stopping the last request…')
+        self.assertEqual(len(self.runner.started), 1)
+        self.runner.may_stop.set()
+        self.assertTrue(wait_for(lambda: len(self.runner.started) == 2))
+        self.assertEqual(self.runner.started[1], 'open sketch. in edge. and make it full screen')
+        self.runner.finish.set()
+        self.assertTrue(inbox.wait_idle(2))
+        self.assertEqual(self.runner.most_inside, 1)
+
+    # A message the moment a request is taken, before it has begun: the
+    # Cancel isn't wiped by the request's start.
+    def test_a_message_before_the_run_begins_still_stops_it(self):
+        inbox = self.make()
+        self.runner.begin.clear()
+        inbox.submit('open sketch')
+        self.assertTrue(wait_for(lambda: inbox._current == 'open sketch'))
+        inbox.submit('in edge')
+        self.runner.begin.set()
+        self.assertTrue(wait_for(lambda: len(self.runner.started) == 2))
+        self.assertEqual(self.runner.started[1], 'open sketch. in edge')
+
+    def test_stop_cancels_and_drops_what_waits(self):
+        inbox = self.make()
+        self.runner.may_stop.clear()
+        inbox.submit('open sketch')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        inbox.submit('in edge')
+        self.assertTrue(inbox.stop())
+        self.runner.may_stop.set()
+        self.assertTrue(inbox.wait_idle(2))
+        self.assertEqual(self.runner.started, ['open sketch'])
+
+
+class TalkWhileSheWorksTests(unittest.TestCase):
+    def _sm(self):
+        from koli.agent.inbox import AgentInbox
+        sm = PipelineTests._sm(self)
+        self.runner = FakeRunner()
+        sm.agent = self.runner
+        sm.agent_inbox = AgentInbox(runner=lambda: sm.agent, chat=lambda: sm.agent_chat, timer=FakeTimer)
+        self.addCleanup(lambda: (self.runner.finish.set(), sm.agent_inbox.wait_idle(2)))
+        return sm
+
+    def test_a_new_request_stops_and_changes_the_running_one(self):
+        sm = self._sm()
+        sm._handle_command_transcription('open sketch in chrome', source='personal')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        sm._handle_command_transcription('no, in edge', source='personal')
+        self.assertTrue(wait_for(lambda: len(self.runner.started) == 2))
+        self.assertEqual(self.runner.started[1], 'open sketch in chrome. no, in edge')
+
+    def test_stop_only_cancels(self):
+        sm = self._sm()
+        sm._handle_command_transcription('open sketch in chrome', source='personal')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        self.assertTrue(sm._handle_command_transcription('stop', source='personal'))
+        self.assertTrue(sm.agent_inbox.wait_idle(2))
+        self.assertEqual(self.runner.started, ['open sketch in chrome'])
+        self.assertEqual(self.runner.cancels, 1)
+        self.assertFalse(sm.agent_chat.is_open())
+
+    def test_a_fixed_command_runs_and_leaves_her_working(self):
+        sm = self._sm()
+        sm._handle_command_transcription('open sketch in chrome', source='personal')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        self.assertTrue(sm._handle_command_transcription('music', source='personal'))
+        sm.voice_command_manager.execute_command.assert_called_once()
+        self.assertEqual(self.runner.cancels, 0)
+
+    def test_a_cough_never_stops_her(self):
+        sm = self._sm()
+        sm._handle_command_transcription('open sketch in chrome', source='personal')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        with mock.patch('koli.dictation_cleanup.unsure_piece', return_value=True):
+            sm._handle_command_transcription('uh', source='personal', info={'segments': [{'text': 'uh'}]})
+        self.assertEqual(self.runner.cancels, 0)
+
+    # The request no longer holds the wake listener, so dictation is what waits.
+    def test_dictation_waits_while_she_works(self):
+        sm = self._sm()
+        sm._state_lock = threading.RLock()
+        sm.is_processing = sm.is_model_loading = False
+        sm.audio_recorder = mock.Mock()
+        sm.audio_recorder.get_recording_status.return_value = False
+        self.assertTrue(sm.can_start_recording())
+        sm._handle_command_transcription('open sketch in chrome', source='personal')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        self.assertFalse(sm.can_start_recording())
+        self.assertEqual(sm.get_current_state(), 'idle', 'the wake listener still hears you')
+        self.runner.finish.set()
+        self.assertTrue(sm.agent_inbox.wait_idle(2))
+        self.assertTrue(sm.can_start_recording())
 
 
 if __name__ == '__main__':
