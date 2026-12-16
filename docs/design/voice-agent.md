@@ -83,6 +83,17 @@ timing line of the log (`agent/stopwatch.py`):
   plan hands an app over, a step in an app didn't happen, or the check failed
   and nothing was written, sent or changed.
 
+**Ready at the wake word.** When "Hey Koli" is heard (not on the command
+hotkey: there the sentence is already spoken) `AgentRunner.prepare()` starts a
+daemon thread that reads the windows (`World.prepare()`) and loads the reflex
+model without waiting (`llm.warm` with the reflex call's own options, so
+Ollama keeps one loaded copy; a model already loaded answers in milliseconds).
+The request's first read of the windows takes that picture even when it is
+older than 2 s, if it is under 15 s old (`world.PREPARED_S`), and reads them
+again in the background. Nothing happens while a request runs, with no reflex
+model set no model is touched, and a failure is logged and never reaches the
+wake word.
+
 **What the reviewer rates.** The policy code rates these alone
 (`policy.harmless(op, sentence)`), so a plan made only of them needs no
 reviewer: an `https://` address whose site your request names and whose

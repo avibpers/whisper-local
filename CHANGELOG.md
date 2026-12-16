@@ -5,6 +5,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
 ## [Unreleased]
 
 ### Added
+- **Koli's AI is ready when she hears "Hey Koli".** The windows are read and the small quick-actions
+  model is loaded right then, so the request that follows a few seconds later starts warm instead of
+  waiting for a cold model.
 - **Koli reuses what she learned in an app, with new words.** After "write hello world
   in Notepad" worked, "write shopping list in Notepad" is done by the same steps with your
   new words, no big AI call: a small model on this PC (Settings › AI › Quick actions)

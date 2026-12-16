@@ -99,15 +99,19 @@ class AgentRunner:
     # `hear(stop)` listens for your answer to a question → text or None;
     # `reflex_model()` → the small local model for reflexes ('' = off), which
     # `complete('reflex', messages, json=True, fallbacks=False, options=…)` reaches.
+    # `warm_model(spec, options)` loads a local model ahead of its first use (llm.warm).
     def __init__(self, complete: Callable, publish: Callable[[dict], None], approval: Approval,
                  backend: actions.Backend = None, journal: Journal = None, folders: policy.Folders = None,
                  commands: Callable[[], List[str]] = lambda: [], run_fixed: Callable[[str], bool] = lambda p: False,
                  has_fixed: Optional[Callable[[str], bool]] = None,
                  enabled: Callable[[], bool] = lambda: True, hear: Callable = None,
                  memory: AppMemory = None, web_search: Callable[[], bool] = lambda: False, known: Known = None,
-                 skills: Optional[list] = None, reflex_model: Callable[[], str] = lambda: ''):
+                 skills: Optional[list] = None, reflex_model: Callable[[], str] = lambda: '',
+                 warm_model: Optional[Callable[[str, dict], None]] = None):
         self.hear = hear
         self.reflex_model = reflex_model
+        self.warm_model = warm_model
+        self._preparation: Optional[threading.Thread] = None   # the wake word's get-ready work, while it runs
         self.has_fixed = has_fixed or (lambda phrase: phrase in self.commands())
         self._questions = 0
         self.complete = complete
@@ -161,6 +165,34 @@ class AgentRunner:
 
     def approve_click(self):
         self._click.set()
+
+    # ── Ready at the wake word ──
+
+    # "Hey Koli" was heard and a request follows in seconds: read the windows
+    # now and make sure the reflex model is loaded (a cold one costs ~10 s and
+    # makes the first reflex time out). Returns at once; never raises; does
+    # nothing while a request runs or the last preparation is still going.
+    def prepare(self) -> None:
+        try:
+            if self.busy or (self._preparation is not None and self._preparation.is_alive()):
+                return
+            self._preparation = threading.Thread(target=self._prepare, daemon=True, name='agent-prepare')
+            self._preparation.start()
+        except Exception as e:
+            logger.info(f"AI action: couldn't get ready ({e})")
+
+    # The work of `prepare`, each part on its own so one failing leaves the other.
+    def _prepare(self) -> None:
+        try:
+            self.backend.world.prepare()
+        except Exception as e:
+            logger.info(f"AI action: couldn't read the windows ahead ({e})")
+        try:
+            model = str(self.reflex_model() or '').strip()
+            if model and self.warm_model is not None:
+                self.warm_model(model, reflex.OLLAMA_OPTIONS)
+        except Exception as e:
+            logger.info(f"AI action: couldn't load the reflex model ahead ({e})")
 
     # ── A spoken request ──
 

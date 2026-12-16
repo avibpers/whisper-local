@@ -2649,6 +2649,98 @@ class ReflexTests(AgentTestCase):
         runner.handle('go to Soul and tell it continue')
         self.assertEqual(self.models, ['writer'])
 
+    # ── Ready at the wake word ──
+
+    # A runner whose world has a clock the test moves, counts every listing of
+    # the windows, and holds the background refresh until the test runs it.
+    def prepared_runner(self, model='ollama/gemma4:e4b'):
+        runner = self.reflexed(self.TELL, model=model)
+        self.now, self.listed, self.later, self.warmed = [100.0], [0], [], []
+        world = self.backend.world
+        listing = world._list_windows
+
+        def counting_list():
+            self.listed[0] += 1
+            return listing()
+        world._list_windows = counting_list
+        world._clock = lambda: self.now[0]
+        world._spawn = self.later.append
+        runner.warm_model = lambda spec, options: self.warmed.append((spec, options))
+        return runner
+
+    def prepare_and_wait(self, runner):
+        runner.prepare()
+        if runner._preparation is not None:
+            runner._preparation.join(5)
+
+    def test_prepare_then_handle_lists_the_windows_once_before_the_first_model_call(self):
+        from koli.agent import reflex
+        runner = self.prepared_runner()
+        self.prepare_and_wait(runner)
+        self.assertEqual(self.listed[0], 1)
+        self.assertEqual(self.warmed, [('ollama/gemma4:e4b', reflex.OLLAMA_OPTIONS)])
+        self.now[0] += 9.0              # older than STALE_S, younger than PREPARED_S
+        listed_at_model_call = []
+        inner = runner.complete
+
+        def spy(feature, messages, **kw):
+            listed_at_model_call.append(self.listed[0])
+            return inner(feature, messages, **kw)
+        runner.complete = spy
+        runner.handle('go to Soul and tell it continue')
+        self.assertEqual(listed_at_model_call[0], 1, 'the prepared listing was used')
+        self.assertEqual(self.models[0], 'reflex')
+        self.assertEqual(len(self.later), 1, 'then it is read again in the background')
+        listed_before = self.listed[0]
+        self.later.pop()()
+        self.assertEqual(self.listed[0], listed_before + 1)
+
+    def test_a_prepared_picture_older_than_the_limit_is_read_again(self):
+        runner = self.prepared_runner()
+        self.prepare_and_wait(runner)
+        self.now[0] += 16.0
+        runner.handle('go to Soul and tell it continue')
+        self.assertGreaterEqual(self.listed[0], 2)
+        self.assertEqual(self.later, [])
+
+    def test_only_the_first_read_takes_the_prepared_picture(self):
+        runner = self.prepared_runner()
+        self.prepare_and_wait(runner)
+        world = self.backend.world
+        self.now[0] += 9.0
+        world.snapshot()
+        self.assertEqual(self.listed[0], 1)
+        world.snapshot()
+        self.assertEqual(self.listed[0], 2, 'the second read of an old picture reads again')
+
+    def test_prepare_does_nothing_while_busy(self):
+        runner = self.prepared_runner()
+        runner.busy = True
+        runner.prepare()
+        self.assertIsNone(runner._preparation)
+        self.assertEqual((self.listed[0], self.warmed), (0, []))
+
+    def test_prepare_swallows_and_logs_errors_and_the_rest_still_runs(self):
+        runner = self.prepared_runner()
+
+        def broken(*args):
+            raise RuntimeError('boom')
+        self.backend.world.prepare = broken
+        with self.assertLogs('koli.agent.runner', level='INFO') as logged:
+            self.prepare_and_wait(runner)
+        self.assertEqual(len(self.warmed), 1, 'the model is still loaded')
+        self.assertIn('boom', '\n'.join(logged.output))
+        runner.warm_model = broken
+        with self.assertLogs('koli.agent.runner', level='INFO') as logged:
+            self.prepare_and_wait(runner)
+        self.assertIn('boom', '\n'.join(logged.output))
+
+    def test_prepare_with_no_reflex_model_makes_no_reflex_call(self):
+        runner = self.prepared_runner(model='')
+        self.prepare_and_wait(runner)
+        self.assertEqual((self.warmed, self.models), ([], []))
+        self.assertEqual(self.listed[0], 1, 'the windows are still read')
+
 
 # ── Step by step in an app ───────────────────────────────────────────────────
 

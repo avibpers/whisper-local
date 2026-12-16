@@ -1,6 +1,10 @@
 # Koli's agent, near real time
 
-Status: design approved by the owner 2026-12-16 ("all as proposed"). Nothing is built yet.
+Status: design approved by the owner 2026-12-16 ("all as proposed"). Built on `feat/agent-fast`, all 13 tasks.
+Starting early, item 1 (the wake word refreshes the picture and loads the reflex model) is built:
+`AgentRunner.prepare()`, called from the wake word only; it does not start the first look of the app in front.
+Items 2 and 3 are not built. Whether a look taken beside the writer would pay is decided from five of the owner's
+own requests compared with the 2026-12-16 baseline (live check, still to do).
 
 ## Why
 
