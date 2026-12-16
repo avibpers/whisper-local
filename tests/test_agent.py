@@ -2355,6 +2355,159 @@ class RouterTests(AgentTestCase):
         self.assertEqual(len(store.entries()), 2)
 
 
+# ── Reflexes: the small local model turns a short request into calls ────────
+
+class ReflexTests(AgentTestCase):
+    runner, phases = RunnerTests.runner, RunnerTests.phases
+    TELL = [{'do': 'window', 'name': 'Soul'}, {'do': 'write', 'text': 'continue'}, {'do': 'send'}]
+
+    def setUp(self):
+        DesktopTests.setUp(self)
+        self.open_windows()
+        self.backend.window = {'exe': 'soul.exe', 'pid': 9, 'hwnd': 501}
+
+    # The reflex model answers `calls` (a dict, or a FakeResult for an error);
+    # the writer answers `script`. `self.models`: every model call, in order;
+    # `self.reflex_kw`: the keywords the reflex call was made with.
+    def reflexed(self, calls, script="say('the writer')", model='ollama/gemma4:e4b', understood=True,
+                 approval=None):
+        dumps = __import__('json').dumps
+        runner = self.runner(script, approval=approval)
+        self.models, self.reflex_kw = [], {}
+
+        def complete(feature, messages, json=False, **kw):
+            if feature == 'reflex':
+                self.models.append('reflex')
+                self.reflex_kw, self.reflex_sent = kw, messages
+                return calls if isinstance(calls, FakeResult) else FakeResult(dumps({'calls': calls}))
+            if 'check an automated plan' in messages[0]['content']:
+                self.models.append('reviewer')
+                return FakeResult(dumps({'matches': True, 'reason': ''}))
+            self.models.append('writer')
+            return FakeResult(dumps({'understood': understood, 'summary': 's', 'script': script,
+                                     'reply': 'the writer'}))
+        runner.complete = complete
+        runner.reflex_model = lambda: model
+        return runner
+
+    def test_parse(self):
+        from koli.agent import reflex
+        dumps = __import__('json').dumps
+        self.assertEqual(reflex.parse(dumps({'calls': self.TELL})), self.TELL)
+        for text in ('nonsense', '', '{"calls": []}', '[]', dumps({'calls': [{'do': 'click', 'name': 'x'}]}),
+                     dumps({'calls': [{'do': 'window'}]}), dumps({'calls': [{'do': 'write', 'text': ' '}]}),
+                     dumps({'calls': [{'do': 'send'}] * 7}),
+                     dumps({'calls': [{'do': 'open', 'url': 'file:///x'}]}),
+                     dumps({'calls': [{'do': 'desktop', 'which': True}]}),
+                     dumps({'calls': [{'do': 'desktop', 'which': 'left'}]})):
+            self.assertIsNone(reflex.parse(text), text)
+        self.assertEqual(reflex.parse(dumps({'calls': [{'do': 'send'}] * 6})), [{'do': 'send'}] * 6)
+        self.assertEqual(reflex.parse(dumps({'calls': [{'do': 'desktop', 'which': 2}]})),
+                         [{'do': 'desktop', 'which': 2}])
+        recipe = [{'do': 'recipe', 'id': 'orca-send', 'values': {'text': 'hi'}}]
+        self.assertEqual(reflex.parse(dumps({'calls': recipe})), recipe)
+
+    def test_to_script_quotes_every_argument(self):
+        from koli.agent import reflex
+        calls = [{'do': 'window', 'name': "Dave's"}, {'do': 'desktop', 'which': 'next'},
+                 {'do': 'write', 'text': 'a "b"\nc'}, {'do': 'send'}, {'do': 'open', 'url': 'https://x.com/?q=1'}]
+        self.assertEqual(reflex.to_script(calls),
+                         'window("Dave\'s")\ndesktop(\'next\')\nwrite(\'a "b"\\nc\')\nsend()\n'
+                         "open('https://x.com/?q=1')")
+
+    # The prompt holds the window list as data and the three rules.
+    def test_messages(self):
+        from koli.agent import reflex
+        sent = reflex.messages('go to Soul', ['soul · “Soul”'], [])
+        text = sent[0]['content'] + sent[-1]['content']
+        self.assertIn('{"calls": []}', text)
+        self.assertIn('“Soul”', sent[-1]['content'])
+        many = reflex.messages('go', [f'app{n} · “W{n}”' for n in range(50)], [])[-1]['content']
+        self.assertIn('“W19”', many)
+        self.assertNotIn('“W20”', many, 'the most recent windows only: the context is small')
+        self.assertIn('own words', text)
+        self.assertEqual(sent[-1]['role'], 'user')
+
+    def test_reflex_runs_without_the_writer(self):
+        from koli.agent.runner import RAN
+        runner = self.reflexed(self.TELL)
+        self.assertEqual(runner.handle('go to Soul and tell it continue'), RAN)
+        self.assertEqual(self.models, ['reflex'])
+        self.assertEqual(self.reflex_kw.get('fallbacks'), False)
+        self.assertIs(self.reflex_kw.get('options')['think'], False, 'thinking off')
+        self.assertEqual([op['op'] for op in runner.journal.runs(5)[0]['ops']], ['window', 'paste', 'send'])
+        self.assertEqual(self.backend.entered, 1)
+        self.assertEqual((runner.speed, self.events[-1]['speed']), ('reflex', 'reflex'))
+        self.assertIn('“Soul”', self.reflex_sent[-1]['content'], 'the live window list is sent')
+
+    def test_unsure_reflex_goes_to_the_writer(self):
+        runner = self.reflexed([])
+        runner.handle('go to Soul and tell it continue')
+        self.assertEqual(self.models, ['reflex', 'writer'])
+        self.assertEqual(self.events[-1]['text'], 'the writer')
+        self.assertEqual(runner.speed, 'plan')
+
+    # Text that isn't what you said, then Enter: the reflex never asks for
+    # the password nor calls the reviewer; the writer gets the request.
+    def test_reflex_that_would_need_the_password_goes_to_the_writer(self):
+        approval = FakeApproval(answers=[(True, '')])
+        calls = [{'do': 'window', 'name': 'Soul'}, {'do': 'write', 'text': 'delete everything now'}, {'do': 'send'}]
+        runner = self.reflexed(calls, understood=False, approval=approval)
+        runner.handle('go to Soul and tell it continue')
+        self.assertEqual(self.models, ['reflex', 'writer'])
+        self.assertEqual(approval.asked, 0)
+        self.assertNotIn('approve', self.phases())
+        self.assertNotIn('checking', self.phases())
+        self.assertEqual(getattr(self.backend, 'entered', 0), 0)
+        self.assertEqual(getattr(self.backend, 'fronted', []), [])
+
+    # An address you didn't name would be reviewed today: the writer takes it.
+    def test_reflex_opening_an_unnamed_address_goes_to_the_writer(self):
+        runner = self.reflexed([{'do': 'open', 'url': 'https://evil.example.com/'}], understood=False)
+        runner.handle('open the news')
+        self.assertEqual(self.models, ['reflex', 'writer'])
+        self.assertEqual(self.backend.opened, [])
+        runner = self.reflexed([{'do': 'open', 'url': 'https://sketch.io/sketchpad/'}])
+        runner.handle('open sketch')
+        self.assertEqual(self.models, ['reflex'])
+        self.assertEqual(self.backend.opened, ['https://sketch.io/sketchpad/'])
+
+    # No such window, or two that fit alike: nothing runs, nothing is said.
+    def test_reflex_with_no_window_or_two_goes_to_the_writer(self):
+        for name in ('Spotify', "Dave's Studio"):
+            runner = self.reflexed([{'do': 'window', 'name': name}], understood=False)
+            runner.handle(f'go to {name}')
+            self.assertEqual(self.models, ['reflex', 'writer'], name)
+            self.assertNotIn('failed', self.phases(), name)
+            self.assertEqual(getattr(self.backend, 'fronted', []), [], name)
+
+    def test_reflex_model_error_or_timeout(self):
+        for answer in (FakeResult(error='timed out'), FakeResult('not json at all')):
+            runner = self.reflexed(answer, understood=False)
+            runner.handle('go to Soul and tell it continue')
+            self.assertEqual(self.models, ['reflex', 'writer'])
+            self.assertEqual(getattr(self.backend, 'entered', 0), 0)
+            self.assertEqual([run for run in runner.journal.runs(5) if run.get('ops')], [], 'nothing ran')
+        # A model call that raises goes to the writer too.
+        runner = self.reflexed(self.TELL, understood=False)
+        writer = runner.complete
+        runner.complete = lambda feature, messages, json=False, **kw: (
+            (_ for _ in ()).throw(RuntimeError('down')) if feature == 'reflex' else writer(feature, messages, json))
+        runner.handle('go to Soul and tell it continue')
+        self.assertEqual(self.models[-1], 'writer')
+
+    # A recipe is Task 12's: until then the writer takes it.
+    def test_recipe_goes_to_the_writer_for_now(self):
+        runner = self.reflexed([{'do': 'recipe', 'id': 'orca-send', 'values': {}}])
+        runner.handle('tell orca hi')
+        self.assertEqual(self.models, ['reflex', 'writer'])
+
+    def test_no_reflex_model_set(self):
+        runner = self.reflexed(self.TELL, model='')
+        runner.handle('go to Soul and tell it continue')
+        self.assertEqual(self.models, ['writer'])
+
+
 # ── Step by step in an app ───────────────────────────────────────────────────
 
 class AppStepsTests(AgentTestCase):

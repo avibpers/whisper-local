@@ -3,7 +3,8 @@
 # rehearsal, the reviewer, the danger level, your approval when needed, the
 # real run, the log, and the offer to keep a repeated plan as a command. A
 # request that worked before runs its stored script with no AI call
-# (agent/known.py), while its operations stay the same. The
+# (agent/known.py), while its operations stay the same; a short one may be
+# settled by the small local model alone (agent/reflex.py). The
 # writer goes first, with the open windows' titles; the step-by-step loop
 # (agent/app_steps.py) runs only when the writer hands an app over, a step in
 # an app didn't happen, or the plan's end check fails. Every
@@ -18,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from . import actions, app_steps, planner, policy, sandbox
+from . import actions, app_steps, planner, policy, reflex, sandbox
 from . import skills as skill_files
 from .app_memory import AppMemory
 from .known import RATING_KEYS, Known
@@ -95,15 +96,18 @@ class AgentRunner:
     # `run_fixed(phrase)` runs one of them; `has_fixed(phrase)` says whether a
     # phrase names one ("Desk2" names "Desk{n}"; by default only the exact
     # phrase); `enabled()` reads the setting;
-    # `hear(stop)` listens for your answer to a question → text or None.
+    # `hear(stop)` listens for your answer to a question → text or None;
+    # `reflex_model()` → the small local model for reflexes ('' = off), which
+    # `complete('reflex', messages, json=True, fallbacks=False, options=…)` reaches.
     def __init__(self, complete: Callable, publish: Callable[[dict], None], approval: Approval,
                  backend: actions.Backend = None, journal: Journal = None, folders: policy.Folders = None,
                  commands: Callable[[], List[str]] = lambda: [], run_fixed: Callable[[str], bool] = lambda p: False,
                  has_fixed: Optional[Callable[[str], bool]] = None,
                  enabled: Callable[[], bool] = lambda: True, hear: Callable = None,
                  memory: AppMemory = None, web_search: Callable[[], bool] = lambda: False, known: Known = None,
-                 skills: Optional[list] = None):
+                 skills: Optional[list] = None, reflex_model: Callable[[], str] = lambda: ''):
         self.hear = hear
+        self.reflex_model = reflex_model
         self.has_fixed = has_fixed or (lambda phrase: phrase in self.commands())
         self._questions = 0
         self.complete = complete
@@ -133,7 +137,8 @@ class AgentRunner:
 
     # A new stopwatch and the default speed for the request that starts now.
     # `speed` is set by whichever path finishes it: 'plan' (the writer's script
-    # or answer), 'explore' (step by step in an app), later 'reflex'.
+    # or answer), 'explore' (step by step in an app), 'reflex' (a known
+    # request again, or the small local model's calls).
     def _start_watch(self):
         self.watch = Stopwatch()
         self.speed = 'plan'
@@ -180,7 +185,8 @@ class AgentRunner:
     # the open windows; Explore (the step-by-step loop) takes over only when
     # the plan hands an app over, a step in an app didn't happen, or the
     # plan's end check fails. A request that worked before (agent/known.py)
-    # runs its stored script first, with no writer.
+    # runs its stored script first, with no writer; then the small local
+    # model may settle a short request alone (agent/reflex.py).
     def _handle(self, sentence: str) -> str:
         self._questions = 0
         self._say('thinking', 'Thinking…', heard=sentence)
@@ -192,8 +198,14 @@ class AgentRunner:
             outcome = self._run_known(sentence, stored, other_apps)
             if outcome is not None:
                 return outcome
-        open_apps = self._open_apps() if other_apps == 'available' else []
         windows = self._window_lines()
+        if str(self.reflex_model() or '').strip():
+            outcome = self._run_reflex(sentence, windows, other_apps)
+            if outcome is not None:
+                return outcome
+            if self._cancel.is_set():
+                return self._cancelled()
+        open_apps = self._open_apps() if other_apps == 'available' else []
         recent = self._recent()
         searched = False        # the writer's model really searched the web, in any round
         while True:
@@ -290,6 +302,36 @@ class AgentRunner:
             logger.info("AI action: the request known before didn't work this time; forgotten")
             self.known.forget(sentence)
         return outcome
+
+    # The small local model's calls for a short request, run with no writer
+    # and no reviewer. None hands the request to the writer, with nothing
+    # said and nothing run: the model unsure, unreachable or slow, an answer
+    # that doesn't parse, no such window or two alike, or anything the
+    # reviewer would look at or the password would guard.
+    def _run_reflex(self, sentence: str, windows: List[str], other_apps: str) -> Optional[str]:
+        started = time.monotonic()
+        try:
+            with self.watch.stage('route'):
+                result = self.complete('reflex', reflex.messages(sentence, windows, []), json=True,
+                                       fallbacks=False, options=reflex.OLLAMA_OPTIONS)
+        except Exception as e:
+            logger.info(f"AI action: the reflex model failed ({e}); the writer takes it")
+            return None
+        calls = reflex.parse(result.text) if result.ok and not self._cancel.is_set() else None
+        logger.info(f"AI action: reflex answered in {time.monotonic() - started:.1f}s: "
+                    f"{len(calls) if calls else 'no'} call(s)")
+        # Recipes come with Task 12: until the runner wires recipe(), the
+        # writer takes a request the reflex answered with one.
+        if not calls or any(call['do'] == 'recipe' for call in calls):
+            return None
+        self.speed = 'reflex'
+        outcome = self._run_script(reflex.to_script(calls), sentence, '', '', review=False, hold_final=True,
+                                   hand_over=True)
+        if outcome is None:
+            logger.info("AI action: the reflex doesn't fit or would ask; the writer takes it")
+            self.speed = 'plan'
+            return None
+        return self._after_plan(sentence, {'check': {}}, '', outcome, other_apps)
 
     # Stores the plan just run (agent/known.py) when it worked: every step
     # done and confirmed, its check held, the reviewer agreed or wasn't
@@ -517,16 +559,20 @@ class AgentRunner:
     # says it only when Explore doesn't take over. `known`: the stored entry
     # (agent/known.py) whose ratings stand in for the reviewer when the
     # operations' fingerprint is the same; `quiet`: a stored script that no
-    # longer fits returns None and says nothing.
+    # longer fits returns None and says nothing. `hand_over` (a reflex): also
+    # None, before anything is said or run, when it does nothing or when the
+    # reviewer or the password would be needed, so the writer takes it.
     def _run_script(self, script: str, sentence: str, summary: str, name: str, review: bool, saved: bool = False,
                     previous: Optional[tuple] = None, conversation: Optional[list] = None, hold_final: bool = False,
-                    known: Optional[dict] = None, quiet: bool = False):
+                    known: Optional[dict] = None, quiet: bool = False, hand_over: bool = False):
         self._replayed, self._held, self._rated, self._settled = None, None, None, False
-        recorder = self._rehearse(script, previous, sentence, quiet=quiet)
+        recorder = self._rehearse(script, previous, sentence, quiet=quiet or hand_over)
         if not isinstance(recorder, actions.Recorder):
             return recorder
         ops, said, notes = recorder.ops, recorder.said, recorder.notes
         logger.info(f"AI action: rehearsal gave {len(ops)} operation(s), {len(notes)} note(s)")
+        if hand_over and (not ops or said or notes):
+            return None
         if not ops:
             # The script's say() is written before anything runs, so it may
             # claim what didn't happen ("Created New folder" for one that was
@@ -563,6 +609,11 @@ class AgentRunner:
         # An address whose site you didn't name, or whose query holds words
         # you didn't say, is reviewed like a change.
         unnamed_address = any(op['op'] == 'open' and op.get('url') for op in reviewed)
+        if hand_over and (commands or unnamed_address or policy.changes_anything(reviewed)
+                          or policy.level(ops, self.folders)[0] == policy.PASSWORD):
+            # What a plan would have the reviewer check (the writer's road
+            # reviews it) or the password guard: never settled by a reflex.
+            return None
         fingerprint = policy.fingerprint(ops)
         self._rated = {'fingerprint': fingerprint, 'ratings': [], 'ok': True}
         stored = (known or {}).get('ratings')

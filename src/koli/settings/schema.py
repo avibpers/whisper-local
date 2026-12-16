@@ -453,6 +453,11 @@ SCHEMA = [
        help='Writes and checks each action. Empty uses the default model.'),
     _S('ai.commands.timeout', 'Give up after', 'ai', 'number', group='AI actions', min=5, max=300, step=5,
        unit='seconds'),
+    _S('ai.reflex.model', 'Quick actions with', 'ai', 'ai_model', group='AI actions',
+       help='A small model on this computer turns short requests ("go to Soul and tell it continue") into actions '
+            'in about a second. When it is unsure, the Actions model takes the request. Empty: off.'),
+    _S('ai.reflex.timeout', 'Quick actions give up after', 'ai', 'number', group='AI actions', min=1, max=10, step=1,
+       unit='seconds'),
     _S('ai.ollama.address', 'Ollama address', 'ai', 'text', mode=HIDDEN, help='Edited on the Ollama card.'),
     _S('ai.lmstudio.address', 'LM Studio address', 'ai', 'text', mode=HIDDEN, help='Edited on the LM Studio card.'),
 

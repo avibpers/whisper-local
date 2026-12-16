@@ -1093,6 +1093,14 @@ ai: # Language models for polish, rewrites and later features (Settings › AI)
         model: '' # empty = the default model
         timeout: 40
 
+    # Reflexes: a short request ("go to Soul and tell it continue") turned into
+    # a few calls by a small model on this computer in about a second, with no
+    # writer. Unsure, slow, or anything that would ask for your password: the
+    # request goes on to the Actions model as usual. Empty = off.
+    reflex:
+        model: 'ollama/gemma4:e4b'
+        timeout: 2
+
     ollama:
         address: http://localhost:11434
 

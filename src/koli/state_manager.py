@@ -2074,15 +2074,17 @@ class StateManager:
             headed_enabled=lambda: self.config_manager.get_path('ai.commands.desktop_headed', True) is not False,
             meeting_finder=lambda: getattr(getattr(self, 'meetings', None), 'finder', None))
         runner = AgentRunner(
-            complete=lambda feature, messages, json=False, web=False: llm.complete(
-                feature, messages, json=json, web=web),
+            complete=lambda feature, messages, json=False, web=False, fallbacks=True, options=None: llm.complete(
+                feature, messages, json=json, web=web, fallbacks=fallbacks, options=options),
             publish=lambda payload: (publish('agent', payload), self.agent_chat.on_agent(payload)),
             approval=approval, backend=backend,
             commands=lambda: vcm.plain_phrases() if vcm is not None and vcm.enabled else [],
             run_fixed=lambda phrase: bool(vcm and vcm.run_plain(phrase)),
             has_fixed=lambda phrase: bool(vcm and vcm.enabled and vcm.plain_command(phrase)),
             hear=hear,
-            web_search=lambda: llm.can_search_web('commands'))
+            web_search=lambda: llm.can_search_web('commands'),
+            # Read on every request: an emptied model turns reflexes off at once.
+            reflex_model=lambda: str(self.config_manager.get_path('ai.reflex.model', '') or '').strip())
         if vcm is not None:
             vcm.agent_runner = runner
         return runner
