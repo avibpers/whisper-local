@@ -31,10 +31,18 @@ NOT_REMEMBERED = planner.POINT_STEPS | {'drag', 'window_move', 'window_resize', 
                                         'notifications', 'launch'}
 
 # Steps that read what may be private, allowed only when the request's own
-# words ask for it (English and Hebrew).
+# words clearly ask for it (English and Hebrew), as whole words: "message"
+# (הודעה) and "copy" or "paste" alone say nothing about your clipboard or
+# notifications ("reply to the last message", "copyright"). Hebrew may carry a
+# one-letter prefix (ה, ב, מ, ש, ל, ו).
+_NO_HEBREW_BEFORE, _NO_HEBREW_AFTER = r'(?<![֐-׿])[הבמשלו]?', r'(?![֐-׿])'
 ASKED_FOR = {
-    'clipboard_get': re.compile(r'clipboard|copied|copy|paste|לוח|העתק|הדבק', re.IGNORECASE),
-    'notifications': re.compile(r'notification|alert|התראה|התראות|הודעה|הודעות', re.IGNORECASE),
+    'clipboard_get': re.compile(
+        r"\b(clipboard|what i(?:'ve| have)? copied|i (?:just )?copied)\b"
+        rf"|{_NO_HEBREW_BEFORE}(לוח העריכה|לוח ההעתקה|קליפבורד|העתקתי){_NO_HEBREW_AFTER}", re.IGNORECASE),
+    'notifications': re.compile(
+        r'\bnotifications?\b'
+        rf'|{_NO_HEBREW_BEFORE}(התראה|התראות|נוטיפיקציה|נוטיפיקציות){_NO_HEBREW_AFTER}', re.IGNORECASE),
 }
 
 # Words of a request that don't help find a control out of view.
@@ -256,9 +264,19 @@ class AppSteps:
         op['name'], op['role'] = (under['name'], under['role']) if under else ('a spot', '')
         # Every named control under the point, not only the smallest: a
         # "Delete" button whose label sits in an unnamed child still asks.
-        op['under'] = ' '.join(c['name'] for c in desktop.controls_at(view.get('hits'), *first))
-        if action == 'drag_points':
-            op['under'] += ' ' + ' '.join(c['name'] for c in desktop.controls_at(view.get('hits'), *op['to']))
+        # In a drawing every point is a press or a release, so every point counts.
+        if action == 'draw':
+            points = [p for stroke in op['strokes'] for p in stroke]
+        elif action == 'drag_points':
+            points = [op['from'], op['to']]
+        else:
+            points = [first]
+        names: List[str] = []
+        for point in points:
+            for control in desktop.controls_at(view.get('hits'), *point):
+                if control['name'] not in names:
+                    names.append(control['name'])
+        op['under'] = ' '.join(names)
 
     # One step for real, after the policy. Returns the status ('done',
     # 'skipped', 'failed') or CANCELLED.

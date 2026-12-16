@@ -482,6 +482,10 @@ class TestEveryControl(unittest.TestCase):
             drawing = steps._op(view, None, {'action': 'draw', 'strokes': [[[0, 0], [10, 0]]], 'risk': 'change'})
             self.assertEqual(drawing['strokes'], [[[936, -1440], [946, -1440]]])
             self.assertEqual(drawing['name'], 'a spot')
+            self.assertEqual(policy.ui_reasons({**drawing, 'live': True}), [], 'a drawing on nothing named runs')
+            sneaky = steps._op(view, None, {'action': 'draw', 'strokes': [[[0, 0], [10, 0], [100, 45]]],
+                                            'risk': 'change'})
+            self.assertTrue(policy.ui_reasons({**sneaky, 'live': True}), 'a stroke ending on "Delete all" asks')
             steps.ops, steps.results = [drawing], [{'status': 'done'}]
             steps._end(app_steps.RAN, 'Drew a house')
             self.assertIsNone(memory.recipe('chrome', 'draw a house'))
@@ -529,9 +533,16 @@ class TestEveryControl(unittest.TestCase):
             steps.sentence = 'reply to the last message'
             self.assertFalse(steps._round({'controls': []}, read))
             self.assertEqual(backend.desktop_calls, [], 'a page asked, not you: nothing read')
+            for sentence in ('copy the copyright line', 'paste it in the box', 'תענה להודעה האחרונה'):
+                steps.sentence = sentence
+                steps._round({'controls': []}, read)
+            self.assertEqual(backend.desktop_calls, [], 'copy, paste and message alone ask nothing')
             steps.sentence = 'paste what I copied into the chat'
             steps._round({'controls': []}, read)
             self.assertEqual(backend.desktop_calls, [['clipboard-get']])
+            self.assertTrue(app_steps.ASKED_FOR['clipboard_get'].search('תדביק את מה שהעתקתי'))
+            self.assertTrue(app_steps.ASKED_FOR['notifications'].search('תקריא לי את ההתראות'))
+            self.assertFalse(app_steps.ASKED_FOR['notifications'].search('reply to the last message'))
 
 
 if __name__ == '__main__':
