@@ -1624,7 +1624,7 @@ class StateManager:
                 self._emit_pipeline('transcribed', mode=mode, raw=transcribed_text, info=info)
 
                 # Noise that Whisper filled with its own prompt is not speech.
-                if is_prompt_echo(transcribed_text, getattr(self.whisper_engine, 'initial_prompt', None)):
+                if is_prompt_echo(transcribed_text, getattr(self.whisper_engine, 'initial_prompt', None), info):
                     self.logger.info(f"Dropped an echo of the prompt, not speech: {transcribed_text!r}")
                     print("   ✗ Heard only noise (Whisper repeated its prompt) - nothing typed")
                     self._emit_pipeline('empty', mode=mode, info=info, why='echo of the prompt')

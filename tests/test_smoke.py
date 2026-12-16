@@ -8019,6 +8019,11 @@ class PromptEchoTests(unittest.TestCase):
         self.assertFalse(is_prompt_echo('chat message', ''))
         self.assertFalse(is_prompt_echo('chat message', None))
 
+    def test_an_online_answer_is_never_an_echo(self):
+        from koli.dictation_cleanup import is_prompt_echo
+        self.assertTrue(is_prompt_echo('תודה רבה.', 'תודה רבה על העזרה', {'backend': 'faster_whisper'}))
+        self.assertFalse(is_prompt_echo('תודה רבה.', 'תודה רבה על העזרה', {'backend': 'online'}))
+
 
 class AutoSendPlanTests(unittest.TestCase):
     # (auto_enter, may_wait, wait): only an app rule's automatic auto-send may

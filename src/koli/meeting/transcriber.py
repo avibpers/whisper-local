@@ -321,7 +321,7 @@ class MeetingTranscriber:
         info = getattr(engine, 'last_info', None) or {}
         if text:
             record_local('meeting', info, chunk.get('meeting_id'))
-        if not text or is_prompt_echo(text, getattr(engine, 'initial_prompt', None)):
+        if not text or is_prompt_echo(text, getattr(engine, 'initial_prompt', None), info):
             return
         lang = info.get('language') or ''
         seconds = len(chunk['audio']) / RATE
@@ -368,7 +368,7 @@ class MeetingTranscriber:
             info = getattr(engine, 'last_info', None) or {}
             if text:
                 record_local('meeting', info, chunk.get('meeting_id'))
-            if not text or is_prompt_echo(text, getattr(engine, 'initial_prompt', None)):
+            if not text or is_prompt_echo(text, getattr(engine, 'initial_prompt', None), info):
                 continue
             pieces = believable_pieces(text, info, seconds)
             if not pieces:

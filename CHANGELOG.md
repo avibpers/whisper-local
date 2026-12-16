@@ -119,6 +119,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
   chat's language when unsure" turns it off (`docs/design/chat-language.md`).
 
 ### Fixed
+- **A word already in the chat is no longer thrown away online.** Saying "תודה רבה" in a
+  chat that already had it was dropped as Whisper "repeating its prompt", after the online
+  model had transcribed it and been paid. That guard is for local Whisper only now.
 - **Online transcription keeps to the languages you speak.** With Hebrew and English set,
   Gemini wrote a one-word clip in Hindi. An online answer in a language outside
   "Languages I speak" is now asked again in your chat's language (or your first one), and

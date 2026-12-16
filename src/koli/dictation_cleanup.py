@@ -15,9 +15,14 @@ _WORD_RE = re.compile(r"[\w']+", re.UNICODE)
 # Whisper fills noise with words from its own prompt: the chat rule's "Casual
 # chat message. Conversational tone." comes back as "Conversational chat
 # message." A transcript whose every word is a prompt word is that echo, not
-# speech.
-def is_prompt_echo(text: str, prompt) -> bool:
+# speech. Only local Whisper does this: an online model's answer (`info`
+# backend 'online') comes after the VAD found speech, and "תודה רבה" said in
+# a chat that already had it was dropped as an echo (2026-12-16), its cost
+# paid for nothing.
+def is_prompt_echo(text: str, prompt, info: dict = None) -> bool:
     if not isinstance(text, str) or not isinstance(prompt, str):
+        return False
+    if (info or {}).get('backend') == 'online':
         return False
     words = _WORD_RE.findall(text.lower())
     prompt_words = set(_WORD_RE.findall(prompt.lower()))
