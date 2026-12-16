@@ -498,7 +498,7 @@ class AgentRunner:
             logger.info(f"AI action: the plan's check failed and {app or 'no app'} can't be looked in")
             self._say_held(unconfirmed=True)
             return outcome
-        explored = self._in_app(sentence, app, done=self._done_lines(ops, results))
+        explored = self._in_app(sentence, app, done=self._done_lines(ops, results), whole_request=False)
         if explored == app_steps.NOT_HERE:
             self._say_held(unconfirmed=True)
             return outcome
@@ -892,7 +892,8 @@ class AgentRunner:
     # Koli waits for its window; `done`: what the plan already did there. The
     # outcome, or app_steps.NOT_HERE when the AI says the request isn't about
     # this app.
-    def _in_app(self, sentence: str, spoken: str, opened: bool = False, done: List[str] = ()) -> str:
+    def _in_app(self, sentence: str, spoken: str, opened: bool = False, done: List[str] = (),
+                whole_request: bool = True) -> str:
         from . import desktop
         app = desktop.wait_for_app(self.backend.desktop, spoken, seconds=10.0 if opened else 0.0)
         if app is None:
@@ -903,7 +904,8 @@ class AgentRunner:
         self.speed = 'explore'
         # Only a run that does the whole request from the start may become a
         # recipe with a blank: after a plan's steps, it would leave them out.
-        ended = loop.run(sentence, app, recent=self._recent(), done=list(done), whole_request=not (opened or done))
+        ended = loop.run(sentence, app, recent=self._recent(), done=list(done),
+                         whole_request=whole_request and not (opened or done))
         outcome = ended['outcome']
         if outcome == app_steps.NOT_HERE:
             self.speed = 'plan'         # the writer takes it

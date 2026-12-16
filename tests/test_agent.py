@@ -2744,6 +2744,7 @@ class ReflexTests(AgentTestCase):
         self.assertTrue(policy.routing_only([{'do': 'desktop', 'which': 'next'}], 'עבור לשולחן העבודה הבא'))
         self.assertTrue(policy.routing_only([{'do': 'open', 'url': 'https://sketch.io/sketchpad/'}], 'open sketch'))
         self.assertFalse(policy.routing_only(window('Soul'), 'go to Soul and close it'))
+        self.assertFalse(policy.routing_only(window('Soul'), 'אל תפתח את Soul'), '"אל" is also "don\'t"')
         self.assertFalse(policy.routing_only(window('Soul'), 'go to'), "the window's name isn't said")
         self.assertFalse(policy.routing_only(window('Soul'), 'go to Soul and tell it continue'))
         self.assertFalse(policy.routing_only([{'do': 'open', 'url': 'https://sketch.io/'}], 'open sketch and delete it'))
@@ -2757,6 +2758,13 @@ class ReflexTests(AgentTestCase):
         self.assertEqual(self.models, ['writer'])
         runner = self.reflexed(self.TELL, understood=False)
         runner.handle('what is the weather tomorrow')
+        self.assertEqual(self.models, ['writer'])
+        # A title's small words ("for", "and", "the") name no window.
+        self.backend.window_list.append({'hwnd': 801, 'exe': 'chrome.exe', 'desktop': 1, 'minimized': False,
+                                         'front': False, 'title': 'Inbox for you and the team - Google Chrome'})
+        self.backend.world.refresh()
+        runner = self.reflexed(self.TELL, understood=False)
+        runner.handle('what is the plan for you and the kids')
         self.assertEqual(self.models, ['writer'])
         for sentence in ('go to Soul', 'switch to desktop 2', 'open https://example.com', 'open sketch'):
             runner = self.reflexed([], understood=False)

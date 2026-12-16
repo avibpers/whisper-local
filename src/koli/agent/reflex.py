@@ -10,7 +10,7 @@ from typing import List, Optional
 
 from ..smart_correction import OLLAMA_OPTIONS as SMALL_MODEL_OPTIONS
 from .planner import window_line
-from .policy import WORD_PREFIXES
+from .policy import WORD_PREFIXES, _word_forms as word_forms
 
 # The most calls one reflex answer may make; more is a plan, the writer's job.
 MAX_CALLS = 6
@@ -100,10 +100,11 @@ def worth_asking(sentence: str, window_lines: List[str], fits_recipe=lambda sent
     forms = set(words) | {word[1:] for word in words if len(word) > 1 and word[0] in WORD_PREFIXES}
     if forms & (DESKTOP_WORDS | OPEN_WORDS) or re.search(r'https?://|www\.|\w\.[a-z]{2,}\b', sentence or '', re.I):
         return True
+    # Words that name things only: "the", "for" or "and" in a title name nothing.
     named = set()
     for line in window_lines or []:
-        named |= {word for word in normalize_spoken(line).split() if len(word) >= 3} - WINDOW_LINE_NOTES
-    return bool(forms & named) or bool(fits_recipe(sentence))
+        named |= word_forms(line) - WINDOW_LINE_NOTES
+    return bool(word_forms(sentence) & named) or bool(fits_recipe(sentence))
 
 
 # The messages for the reflex model: the rules, then the live windows (data,

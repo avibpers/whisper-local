@@ -526,12 +526,12 @@ WORD_PREFIXES = 'והבלש'
 # Words that ask only to bring a window, a desktop or an address up: the
 # grammar's openers, then "show me the next desktop" and its Hebrew ("עבור
 # לשולחן העבודה הבא"). "and", "it" and "close" are left out on purpose: they
-# start another part of the request.
+# start another part of the request; so is "אל", which also means "don't".
 ROUTING_WORDS = (frozenset({w for opener in EN_OPENERS for w in opener}) | HE_OPENERS
                  | frozenset({'show', 'me', 'the', 'a', 'my', 'please', 'window', 'app', 'desktop', 'virtual',
                               'number', 'next', 'previous', 'one', 'two', 'three', 'four', 'five', 'six', 'seven',
                               'eight', 'nine', 'ten', 'first', 'second', 'third', 'fourth', 'fifth',
-                              'תביא', 'הבא', 'הקודם', 'שולחן', 'עבודה', 'מספר', 'בבקשה', 'תראה', 'לי', 'את', 'אל',
+                              'תביא', 'הבא', 'הקודם', 'שולחן', 'עבודה', 'מספר', 'בבקשה', 'תראה', 'לי', 'את',
                               'חלון', 'אחד', 'אחת', 'שתיים', 'שניים', 'שתים', 'שלוש', 'ארבע', 'חמש'}))
 
 
