@@ -47,14 +47,19 @@ def complete(base_url: str, headers: dict, model: str, messages: list, json_mode
     if web:
         payload['tools'] = [{'type': 'web_search'}]
     hdrs = {**headers, 'openai-beta': 'responses=experimental', 'session_id': str(uuid.uuid4())}
+    searches = []
     with http.post_stream(f"{base_url.rstrip('/')}/responses", payload, hdrs, timeout) as resp:
-        return parse_stream(iter_events(resp), on_text)
+        answer = parse_stream(iter_events(resp), on_text, searches)
+    # Allowed to search: whether it did, as a fourth item (llm._answer).
+    return (*answer, bool(searches)) if web else answer
 
 
 # Reads the event stream to the end. Text arrives as output_text deltas; the
 # final `response.completed` carries usage and the whole output, used when no
 # delta came through. A `response.failed` or `error` event raises.
-def parse_stream(events, on_text=None) -> tuple:
+# `searches`: gets one item per web search the model made (a
+# `web_search_call` event or output item).
+def parse_stream(events, on_text=None, searches: list = None) -> tuple:
     parts, usage, failure = [], {}, None
     for event, data in events:
         try:
@@ -62,6 +67,9 @@ def parse_stream(events, on_text=None) -> tuple:
         except ValueError:
             continue
         kind = obj.get('type') or event or ''
+        if searches is not None and (kind.startswith('response.web_search_call')
+                                     or (obj.get('item') or {}).get('type') == 'web_search_call'):
+            searches.append(kind)
         if kind == 'response.output_text.delta' and isinstance(obj.get('delta'), str):
             parts.append(obj['delta'])
             if on_text:
@@ -69,6 +77,9 @@ def parse_stream(events, on_text=None) -> tuple:
         elif kind == 'response.completed':
             response = obj.get('response') or {}
             usage = response.get('usage') or {}
+            if searches is not None:
+                searches.extend(item for item in response.get('output') or []
+                                if isinstance(item, dict) and item.get('type') == 'web_search_call')
             if not parts:
                 for item in response.get('output') or []:
                     if item.get('type') == 'message':

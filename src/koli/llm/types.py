@@ -16,6 +16,7 @@ class Result:
     tokens_in: int = 0
     tokens_out: int = 0
     cost: Optional[float] = None    # dollars, from usage/prices.yaml; None when the model has no price
+    searched: bool = False          # the model searched the web (True when it was allowed and can't tell)
 
     @property
     def ok(self) -> bool:

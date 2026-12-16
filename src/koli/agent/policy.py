@@ -8,7 +8,11 @@
 # a setting it can put back, and nothing on the danger list (agent/system.py)
 # is in it; the reviewer's rating ('risk') is on the operation. A step in
 # another app (agent/desktop.py) is weighed the same way, with Koli's own
-# list of words that mean sending, paying or removing.
+# list of words that mean sending, paying or removing. An Enter after text
+# written into a window you named runs at once only when the text is your own
+# words; a command line or text of several lines always asks. What the code
+# rates alone needs no reviewer (harmless), and a plan's fingerprint says
+# when a stored rating still fits (agent/known.py).
 
 import os
 import re
@@ -82,7 +86,13 @@ def level(ops: List[dict], folders: Folders, mismatch: str = '') -> tuple:
     if outside:
         reasons.append(f"works outside your folders ({outside[0]}{' and more' if len(outside) > 1 else ''})")
     for op in ops:
-        if op.get('op') == 'system':
+        if op.get('op') == 'send':
+            reasons.extend(send_reasons(op))
+        elif op.get('op') == 'window':
+            reasons.extend(window_reasons(op))
+        elif op.get('op') == 'paste':
+            reasons.extend(write_reasons(op))
+        elif op.get('op') == 'system':
             reasons.extend(system_reasons(op))
         elif op.get('op') == 'ui':
             reasons.extend(ui_reasons(op))
@@ -90,7 +100,246 @@ def level(ops: List[dict], folders: Folders, mismatch: str = '') -> tuple:
             reasons.extend(drive_reasons(op, folders))
     if mismatch:
         reasons.append(f"may not be what you asked: {mismatch}")
+    reasons = list(dict.fromkeys(reasons))      # "types into a command line" once, not per step
     return (PASSWORD if reasons else RUN), reasons
+
+
+# ── Sending your own words ───────────────────────────────────────────────────
+# Owner's decision (2026-12-16): writing the words you just said into the
+# window you named, and Enter, runs at once, as dictation with auto-send does.
+# Any other text that would go out with the Enter waits for your password.
+
+# ── Which sentences send freely: a closed grammar ──
+# A send is free only when the WHOLE sentence is one of the shapes below, with
+# the window's name (NAME, window()'s argument) in a recipient or destination
+# slot and the text as MESSAGE. Nothing may come before a shape, so "don't",
+# "never", "did you", "אל" in front make it ask. Anything else asks: lists of
+# words that turn a meaning around kept leaking; a closed grammar fails closed.
+#
+#   A  [go to|switch to|open|bring up NAME (and)?] VERB RECIPIENT (to|that)? MESSAGE TAIL
+#        VERB: tell, say to, write to, type to, message, reply to, answer
+#        RECIPIENT: it, him, her, them, NAME          TAIL: -, and send (it), and press enter
+#   B  [go to NAME and] (write|type|say) MESSAGE (in|to) NAME [and send (it)]
+#   C  [(לך|עבור|תעבור|פתח|תפתח) ל?NAME ו?] ו?VERB RECIPIENT :? MESSAGE [ושלח|שלח|ותשלח]
+#        VERB: תגיד, תכתוב, כתוב, תאמר, תענה          RECIPIENT: לו, לה, להם, לNAME
+#   D  (תכתוב|כתוב) MESSAGE בNAME [ושלח]
+# NAME needs a slot in every shape (in A or C: the opening or the recipient).
+
+EN_OPENERS = (('go', 'to'), ('switch', 'to'), ('open',), ('bring', 'up'))
+EN_TELL = (('tell',), ('say', 'to'), ('write', 'to'), ('type', 'to'), ('message',), ('reply', 'to'), ('answer',))
+EN_PRONOUNS = frozenset({'it', 'him', 'her', 'them'})
+EN_TAILS = ((), ('and', 'send'), ('and', 'send', 'it'), ('and', 'press', 'enter'))
+EN_WRITE = frozenset({'write', 'type', 'say'})
+HE_OPENERS = frozenset({'לך', 'עבור', 'תעבור', 'פתח', 'תפתח'})
+HE_TELL = frozenset({'תגיד', 'תכתוב', 'כתוב', 'תאמר', 'תענה'})
+HE_PRONOUNS = frozenset({'לו', 'לה', 'להם'})
+HE_TAILS = ((), ('ושלח',), ('שלח',), ('ותשלח',))
+HE_WRITE = frozenset({'תכתוב', 'כתוב'})
+# A window called by one of the grammar's own words ("it", "send") could fill a
+# slot without being named: never free.
+GRAMMAR_WORDS = frozenset({w for group in (EN_OPENERS, EN_TELL, EN_TAILS) for words in group for w in words}
+                          | EN_PRONOUNS | EN_WRITE | HE_OPENERS | HE_TELL | HE_PRONOUNS | HE_WRITE
+                          | {w for tail in HE_TAILS for w in tail} | {'and', 'that', 'in', 'to', 'ו'})
+# Punctuation your own words may carry, each only where you said it.
+SPOKEN_PUNCTUATION = set(".,?!'\":-׳״־")
+# A sentence token that is punctuation alone ("לו :"): left out of the words.
+LONE_PUNCTUATION = set('.,:?!')
+# Why a send whose words were yours still asks: the window was a weak match.
+WEAK_WINDOW = 'the window was found by part of its title'
+# Text typed into a command line runs there: always your password.
+CONSOLE = 'types into a command line'
+MULTI_LINE = 'writes more than one line'
+
+
+# The sentence as (raw token, its plain word) pairs, or None when a token is
+# something speech isn't (a lone dash, a symbol).
+def _sentence_tokens(sentence: str) -> Optional[list]:
+    from ..utils import normalize_spoken
+    tokens = []
+    for raw in (sentence or '').split():
+        word = normalize_spoken(raw)
+        if word and ' ' not in word:
+            tokens.append((raw, word))
+        elif not set(raw) <= LONE_PUNCTUATION:
+            return None
+    return tokens
+
+
+# Where the window's name ends when it starts at `i` (its first word may carry
+# one of `prefixes`: "לסול"), else None.
+def _name_end(words: list, i: int, name: list, prefixes: str = '') -> Optional[int]:
+    found = words[i:i + len(name)]
+    if len(found) != len(name) or found[1:] != name[1:]:
+        return None
+    first = found[0]
+    if first == name[0] or (len(first) > 1 and first[0] in prefixes and first[1:] == name[0]):
+        return i + len(name)
+    return None
+
+
+# Every way the sentence fits a shape: (where MESSAGE starts, the endings
+# allowed after it). Only parses where NAME fills a slot.
+def _parses(words: list, name: list) -> list:
+    at = lambda i, seq: tuple(words[i:i + len(seq)]) == tuple(seq)
+    parses = []
+    # Openings: none, or "go to NAME (and)" / "לך לסול (ו)"; (index after it, named).
+    en_open, he_open = [(0, False)], [(0, False)]
+    for opener in EN_OPENERS:
+        if at(0, opener):
+            end = _name_end(words, len(opener), name)
+            if end is not None:
+                en_open += [(end, True)] + ([(end + 1, True)] if at(end, ('and',)) else [])
+    if words and words[0] in HE_OPENERS:
+        end = _name_end(words, 1, name, 'ל')
+        if end is not None:
+            he_open += [(end, True)] + ([(end + 1, True)] if at(end, ('ו',)) else [])
+    # A: VERB RECIPIENT (to|that)? MESSAGE TAIL
+    for start, named in en_open:
+        for verb in EN_TELL:
+            if not at(start, verb):
+                continue
+            i = start + len(verb)
+            ends = [(i + 1, named)] if i < len(words) and words[i] in EN_PRONOUNS else []
+            end = _name_end(words, i, name)
+            if end is not None:
+                ends.append((end, True))
+            for j, has_name in ends:
+                if has_name:
+                    parses.append((j, EN_TAILS))
+                    if j < len(words) and words[j] in ('to', 'that'):
+                        parses.append((j + 1, EN_TAILS))
+    # B: (write|type|say) MESSAGE (in|to) NAME [and send (it)]
+    for start, _ in en_open:
+        if start == 0 or at(start - 1, ('and',)):
+            if start < len(words) and words[start] in EN_WRITE:
+                endings = tuple((where, *name, *tail) for where in ('in', 'to')
+                                for tail in ((), ('and', 'send'), ('and', 'send', 'it')))
+                parses.append((start + 1, endings))
+    # C: ו?VERB RECIPIENT MESSAGE [ושלח|שלח|ותשלח]
+    for start, named in he_open:
+        if start >= len(words):
+            continue
+        verb = words[start]
+        if verb not in HE_TELL and not (verb[:1] == 'ו' and verb[1:] in HE_TELL):
+            continue
+        i = start + 1
+        if i < len(words) and words[i] in HE_PRONOUNS and named:
+            parses.append((i + 1, HE_TAILS))
+        end = _name_end(words, i, name, 'ל')
+        if end is not None:
+            parses.append((end, HE_TAILS))
+    # D: (תכתוב|כתוב) MESSAGE בNAME [ושלח]
+    if words and words[0] in HE_WRITE:
+        in_name = (f'ב{name[0]}', *name[1:])
+        parses.append((1, (in_name, (*in_name, 'ושלח'))))
+    return parses
+
+
+# Whether the text's tokens are the sentence's tokens from `start`: the same
+# letters word for word, each token's punctuation exactly as you said it (a
+# dropped comma flips "no, push" into "no push"; only a final '.' on the last
+# word may go, never a '?' or '!'), a dash only between letters, nothing that
+# starts a command (- ! /).
+def _same_text(text: str, tokens: list, start: int) -> bool:
+    from ..utils import normalize_spoken
+    marks = lambda token: ''.join(ch for ch in token if not ch.isalnum())
+    parts = text.split(' ')
+    if start + len(parts) > len(tokens):
+        return False
+    for i, part in enumerate(parts):
+        raw, word = tokens[start + i]
+        if not part or part[0] in '-!/' or normalize_spoken(part) != word:
+            return False
+        if any(ch == '-' and not (0 < k < len(part) - 1 and part[k - 1].isalpha() and part[k + 1].isalpha())
+               for k, ch in enumerate(part)):
+            return False
+        said, written = marks(raw), marks(part)
+        last = i == len(parts) - 1
+        if written != said and not (last and said.endswith('.') and written == said[:-1]):
+            return False
+    return True
+
+
+# Whether raw text looks like speech: letters, digits, single spaces and the
+# spoken punctuation only; no tabs, line breaks or invisible characters.
+def _speech_like(text: str) -> bool:
+    if not text or '  ' in text or text != text.strip():
+        return False
+    return all(ch.isalnum() or ch == ' ' or ch in SPOKEN_PUNCTUATION for ch in text)
+
+
+# Whether `text` is exactly the MESSAGE of a sentence of a known shape (see
+# the grammar above), sent to the window you named there (`said_name`).
+def own_words(text: str, sentence: str, said_name: str = '') -> bool:
+    from ..utils import normalize_spoken
+    if not _speech_like(text or ''):
+        return False
+    name = normalize_spoken(str(said_name or '')).split()
+    tokens = _sentence_tokens(sentence)
+    if not name or set(name) <= GRAMMAR_WORDS or not tokens:
+        return False
+    words = [word for _, word in tokens]
+    length = len(text.split(' '))
+    for start, endings in _parses(words, name):
+        if tuple(words[start + length:]) in {tuple(e) for e in endings} and _same_text(text, tokens, start):
+            return True
+    return False
+
+
+# Whether this op's app is a command line (cmd, PowerShell, a terminal).
+def _console(op: dict) -> bool:
+    from .actions import is_console
+    return is_console(op.get('app') or op.get('exe') or '') or op.get('window_class') in CONSOLE_CLASSES
+
+
+# Window classes of command lines, whatever program hosts them.
+CONSOLE_CLASSES = frozenset({'ConsoleWindowClass', 'CASCADIA_HOSTING_WINDOW_CLASS', 'mintty'})
+
+
+# Why bringing up a window needs your password: only a command line.
+def window_reasons(op: dict) -> List[str]:
+    return [CONSOLE] if _console(op) else []
+
+
+# Why text write() puts in a window needs your password ([] for one line in
+# an app that isn't a command line).
+def write_reasons(op: dict) -> List[str]:
+    if 'own_words' not in op:
+        return []                 # paste(): as today
+    reasons = [CONSOLE] if _console(op) else []
+    text = op.get('text') or ''
+    if '\n' in text or '\r' in text:
+        reasons.append(MULTI_LINE)
+    if reviewed_write(op):
+        reasons.extend(_typed_reasons(op))
+    return reasons
+
+
+# A write() of text that isn't your own words into a window you named: the
+# reviewer rates it, as it rates typing into a control (ui_type).
+def reviewed_write(op: dict) -> bool:
+    return op.get('op') == 'paste' and op.get('named_window') and not op.get('own_words')
+
+
+# Typing text the reviewer rated: reading or a setting runs, anything more or
+# unrated asks (a typed text can't be put back).
+def _typed_reasons(op: dict) -> List[str]:
+    what = op.get('explain') or 'Write text in the app'
+    risk = op.get('risk')
+    if risk in ('read', 'setting'):
+        return []
+    if risk in ('change', 'danger'):
+        return [f"{what}: {op.get('risk_reason') or 'writes in the app'}"]
+    return [f"{what}: it couldn't be checked"]
+
+
+# Why one Enter needs your password ([] when it sends only your own words).
+def send_reasons(op: dict) -> List[str]:
+    if _console(op):
+        return [CONSOLE]
+    if op.get('own_words'):
+        return []
+    return [op.get('ask_reason') or "sends text you didn't say yourself"]
 
 
 # Why one Google Drive step needs your password ([] when it may just run).
@@ -211,4 +460,86 @@ def ui_reasons(op: dict) -> List[str]:
 # Whether the reviewer must look: anything that changes files, and every
 # system command and step in another app (its rating decides the level).
 def changes_anything(ops: List[dict]) -> bool:
-    return any(op.get('op') in CHANGES or op.get('op') in ('system', 'ui', 'drive') for op in ops)
+    return any(op.get('op') in CHANGES or op.get('op') in ('system', 'ui', 'drive') or reviewed_write(op)
+               for op in ops)
+
+
+# ── What the code rates alone (owner's decision 2026-12-16) ─────────────────
+# The reviewer is a second AI call (about 3 s). It is skipped for a step the
+# rules above already judge on their own; everything else is reviewed as before.
+
+# Steps in an app that press, show or move nothing that sends or removes: with
+# a seen control and no danger word they are rated 'read' by the code.
+HARMLESS_UI = {'click', 'focus', 'hover', 'scroll', 'scroll_to', 'expand', 'collapse', 'wait', 'window_focus',
+               'window_minimize', 'window_maximize', 'window_restore', 'window_move', 'window_resize'}
+
+# Labels that remove, leave or cut something off but aren't on the danger list
+# above (which asks for the password, also in the step-by-step loop): a
+# control named so is never a harmless click, so the reviewer rates it.
+# Those already on the list ("Block", "Reset", "Sign out", "חסום"...) are
+# caught by ui_dangers.
+NOT_HARMLESS_LABELS = [re.compile(p, re.IGNORECASE) for p in (
+    r'\b(unsubscribe|archive|mark all as read|leave|exit group|disconnect|revoke)\b',
+    _hebrew('בטל מינוי', 'ביטול מינוי', 'עזוב', 'צא מהקבוצה', 'יציאה מהקבוצה', 'ארכב', 'ארכוב'),
+)]
+
+
+# Whether one operation needs no reviewer: an address opened, an app started,
+# a window brought up (not a command line), a desktop, your own words written
+# and their Enter, or a control seen in the rehearsal whose action is harmless
+# and whose name, option, drop target and what lies under it carry no danger
+# word. A control planned unseen is judged by its real name only when it runs,
+# and one with no name can't be judged by it: never harmless here.
+def harmless(op: dict) -> bool:
+    kind = op.get('op')
+    if kind == 'open':
+        return str(op.get('url') or '').lower().startswith('https://')
+    if kind in ('open_app', 'desktop'):
+        return True
+    if kind == 'window':
+        return not _console(op)
+    if kind in ('paste', 'send'):
+        return op.get('own_words') is True
+    if kind == 'ui':
+        words = f"{op.get('name', '')} {op.get('option', '')} {op.get('to_name', '')} {op.get('under', '')}"
+        return (op.get('seen') is True and bool(str(op.get('name') or '').strip())
+                and op.get('action') in HARMLESS_UI and not ui_dangers(words)
+                and not any(label.search(words) for label in NOT_HARMLESS_LABELS))
+    return False
+
+
+# What a plan acts on, as one key: two runs with the same fingerprint would
+# be rated the same. The text a step writes is left out, and so are the
+# files a file step touches (its kind is enough), so "move today's photos"
+# keeps its rating from day to day; a window's program and title, a
+# command, a control and whether written words were yours are in. A text
+# the reviewer judged (a write not your own words, typing in a control) is
+# in it as a hash: a different text is rated again.
+TYPED_UI = ('type', 'set_text')
+
+
+def fingerprint(ops: List[dict]) -> str:
+    import hashlib
+    import json
+    acts_on = {
+        'system': ('command', 'undo', 'before'),
+        'ui': ('action', 'app', 'name', 'role', 'option', 'to_name', 'seen'),
+        'window': ('exe', 'title'),
+        'paste': ('app', 'named_window', 'own_words'),
+        'send': ('app', 'own_words'),
+        'open': ('url',),
+        'open_app': ('name',),
+        'desktop': ('number',),
+        'run_command': ('phrase',),
+        'drive': ('action',),
+    }
+    digest = lambda text: hashlib.sha1(str(text or '').encode('utf-8')).hexdigest()
+    parts = []
+    for op in ops:
+        part = [op.get('op')] + [op.get(key) for key in acts_on.get(op.get('op'), ())]
+        if (op.get('op') == 'paste' and op.get('own_words') is not True) \
+                or (op.get('op') == 'ui' and op.get('action') in TYPED_UI):
+            part.append(digest(op.get('text')))
+        parts.append(part)
+    text = json.dumps(parts, ensure_ascii=False, default=str)
+    return hashlib.sha1(text.encode('utf-8')).hexdigest()

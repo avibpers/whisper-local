@@ -49,7 +49,9 @@ def complete(api_key: str, model: str, messages: list, json_mode=None, on_text=N
     if on_text and text:
         on_text(text)
     usage = data.get('usageMetadata') or {}
-    return text, int(usage.get('promptTokenCount') or 0), int(usage.get('candidatesTokenCount') or 0)
+    answer = (text, int(usage.get('promptTokenCount') or 0), int(usage.get('candidatesTokenCount') or 0))
+    # Allowed to search: whether it did (grounding metadata on the answer), as a fourth item.
+    return (*answer, bool(candidates[0].get('groundingMetadata'))) if web else answer
 
 
 # Models that can answer text (generateContent), newest names first.

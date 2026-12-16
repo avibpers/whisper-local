@@ -130,7 +130,7 @@ Today's loop (`agent/app_steps.py`) with its waste removed:
 
 ### The live picture of the PC
 
-A new `agent/world.py`, running only while AI actions are on. It keeps, without agent-desktop (plain Windows
+A new `agent/world.py`. It holds, without agent-desktop (plain Windows
 calls, a few milliseconds):
 
 - every app window on every desktop: app, title, which desktop, minimized or not, in most-recently-used order;
@@ -138,7 +138,7 @@ calls, a few milliseconds):
   auto-dictation);
 - for apps that hold several sessions in one window (Orca), what a skill says how to list them.
 
-It is refreshed on focus changes and at the wake word, and read by all three speeds. Which desktop a window is on
+It is read on demand and refreshed when older than 2 seconds, and at the wake word, and read by all three speeds. (Deviation from the first design: no background thread and no focus-change hook. Listing every window takes milliseconds, so a thread would only add a race.) Which desktop a window is on
 comes from Windows' virtual desktop manager; this goes in `platform/windows/window_focus.py` with a macOS stub.
 
 ### Skills

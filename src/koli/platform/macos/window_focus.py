@@ -33,5 +33,23 @@ def show_window(hwnd) -> bool:
     return False
 
 
+# No virtual desktops or window list on macOS yet.
+def windows() -> list:
+    return []
+
+
+def desktops() -> tuple:
+    return 1, 1
+
+
+def switch_desktop(number: int) -> bool:
+    return False
+
+
 def run_focused(target: str, press):
     raise LookupError("sending keys to another app works on Windows only for now")
+
+
+# The names a window answers to (no windows are listed on macOS yet).
+def _names_of(exe: str, title: str) -> list:
+    return [exe, title, title]

@@ -1,10 +1,12 @@
 # agent/runner.py
 # One AI action, start to finish: the writer's script, the code check and
 # rehearsal, the reviewer, the danger level, your approval when needed, the
-# real run, the log, and the offer to keep a repeated plan as a command. Work
-# inside another app goes to the step-by-step loop (agent/app_steps.py):
-# straight away when what you said names an open app, or when the writer hands
-# it over (after its script opened the app). Every
+# real run, the log, and the offer to keep a repeated plan as a command. A
+# request that worked before runs its stored script with no AI call
+# (agent/known.py), while its operations stay the same. The
+# writer goes first, with the open windows' titles; the step-by-step loop
+# (agent/app_steps.py) runs only when the writer hands an app over, a step in
+# an app didn't happen, or the plan's end check fails. Every
 # step tells the bubble what is happening (the 'agent' event). Runs in the
 # caller's thread: the wake word's worker or the command pipeline, which keeps
 # Koli from listening to anything else meanwhile.
@@ -17,6 +19,7 @@ from typing import Callable, List, Optional
 
 from . import actions, app_steps, planner, policy, sandbox
 from .app_memory import AppMemory
+from .known import RATING_KEYS, Known
 from .approval import Approval
 from .desktop import UNCONFIRMED
 from .journal import REPEATS_TO_OFFER, Journal, signature
@@ -47,6 +50,31 @@ ANSWERED = 'answered'
 CONVERSATION_S = 1800.0
 CONVERSATION_ANSWER_CHARS = 1500
 
+# Words that point back at the conversation ("do that again", "send the
+# same"): a script written for such a sentence held what was meant then, so
+# it isn't kept when the writer saw earlier turns. "it" is left out on
+# purpose: "tell it continue" names the window, not an earlier turn. A Hebrew
+# word may carry ו, ש or ה in front ("ושוב", "שזה").
+BACK_REFERENCES = frozenset({'that', 'this', 'again', 'same', 'those', 'these', 'last', 'previous', 'him', 'her',
+                             'them', 'זה', 'זאת', 'שוב', 'אותו', 'אותה', 'אותם', 'האחרון', 'הקודם'})
+HEBREW_PREFIXES = 'ושה'
+
+
+# Whether the sentence points back at something said or done before.
+def refers_back(sentence: str) -> bool:
+    from ..utils import normalize_spoken
+    for word in normalize_spoken(sentence or '').split():
+        for cut in range(3):
+            if word[cut:] in BACK_REFERENCES:
+                return True
+            if cut < len(word) and word[cut] not in HEBREW_PREFIXES:
+                break
+    return False
+
+
+# Added to the plan's bubble when its end check failed and nothing more is tried.
+UNCONFIRMED_PLAN = "I couldn't confirm it worked"
+
 # The phases that end a request: each carries the speed it ran at ('reflex',
 # 'plan' or 'explore') for the chat to show.
 FINAL_PHASES = ('done', 'failed', 'not_understood', 'nothing', 'undone', 'cancelled', 'needs_password', 'offer_save')
@@ -71,7 +99,7 @@ class AgentRunner:
                  commands: Callable[[], List[str]] = lambda: [], run_fixed: Callable[[str], bool] = lambda p: False,
                  has_fixed: Optional[Callable[[str], bool]] = None,
                  enabled: Callable[[], bool] = lambda: True, hear: Callable = None,
-                 memory: AppMemory = None, web_search: Callable[[], bool] = lambda: False):
+                 memory: AppMemory = None, web_search: Callable[[], bool] = lambda: False, known: Known = None):
         self.hear = hear
         self.has_fixed = has_fixed or (lambda phrase: phrase in self.commands())
         self._questions = 0
@@ -81,6 +109,8 @@ class AgentRunner:
         self.backend = backend or actions.Backend()
         self.journal = journal or Journal()
         self.memory = memory or AppMemory()
+        # Requests rated once, beside the history (<data>/agent/known.json).
+        self.known = known or Known(self.journal.folder)
         self.folders = folders or policy.Folders.from_platform()
         self.commands = commands
         self.run_fixed = run_fixed
@@ -91,6 +121,10 @@ class AgentRunner:
         self.busy = False
         self.watch = Stopwatch()
         self.speed = 'plan'
+        self._replayed = None     # (ops, results) of the last plan's real run
+        self._held = None         # its closing bubble, until the router says it
+        self._rated = None        # {'fingerprint', 'ratings', 'ok'} of the last plan's run, for the store
+        self._settled = False     # the last plan's run ended it: its check held, nothing went on to Explore
 
     # A new stopwatch and the default speed for the request that starts now.
     # `speed` is set by whichever path finishes it: 'plan' (the writer's script
@@ -137,35 +171,42 @@ class AgentRunner:
     # The writer may ask you something first ("Only today's pictures, or
     # all of them?"); your answer goes back to it with the request. The
     # rehearsal may ask too, about a folder name it didn't find. At most
-    # MAX_QUESTIONS in one request. A request naming an open app goes to the
-    # step-by-step loop first; the loop may give it back (not about the app)
-    # and the writer may hand one over, once each way.
+    # MAX_QUESTIONS in one request. The writer's one plan runs first, seeing
+    # the open windows; Explore (the step-by-step loop) takes over only when
+    # the plan hands an app over, a step in an app didn't happen, or the
+    # plan's end check fails. A request that worked before (agent/known.py)
+    # runs its stored script first, with no writer.
     def _handle(self, sentence: str) -> str:
-        from . import desktop
         self._questions = 0
         self._say('thinking', 'Thinking…', heard=sentence)
         previous = self._previous()
         conversation: List[tuple] = []
         other_apps = self.backend.desktop_missing() or 'available'
-        open_apps = self._open_apps() if other_apps == 'available' else []
-        in_app = desktop.named_app(sentence, open_apps) if open_apps else None
-        if in_app:
-            outcome = self._in_app(sentence, in_app)
-            if outcome != app_steps.NOT_HERE:
+        stored = self.known.get(sentence)
+        if stored:
+            outcome = self._run_known(sentence, stored, other_apps)
+            if outcome is not None:
                 return outcome
-            other_apps = 'not for this request'
+        open_apps = self._open_apps() if other_apps == 'available' else []
+        windows = self._window_lines()
+        recent = self._recent()
+        searched = False        # the writer's model really searched the web, in any round
         while True:
             started = time.monotonic()
             can_web = bool(self.web_search())
             result = self._complete('commands', planner.writer_messages(
-                sentence, self._folder_names(), self.commands(), self._recent(),
+                sentence, self._folder_names(), self.commands(), recent,
                 previous=self._brief(*previous) if previous else None, conversation=conversation,
-                other_apps=other_apps, open_apps=open_apps, web_search=can_web), json=True, web=can_web)
+                other_apps=other_apps, open_apps=open_apps, web_search=can_web, windows=windows),
+                json=True, web=can_web)
             if self._cancel.is_set():
                 return self._cancelled()
             if not result.ok:
                 self._say('failed', result.error or 'The AI model gave no answer')
                 return FAILED
+            # A model that can't tell whether it searched counts as having searched.
+            did_search = getattr(result, 'searched', None)
+            searched = searched or (can_web if did_search is None else bool(did_search))
             plan = planner.parse_plan(result.text)
             logger.info(f"AI action: plan written in {time.monotonic() - started:.1f}s")
             if plan and plan['question'] and not plan['understood']:
@@ -195,34 +236,222 @@ class AgentRunner:
                 self.journal.add({'sentence': sentence, 'summary': reply, 'lines': [], 'results': [],
                                   'outcome': NOT_UNDERSTOOD})
                 return NOT_UNDERSTOOD
-            if plan['script'].strip():
-                outcome = self._run_script(plan['script'], sentence, plan.get('summary') or '',
-                                           plan.get('command_name') or '', review=True, previous=previous,
-                                           conversation=conversation)
-                if isinstance(outcome, tuple):
-                    # A folder question answered with something other than yes
-                    # ("no, the Pictures one"): the writer hears it and tries again.
-                    conversation.append(outcome)
-                    continue
-                if not handed or outcome != RAN:
-                    return outcome
-            # Its script opened the app (or it was open): the rest step by step.
-            outcome = self._in_app(sentence, handed, opened=bool(plan['script'].strip()))
-            if outcome == app_steps.NOT_HERE:
-                self._say('not_understood', f"I couldn't tell what to do in {handed}", heard=sentence)
-                return NOT_UNDERSTOOD
+            if not plan['script'].strip():
+                # Handed straight to an open app: the rest step by step.
+                return self._explore_handed(sentence, handed)
+            outcome = self._run_script(plan['script'], sentence, plan.get('summary') or '',
+                                       plan.get('command_name') or '', review=True, previous=previous,
+                                       conversation=conversation, hold_final=True)
+            if isinstance(outcome, tuple):
+                # A folder question answered with something other than yes
+                # ("no, the Pictures one"): the writer hears it and tries again.
+                conversation.append(outcome)
+                continue
+            outcome = self._after_plan(sentence, plan, handed, outcome, other_apps)
+            # Kept only when the script stands on the sentence alone: not
+            # written from a web search, from earlier turns the sentence points
+            # back at, on the action before it or from your answers; those
+            # held what was true then.
+            if not (handed or (recent and refers_back(sentence)) or previous or conversation or searched):
+                self._keep(sentence, plan['script'], plan.get('check') or {})
             return outcome
 
-    # A saved AI command: the same checks, no writer.
+    # The stored script of a request that worked before, with its ratings:
+    # no AI call while its operations are the same. None when it no longer
+    # fits (its window is gone, nothing to do): forgotten, nothing was done,
+    # and the writer takes the request. A run that fails, skips a step or
+    # fails its check is forgotten; the writer never runs after it.
+    def _run_known(self, sentence: str, stored: dict, other_apps: str) -> Optional[str]:
+        self.speed = 'reflex'
+        # The windows as they are now: a picture a moment old could bring up
+        # a window that has closed, or miss the one that replaced it.
+        try:
+            self.backend.world.refresh()
+        except Exception as e:
+            logger.info(f"AI action: the windows couldn't be read again ({e})")
+        outcome = self._run_script(stored.get('script') or '', sentence, '', '', review=True, hold_final=True,
+                                   known=stored, quiet=True)
+        if outcome is None:
+            logger.info("AI action: the request known before no longer fits; the writer takes it")
+            self.known.forget(sentence)
+            self.speed = 'plan'
+            return None
+        if self._replayed is None:
+            return outcome          # refused or cancelled: nothing ran, the entry stays
+        check = stored.get('check') if isinstance(stored.get('check'), dict) else {}
+        outcome = self._after_plan(sentence, {'check': check}, '', outcome, other_apps)
+        if not self._keep(sentence, stored.get('script') or '', check):
+            logger.info("AI action: the request known before didn't work this time; forgotten")
+            self.known.forget(sentence)
+        return outcome
+
+    # Stores the plan just run (agent/known.py) when it worked: every step
+    # done and confirmed, its check held, the reviewer agreed or wasn't
+    # needed, no question asked, at least one operation. True when stored.
+    def _keep(self, sentence: str, script: str, check: dict) -> bool:
+        rated = self._rated or {}
+        if self._replayed is None or not self._settled or not rated.get('ok') or self._questions:
+            return False
+        ops, results = self._replayed
+        if not ops or any(r['status'] != 'done' or r.get('detail') == UNCONFIRMED for r in results):
+            return False
+        self.known.add(sentence, script, check, rated['fingerprint'], rated['ratings'])
+        return True
+
+    # After the plan ran: Explore when the plan handed an app over (its script
+    # opened it), a step in an app ended skipped or failed, or the end check
+    # fails; else the plan's own bubble ends the request.
+    def _after_plan(self, sentence: str, plan: dict, handed: str, outcome: str, other_apps: str) -> str:
+        if self._replayed is None:
+            return outcome          # nothing ran (refused, cancelled, only an answer): already said
+        ops, results = self._replayed
+        if handed:
+            if outcome != RAN:
+                self._say_held()
+                return outcome
+            if self._changed_something(ops, results, only=('paste', 'send')):
+                # Text was written or sent: the loop could do it again.
+                logger.info("AI action: the plan wrote or sent text; no Explore after it")
+                self._say_held(unconfirmed=True)
+                return outcome
+            return self._explore_handed(sentence, handed, opened=True, done=self._done_lines(ops, results))
+        if other_apps != 'available':
+            # No look into apps (agent-desktop off or missing): no check, no Explore.
+            self._settled = outcome == RAN and not plan.get('check')
+            self._say_held()
+            return outcome
+        missed = next((op for op, r in zip(ops, results)
+                       if op['op'] == 'ui' and r['status'] in ('skipped', 'failed')), None)
+        if missed is None:
+            if outcome != RAN:
+                self._say_held()
+                return outcome
+            checked = self._check(plan.get('check') or {})
+            if checked is None:
+                # The check couldn't be made (the front window unknown, the
+                # app unreadable): no Explore on a guess.
+                logger.info("AI action: the plan's check couldn't be made")
+                self._say_held(unconfirmed=True)
+                return outcome
+            if checked:
+                self._settled = True
+                self._say_held()
+                return outcome
+        if self._changed_something(ops, results):
+            # Something was written, sent or changed: looking again could do
+            # it twice. What the plan did stands, unconfirmed.
+            logger.info("AI action: the plan changed something and couldn't be confirmed; no Explore")
+            self._say_held(unconfirmed=True)
+            return outcome
+        # Where to go on looking: the app of the step that didn't happen, the
+        # check's app, else the program of the window the plan brought up.
+        window_op = next((op for op in reversed(ops) if op['op'] == 'window'), None)
+        app = ((missed or {}).get('app') or (plan.get('check') or {}).get('app')
+               or (window_op or {}).get('exe') or '')
+        from . import desktop
+        if not app or desktop.wait_for_app(self.backend.desktop, app, seconds=0.0) is None:
+            # Nothing to look in: what the plan did is the answer.
+            logger.info(f"AI action: the plan's check failed and {app or 'no app'} can't be looked in")
+            self._say_held(unconfirmed=True)
+            return outcome
+        explored = self._in_app(sentence, app, done=self._done_lines(ops, results))
+        if explored == app_steps.NOT_HERE:
+            self._say_held(unconfirmed=True)
+            return outcome
+        return explored
+
+    # The writer handed the request to `app`: the loop does it.
+    def _explore_handed(self, sentence: str, app: str, opened: bool = False, done: List[str] = ()) -> str:
+        outcome = self._in_app(sentence, app, opened=opened, done=done)
+        if outcome == app_steps.NOT_HERE:
+            self._say('not_understood', f"I couldn't tell what to do in {app}", heard=sentence)
+            return NOT_UNDERSTOOD
+        return outcome
+
+    # Steps that change nothing a second run could double: bringing up a
+    # window, opening, going to a desktop, the clipboard; a step in an app
+    # only when the reviewer rated it read (a switch pressed twice is undone).
+    QUIET_OPS = ('window', 'open', 'open_app', 'desktop', 'copy_text')
+    # Presses the code rated read with no reviewer (policy.harmless): "Play"
+    # pressed twice is paused again, so they count as having changed something.
+    PRESSES = ('click', 'expand', 'collapse')
+
+    # Whether a step of the plan that writes, sends or changes something ran
+    # or may have: a 'failed' step can have landed (a click that timed out),
+    # only a 'skipped' one surely did nothing. `only`: just these kinds of op.
+    @classmethod
+    def _changed_something(cls, ops: list, results: list, only: tuple = ()) -> bool:
+        for op, result in zip(ops, results):
+            if result['status'] == 'skipped' or op['op'] in cls.QUIET_OPS:
+                continue
+            if only and op['op'] not in only:
+                continue
+            if op['op'] == 'ui' and op.get('risk') == 'read' \
+                    and not (op.get('action') in cls.PRESSES and policy.harmless(op)):
+                continue
+            return True
+        return False
+
+    # What the plan's run really did, as done lines for the loop's trail.
+    @staticmethod
+    def _done_lines(ops: list, results: list) -> List[str]:
+        return actions.describe([op for op, r in zip(ops, results) if r['status'] == 'done'], limit=100, past=True)
+
+    # Whether what the plan said should be true is: True, False, or None when
+    # it can't be told. `window`: every word starts a word of the front
+    # window's title ("Sketch" in "Sketchpad"), or the words are its program
+    # ("spotify" for Spotify.exe); `text`: it shows in the app within 3 s.
+    # No check is a pass.
+    def _check(self, check: dict) -> Optional[bool]:
+        if not check:
+            return True
+        from ..utils import normalize_spoken
+        from .desktop import error_of
+        with self.watch.stage('check'):
+            if check.get('window'):
+                try:
+                    self.backend.world.refresh()
+                    front = next((w for w in self.backend.world.snapshot()['windows'] if w.get('front')), None)
+                except Exception as e:
+                    logger.info(f"AI action: the windows couldn't be read for the check ({e})")
+                    return None
+                if front is None:
+                    return None
+                wanted = normalize_spoken(check['window']).split()
+                title = normalize_spoken(front.get('title') or '').split()
+                exe = str(front.get('exe') or '')
+                program = normalize_spoken(exe[:-4] if exe.lower().endswith('.exe') else exe).replace(' ', '')
+                return (all(any(word.startswith(w) for word in title) for w in wanted)
+                        or (bool(wanted) and ''.join(wanted) == program))
+            if check.get('text') and check.get('app'):
+                try:
+                    envelope = self.backend.desktop(['wait', '--text', check['text'], '--app', check['app'],
+                                                     '--timeout', '3000'])
+                except Exception as e:
+                    logger.info(f"AI action: the check couldn't ask the app ({e})")
+                    return None
+                if envelope.get('ok'):
+                    return True
+                return False if error_of(envelope).get('code') == 'TIMEOUT' else None
+        return True
+
+    # A saved AI command: the same checks, no writer. Its ratings are kept by
+    # its phrase (agent/known.py), so it is rated once too; the script you
+    # saved is the one rehearsed every time.
     def run_saved(self, script: str, phrase: str) -> str:
         self._cancel.clear()
         self._questions = 0
         self._start_watch()
         self.busy = True
         try:
-            outcome = self._run_script(script, phrase, '', phrase, review=False, saved=True)
+            stored = self.known.get(phrase)
+            outcome = self._run_script(script, phrase, '', phrase, review=False, saved=True, known=stored)
             if isinstance(outcome, tuple):      # no writer to hear a different answer
                 return self._cancelled()
+            if self._replayed is not None:
+                self._settled = outcome == RAN  # no end check: the run itself
+                if not self._keep(phrase, script, {}) and stored:
+                    self.known.forget(phrase)
             return outcome
         except Exception as e:
             logger.error(f"Saved AI command failed: {e}", exc_info=True)
@@ -237,21 +466,29 @@ class AgentRunner:
     # rehearses again with that name. Returns the recorder, an outcome when
     # it ends here, or (question, answer) for the writer when you answered
     # something else.
-    def _rehearse(self, script: str, previous: Optional[tuple]):
+    # `sentence`: what you said, so your own words written and sent are told
+    # from the AI's (policy.own_words). `quiet`: a stored script (agent/
+    # known.py) that doesn't fit any more returns None, saying and asking nothing.
+    def _rehearse(self, script: str, previous: Optional[tuple], sentence: str = '', quiet: bool = False):
         aliases = {}
         while True:
             recorder = actions.Recorder(self.backend, command_exists=self.has_fixed,
-                                        previous=previous[1] if previous else (), aliases=aliases)
+                                        previous=previous[1] if previous else (), aliases=aliases,
+                                        sentence=sentence)
             error = None
             try:
                 sandbox.rehearse(script, recorder)
             except sandbox.ScriptRejected as e:
                 logger.warning(f"AI action: script rejected ({e})")
+                if quiet:
+                    return None
                 self._say('failed', "I couldn't do that safely", detail=str(e))
                 return FAILED
             except actions.ActionError as e:
                 error = e
             stuck = error is not None or not recorder.ops
+            if quiet:
+                return None if stuck else recorder
             miss = next((m for m in recorder.missing if m['name'].lower() not in aliases), None) if stuck else None
             if miss and self._questions < MAX_QUESTIONS:
                 question = (f"There's no folder “{miss['name']}” in {actions._short(miss['where'])}. "
@@ -270,9 +507,16 @@ class AgentRunner:
 
     # `previous`: (run, places) of the action this one may follow on from;
     # `conversation`: the questions asked and your answers, for the history.
+    # `hold_final`: the closing bubble is kept (`_held`) for the router, which
+    # says it only when Explore doesn't take over. `known`: the stored entry
+    # (agent/known.py) whose ratings stand in for the reviewer when the
+    # operations' fingerprint is the same; `quiet`: a stored script that no
+    # longer fits returns None and says nothing.
     def _run_script(self, script: str, sentence: str, summary: str, name: str, review: bool, saved: bool = False,
-                    previous: Optional[tuple] = None, conversation: Optional[list] = None):
-        recorder = self._rehearse(script, previous)
+                    previous: Optional[tuple] = None, conversation: Optional[list] = None, hold_final: bool = False,
+                    known: Optional[dict] = None, quiet: bool = False):
+        self._replayed, self._held, self._rated, self._settled = None, None, None, False
+        recorder = self._rehearse(script, previous, sentence, quiet=quiet)
         if not isinstance(recorder, actions.Recorder):
             return recorder
         ops, said, notes = recorder.ops, recorder.said, recorder.notes
@@ -298,11 +542,32 @@ class AgentRunner:
         # It used last(): one action with the previous one, for Undo.
         follows = previous[0]['id'] if previous and any(t[0] == 'last' for t in recorder.trace) else None
         mismatch = ''
-        # System commands and steps in other apps: the reviewer rates each.
-        commands = [op for op in ops if op['op'] in ('system', 'ui')]
+        # A seen control with a harmless action and no danger word is rated
+        # read by the code (policy.harmless): no reviewer for it.
+        for op in ops:
+            if op['op'] == 'ui' and policy.harmless(op):
+                op['risk'] = 'read'
+        # System commands and the other steps in apps: the reviewer rates each.
+        # A write() of text that isn't your own words into a named window is
+        # rated like typing in an app (policy.reviewed_write).
+        commands = [op for op in ops if (op['op'] in ('system', 'ui') or policy.reviewed_write(op))
+                    and not policy.harmless(op)]
+        reviewed = [op for op in ops if not policy.harmless(op)]
+        fingerprint = policy.fingerprint(ops)
+        self._rated = {'fingerprint': fingerprint, 'ratings': [], 'ok': True}
+        stored = (known or {}).get('ratings')
+        if known and known.get('fingerprint') == fingerprint and isinstance(stored, list) \
+                and len(stored) == len(commands):
+            # Rated once: the same operations as when it worked, so the
+            # reviewer's ratings then stand. The policy still weighs them below.
+            for op, rating in zip(commands, stored):
+                op.update({k: v for k, v in (rating or {}).items() if k in RATING_KEYS and v})
+            if commands:
+                lines = actions.describe(ops)
+            logger.info("AI action: rated before; no reviewer")
         # A saved command skips the writer, not the reviewer's rating of its
-        # system commands and app steps: what they do is judged every time they run.
-        if (review and policy.changes_anything(ops)) or commands:
+        # system commands and app steps: what they do is judged until rated once.
+        elif (review and policy.changes_anything(reviewed)) or commands:
             self._say('checking', 'Checking…', lines=lines)
             with self.watch.stage('ai'):
                 answer = self.complete('commands', planner.reviewer_messages(
@@ -311,27 +576,45 @@ class AgentRunner:
                 matches, reason, ratings = planner.parse_review(answer.text)
                 if not matches:
                     mismatch = reason or 'the plan may not be what you asked'
-                # Each system command gets the reviewer's plain words and risk;
-                # one it skipped stays unrated, so the policy asks for the password.
-                for op, rating in zip(commands, ratings):
-                    op.update({k: v for k, v in rating.items() if k != 'why' and v}, risk_reason=rating['why'])
+                    self._rated['ok'] = False
+                # Each system command gets the reviewer's plain words and risk,
+                # only when there is exactly one rating per rated step: one
+                # rating too many or too few shifts every later one onto the
+                # wrong step. Then none is applied (unrated steps ask for the
+                # password) and the run is never kept.
+                if len(ratings) == len(commands):
+                    for op, rating in zip(commands, ratings):
+                        op.update({k: v for k, v in rating.items() if k != 'why' and v}, risk_reason=rating['why'])
+                else:
+                    logger.info(f"AI action: {len(ratings)} rating(s) for {len(commands)} step(s); none applied")
+                    self._rated['ok'] = False
                 if commands:
                     lines = actions.describe(ops)
                     logger.info("AI action: system command(s) rated " + ', '.join(op.get('risk') or 'unrated' for op in commands))
             else:
                 logger.info(f"AI action: reviewer unavailable ({answer.error}); the policy decides")
+                self._rated['ok'] = False
+        # What is kept when the run works: each rated op's rating, in order.
+        self._rated['ratings'] = [{k: op.get(k) or '' for k in RATING_KEYS} for op in commands]
         if self._cancel.is_set():
             return self._cancelled()
+        # Every time, a stored rating too: a "danger" asks for the password again.
         level, reasons = policy.level(ops, self.folders, mismatch)
         if level == policy.PASSWORD:
             logger.info(f"AI action needs approval: {'; '.join(reasons)}")
             # The exact commands are on the bubble (on hover) for you to read.
-            detail = '\n'.join(op['command'] if op['op'] == 'system' else actions.ui_line(op) for op in commands)
+            # Every text written in a window and every Enter is shown whole
+            # too: the password approves exactly what goes out.
+            shown = [op for op in ops if any(op is c for c in commands) or op['op'] == 'send'
+                     or (op['op'] == 'paste' and 'own_words' in op)]
+            detail = '\n'.join(op['command'] if op['op'] == 'system' else actions.ui_line(op) if op['op'] == 'ui'
+                               else actions.describe([op])[0] for op in shown)
             if not self._approved(lines, reasons, detail=detail):
                 return CANCELLED
         self._say('working', 'Working…', lines=lines)
         with self.watch.stage('act'):
             results = actions.replay(ops, self.backend, run_command=self.run_fixed)
+        self._replayed = (ops, results)
         done = sum(1 for r in results if r['status'] == 'done')
         skipped = [r['detail'] for r in results if r['status'] == 'skipped']
         failed = [r['detail'] for r in results if r['status'] == 'failed']
@@ -371,12 +654,23 @@ class AgentRunner:
         if offer is not None:
             # The offer takes the place of the done bubble, so it carries Undo too.
             phrase = name or sentence[:40]
-            self._say('offer_save', f"{text} · You've asked this {REPEATS_TO_OFFER} times. Save it as “{phrase}”?",
-                      run_id=run['id'], phrase=phrase, undo=undoable, show=show, lines=done_lines)
+            final = ('offer_save', f"{text} · You've asked this {REPEATS_TO_OFFER} times. Save it as “{phrase}”?",
+                     dict(run_id=run['id'], phrase=phrase, undo=undoable, show=show, lines=done_lines))
         else:
-            self._say('done' if done else 'failed', text, lines=done_lines or lines, run_id=run['id'],
-                      undo=undoable, show=show, reply=said[-1] if said else '')
+            final = ('done' if done else 'failed', text, dict(lines=done_lines or lines, run_id=run['id'],
+                                                              undo=undoable, show=show, reply=said[-1] if said else ''))
+        self._held = final
+        if not hold_final:
+            self._say_held()
         return RAN if done else FAILED
+
+    # Says the plan's closing bubble kept by _run_script, once; `unconfirmed`
+    # when its end check failed or couldn't be made.
+    def _say_held(self, unconfirmed: bool = False):
+        if self._held:
+            phase, text, extra = self._held
+            self._held = None
+            self._say(phase, f"{text} · {UNCONFIRMED_PLAN}" if unconfirmed else text, **extra)
 
     # ── Approval ──
 
@@ -412,8 +706,8 @@ class AgentRunner:
 
     # ── Looking at an app ──
 
-    # The names of the apps open now, for the writer (names only, no windows'
-    # titles: those can hold a document's or a chat's name).
+    # The names of the apps open now, for the writer's "apps_open" (names
+    # only; the windows' titles go with the window lines, for window()).
     def _open_apps(self) -> list:
         from . import desktop
         try:
@@ -422,11 +716,21 @@ class AgentRunner:
             logger.info(f"AI action: couldn't list the open apps ({e})")
             return []
 
+    # The open windows for the writer, one line each, most recent first
+    # (titles included: window() picks by them). [] when they can't be read.
+    def _window_lines(self) -> List[str]:
+        try:
+            return self.backend.world.lines()
+        except Exception as e:
+            logger.info(f"AI action: couldn't list the open windows ({e})")
+            return []
+
     # A request done step by step in an app (agent/app_steps.py), `spoken` as
     # said or as the writer named it; `opened`: a script just started it, so
-    # Koli waits for its window. The outcome, or app_steps.NOT_HERE when the
-    # AI says the request isn't about this app.
-    def _in_app(self, sentence: str, spoken: str, opened: bool = False) -> str:
+    # Koli waits for its window; `done`: what the plan already did there. The
+    # outcome, or app_steps.NOT_HERE when the AI says the request isn't about
+    # this app.
+    def _in_app(self, sentence: str, spoken: str, opened: bool = False, done: List[str] = ()) -> str:
         from . import desktop
         app = desktop.wait_for_app(self.backend.desktop, spoken, seconds=10.0 if opened else 0.0)
         if app is None:
@@ -435,7 +739,7 @@ class AgentRunner:
         loop = app_steps.AppSteps(self.complete, self.backend, self.memory, self._say, self._approved, self._cancel,
                                   pictures=self.backend.pictures_enabled, watch=self.watch)
         self.speed = 'explore'
-        ended = loop.run(sentence, app, recent=self._recent())
+        ended = loop.run(sentence, app, recent=self._recent(), done=list(done))
         outcome = ended['outcome']
         if outcome == app_steps.NOT_HERE:
             self.speed = 'plan'         # the writer takes it
@@ -498,6 +802,8 @@ class AgentRunner:
         for step in chain:
             by_hand += actions.undo(step.get('results') or [], self.backend)[1]
             self.journal.update(step['id'], undone=True)
+            # Undone means it wasn't what you wanted: not run again unasked.
+            self.known.forget(step.get('sentence') or '')
         text = f"Undone: {chain[-1].get('summary') or 'the last action'}"
         if len(chain) > 1:
             text += f" and the {len(chain) - 1} step{'s' if len(chain) > 2 else ''} after it"

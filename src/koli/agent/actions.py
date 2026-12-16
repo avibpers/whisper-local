@@ -18,6 +18,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, List, Optional
 
+from .world import World
+
 logger = logging.getLogger(__name__)
 
 MAX_RESULTS = 500
@@ -36,9 +38,17 @@ MAX_UNDO_TEXT = 2000      # a field's old text kept so Undo can put it back
 MAX_TEXT = 20000          # characters of selected or clipboard text one request works on
 MAX_AI_CALLS = 3          # ai() calls in one request (translate, then shorten...)
 MAX_SAID = 4000           # an answer say() shows: a translation is as long as its text
-# Windows where Ctrl+C stops the running program when nothing is selected.
+# Command lines: Ctrl+C stops the running program when nothing is selected,
+# and text typed there runs. Also every WSL distribution's own exe (ubuntu*, debian*).
 CONSOLES = {'cmd.exe', 'powershell.exe', 'pwsh.exe', 'windowsterminal.exe', 'conhost.exe', 'wsl.exe',
-            'mintty.exe', 'wezterm-gui.exe', 'alacritty.exe'}
+            'mintty.exe', 'wezterm-gui.exe', 'alacritty.exe', 'bash.exe', 'wt.exe', 'conemu.exe',
+            'conemu64.exe', 'putty.exe', 'tabby.exe', 'hyper.exe'}
+CONSOLE_PREFIXES = ('ubuntu', 'debian')
+
+
+def is_console(exe: str) -> bool:
+    exe = str(exe or '').lower()
+    return exe in CONSOLES or exe.startswith(CONSOLE_PREFIXES)
 
 KINDS = {
     'image': {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.heic', '.tif', '.tiff', '.svg', '.raw', '.cr2', '.nef'},
@@ -162,6 +172,20 @@ class Backend:
         self.pictures_enabled = pictures_enabled
         self.headed_enabled = headed_enabled
         self.meeting_finder = meeting_finder
+        self.world = World(self._list_windows, self._list_desktops, self._probe_focus)
+
+    # What the live picture reads from the platform (imported when read).
+    def _list_windows(self) -> List[dict]:
+        from ..platform import window_focus
+        return window_focus.windows()
+
+    def _list_desktops(self) -> tuple:
+        from ..platform import window_focus
+        return window_focus.desktops()
+
+    def _probe_focus(self) -> dict:
+        from ..platform import input_watch
+        return input_watch.probe_focused() or {}
 
     def known_folder(self, name: str) -> Optional[str]:
         from ..platform import files
@@ -215,6 +239,26 @@ class Backend:
             return bool(window_focus.show_window(hwnd))
         except Exception:
             logger.exception('Bringing window %s to the front failed', hwnd)
+            return False
+
+    # Moves to virtual desktop `number` (1-based): True once it is in view.
+    def switch_desktop(self, number: int) -> bool:
+        from ..platform import window_focus
+        try:
+            return bool(window_focus.switch_desktop(number))
+        except Exception:
+            logger.exception('Switching to desktop %s failed', number)
+            return False
+
+    # Presses Enter in the window in front (only Enter, whatever the send-key
+    # setting says): True once the key was sent.
+    def press_enter(self) -> bool:
+        from ..platform import keyboard
+        try:
+            keyboard.send_key('enter')
+            return True
+        except Exception:
+            logger.exception('Pressing Enter failed')
             return False
 
     # An app's window handles in the order you'd see them (this desktop's
@@ -338,9 +382,13 @@ class Recorder:
     # `previous`: where the last action put things, for last(). `aliases`:
     # folder names you confirmed ({'api': 'avi'}); `missing`: folders looked
     # for and not found, each with the closest real one (_note_missing).
+    # `sentence`: what you said, for telling your own words from the AI's.
     def __init__(self, backend: Backend, command_exists: Callable[[str], bool] = lambda p: False,
-                 previous: List[str] = (), aliases: Optional[dict] = None):
+                 previous: List[str] = (), aliases: Optional[dict] = None, sentence: str = ''):
         self.backend = backend
+        self.sentence = str(sentence or '')
+        self._target = None       # the window window() found: write() and send() go there
+        self._desktop = None      # the desktop in view once the plan's desktop() steps ran
         self.command_exists = command_exists
         self.previous = list(previous or [])
         self.aliases = {str(k).lower(): v for k, v in (aliases or {}).items()}
@@ -371,6 +419,7 @@ class Recorder:
             'window_focus', 'window_minimize', 'window_maximize', 'window_restore', 'window_move', 'window_resize',
             'notifications', 'dismiss_notification', 'notification_action', 'open_surface',
             'close_app', 'selection', 'clipboard', 'ai', 'paste', 'copy_text',
+            'window', 'desktop', 'write', 'send',
             'ask_meetings', 'search_meetings', 'drive_search', 'drive_upload', 'drive_download', 'drive_share',
             'dictation_history', 'dictation_stats', 'read_web', 'web_search',
         )
@@ -379,6 +428,8 @@ class Recorder:
     # The argument that carries the text being worked on, which differs every
     # run: kept out of the trace like say()'s, so "translate the selection"
     # asked three times is seen as the same plan and offered as a command.
+    # Not write()'s: its text is the script's own words, and three different
+    # messages to Soul must not become one saved command with the last one.
     RUNTIME_TEXT = {'ai': 1, 'paste': 0, 'copy_text': 0}
 
     # say() isn't traced: its text carries counts ("Moved 12 photos") that
@@ -650,7 +701,7 @@ class Recorder:
 
     def selection(self) -> str:
         info = self._your_window('use the selected text')
-        if (info.get('exe') or '').lower() in CONSOLES:
+        if is_console(info.get('exe')):
             raise ActionError("Koli doesn't press Ctrl+C in a terminal (it stops what runs there): "
                               "copy the text yourself and ask about the clipboard")
         text = self.backend.read_selection()
@@ -699,6 +750,95 @@ class Recorder:
         if not text.strip():
             raise ActionError('Nothing to copy')
         self.ops.append({'op': 'copy_text', 'text': text[:MAX_TEXT]})
+
+    # ── A window by name, a desktop, your words, Enter ──
+    # "Go to Soul and tell it continue with the plan": window() finds the
+    # window in the live picture (never a guess between two alike), write()
+    # pastes there, send() presses Enter there. In replay each checks again
+    # that the window is in front before any key goes out.
+
+    def window(self, name) -> None:
+        name = str(name or '').strip()
+        found, reason = self.backend.world.pick(name)
+        if found is None:
+            raise ActionError(reason[:1].upper() + reason[1:])
+        self._target = {'name': name, 'hwnd': found['hwnd'], 'title': found['title'], 'exe': found['exe'],
+                        'score': found['score'], 'window_class': found.get('class') or ''}
+        self.ops.append({'op': 'window', **self._target})
+
+    # `which`: a desktop's number (1 is the first), 'next' or 'previous';
+    # never past the first or the last one.
+    def desktop(self, which) -> None:
+        picture = self.backend.world.snapshot()
+        current = self._desktop or picture['desktop']
+        count = picture['desktops']
+        if isinstance(which, bool):
+            raise ActionError('desktop() takes a number, "next" or "previous"')
+        if isinstance(which, int) or str(which).strip().isdecimal():
+            number = int(str(which).strip())
+        elif str(which).strip().lower() in ('next', 'previous'):
+            number = current + (1 if str(which).strip().lower() == 'next' else -1)
+        else:
+            raise ActionError('desktop() takes a number, "next" or "previous"')
+        if not 1 <= number <= count:
+            raise ActionError(f"There's no desktop {number}: you have {count}")
+        self._desktop = number
+        self.ops.append({'op': 'desktop', 'number': number})
+
+    # The window write() and send() work in: window()'s, else the one you
+    # are in, as (handle, exe).
+    def _write_target(self, doing: str) -> tuple:
+        if self._target:
+            return self._target['hwnd'], self._target['exe']
+        info = self._your_window(doing)
+        return info.get('hwnd') or info.get('pid'), info.get('exe') or ''
+
+    # Writes `text` in the target window as paste() does, noting whether it
+    # is words you said yourself. Only into a window you named: the owner
+    # approved your own words into a NAMED window running freely.
+    def write(self, text) -> None:
+        text = str(text or '')
+        if not text.strip():
+            raise ActionError('Nothing to write')
+        from .policy import own_words
+        window, exe = self._write_target('write there')
+        own = bool(self._target) and own_words(text, self.sentence, self._target['name'])
+        op = {'op': 'paste', 'text': text[:MAX_TEXT], 'app': exe, 'window': window, 'own_words': own,
+              'named_window': bool(self._target)}
+        self.ops.append(self._with_class(op))
+
+    # The target window's class (a console's is known even under another exe).
+    def _with_class(self, op: dict) -> dict:
+        if self._target and self._target.get('window_class'):
+            op['window_class'] = self._target['window_class']
+        return op
+
+    # Presses Enter in the target window. Free only when what it sends is
+    # your words alone: the one text written there since the last Enter, by
+    # write(), into a window found by its name (not by part of its title).
+    def send(self) -> None:
+        from .policy import WEAK_WINDOW
+        from .world import SCORE_MAIN_OR_APP
+        window, exe = self._write_target('press Enter there')
+        since = []
+        for op in reversed(self.ops):
+            if op['op'] == 'send':
+                break
+            # Anything that may have put text in a box: a paste, any step in
+            # an app, one of your voice commands.
+            if op['op'] in ('paste', 'ui', 'run_command'):
+                since.append(op)
+        last = self.ops[-1] if self.ops else {}
+        # One free Enter per request: a second one asks.
+        own = (len(since) == 1 and since[0] is last and last.get('window') == window
+               and bool(last.get('own_words'))
+               and not any(op['op'] == 'send' and op.get('own_words') for op in self.ops))
+        op = {'op': 'send', 'window': window, 'app': exe, 'own_words': own}
+        if last.get('op') == 'paste' and last.get('window') == window:
+            op['text'] = last['text']     # what this Enter sends, shown on the bubble whole
+        if own and self._target and self._target['score'] < SCORE_MAIN_OR_APP:
+            op.update(own_words=False, ask_reason=WEAK_WINDOW)
+        self.ops.append(self._with_class(op))
 
     # ── Other apps (agent/desktop.py) ──
     # Looking runs for real and only reads: which apps are open, which
@@ -765,8 +905,13 @@ class Recorder:
         self.ops = [op for op in self.ops
                     if not (op['op'] == 'open_app' and self._running_as(op['name']) in used)]
 
+    # Whether an earlier step may make a control appear that isn't there now:
+    # an app started, a step in this app, a window brought up, something
+    # opened, another desktop. Such a control is accepted unseen and judged by
+    # its real name when the steps run (desktop.perform).
     def _changed_app_before(self, app: str) -> bool:
-        return any(op['op'] == 'open_app' or (op['op'] == 'ui' and op['app'] == app) for op in self.ops)
+        return any(op['op'] in ('open_app', 'window', 'open', 'desktop') or (op['op'] == 'ui' and op['app'] == app)
+                   for op in self.ops)
 
     def apps_open(self) -> List[str]:
         return list(self._apps_running())
@@ -1190,13 +1335,16 @@ def describe(ops: List[dict], limit: int = 4, past: bool = False) -> List[str]:
             key = (kind, op.get('target') or op.get('url'), '')
         elif kind == 'system':
             key = (kind, op['command'], '')
-        elif kind in ('ui', 'paste', 'copy_text', 'drive'):
+        elif kind in ('ui', 'paste', 'copy_text', 'drive', 'window', 'desktop', 'send'):
             key = (kind, str(len(groups)), '')      # every step its own line, in order
         else:
             key = (kind, op.get('name') or op.get('phrase') or '', '')
         groups.setdefault(key, []).append(op)
     lines = []
+    kept = set()        # lines never folded into "and N more": the text you approve and its Enter
     for (kind, a, b), group in groups.items():
+        if kind == 'send' or (kind == 'paste' and 'own_words' in group[0]):
+            kept.add(len(lines))
         n = sum(op.get('weight', 1) for op in group)
         things = f"{n} item{'s' if n != 1 else ''}" if kind in ('copy', 'move', 'delete') else ''
         if kind in ('copy', 'move'):
@@ -1220,9 +1368,20 @@ def describe(ops: List[dict], limit: int = 4, past: bool = False) -> List[str]:
             lines.append(f"Open {a}")
         elif kind == 'run_command':
             lines.append(f"Run your command “{a}”")
+        elif kind == 'paste' and 'own_words' in group[0]:
+            op = group[0]       # by write(): the words are shown, as you'd say them
+            lines.append(f"Write “{_whole(op['text'])}” in {_app_name(op.get('app'))}")
         elif kind == 'paste':
             op = group[0]
             lines.append(f"Paste {_chars(op['text'])} in {op.get('app') or 'the app you are in'}")
+        elif kind == 'window':
+            lines.append(f"Bring up “{group[0]['title']}”")
+        elif kind == 'desktop':
+            lines.append(f"Go to desktop {group[0]['number']}")
+        elif kind == 'send':
+            op = group[0]
+            sends = f" to send “{_whole(op['text'])}”" if op.get('text') else ''
+            lines.append(f"Press Enter in {_app_name(op.get('app'))}{sends}")
         elif kind == 'copy_text':
             lines.append(f"Copy {_chars(group[0]['text'])} to the clipboard")
         elif kind == 'drive':
@@ -1238,7 +1397,10 @@ def describe(ops: List[dict], limit: int = 4, past: bool = False) -> List[str]:
     if past:
         lines = [_past(line) for line in lines]
     if len(lines) > limit:
-        lines = lines[:limit] + [f"and {len(lines) - limit} more"]
+        # The first `limit` lines, and every write and Enter after them.
+        shown = [line for i, line in enumerate(lines) if i < limit or i in kept]
+        folded = len(lines) - len(shown)
+        lines = shown + ([f"and {folded} more"] if folded else [])
     return lines
 
 
@@ -1250,7 +1412,25 @@ PAST = {'Move ': 'Moved ', 'Copy ': 'Copied ', 'Rename ': 'Renamed ', 'Delete ':
         'Restore ': 'Restored ', 'Resize ': 'Resized ', 'Press ': 'Pressed ', 'Scroll ': 'Scrolled ',
         'Expand ': 'Expanded ', 'Collapse ': 'Collapsed ', 'Dismiss ': 'Dismissed ', 'Hover ': 'Hovered ',
         'Right-click ': 'Right-clicked ', 'Double-click ': 'Double-clicked ', 'Triple-click ': 'Triple-clicked ',
-        'Type ': 'Typed ', 'Drag ': 'Dragged ', 'Draw ': 'Drew ', 'Wait ': 'Waited ', 'Read ': 'Read '}
+        'Type ': 'Typed ', 'Drag ': 'Dragged ', 'Draw ': 'Drew ', 'Wait ': 'Waited ', 'Read ': 'Read ',
+        'Bring up ': 'Brought up ', 'Go to ': 'Went to '}
+
+
+# Text you approve is shown whole up to SHOWN_TEXT characters, and what is
+# left out is counted: never a silent cut.
+SHOWN_TEXT = 500
+
+
+def _whole(text: str) -> str:
+    text = text or ''
+    if len(text) <= SHOWN_TEXT:
+        return text
+    return f"{text[:SHOWN_TEXT]}… (+{len(text) - SHOWN_TEXT} more characters)"
+
+
+# "soul.exe" as the bubble names it: "soul" ("the app you are in" when unknown).
+def _app_name(exe: Optional[str]) -> str:
+    return Path(exe).stem if exe else 'the app you are in'
 
 
 # Where a step at a point lands: "“Send” (at 812, 440)", or "a spot (at …)".
@@ -1397,11 +1577,36 @@ def replay(ops: List[dict], backend: Backend, run_command: Callable[[str], bool]
     # one didn't happen, the rest aren't pressed in a screen that isn't the
     # one they were planned for.
     ui_stopped = False
+    # A window, a desktop, a write or an Enter that didn't happen stops every
+    # step after it: they were planned for a screen that isn't there.
+    stopped = False
     for op in ops:
         kind = op['op']
         entry = {'op': kind, 'status': 'done', 'detail': '', 'undo': None}
+        if stopped:
+            entry.update(status='skipped', detail="the step before it didn't happen")
+            results.append(entry)
+            continue
         try:
-            if kind == 'ui':
+            if kind == 'window':
+                if not backend.bring_front(op['hwnd']):
+                    raise ActionError(f"Windows didn't let Koli bring “{op['title']}” to the front")
+            elif kind == 'desktop':
+                if not backend.switch_desktop(op['number']):
+                    raise ActionError(f"Windows didn't move to desktop {op['number']}")
+            elif kind == 'send':
+                # Enter only after every step before it happened, into the
+                # window planned, never in a password field.
+                why = _not_here(op, backend)
+                if not op.get('window'):
+                    why = "Koli couldn't tell which window to press Enter in"
+                if any(r['status'] != 'done' for r in results):
+                    why = "the step before it didn't happen"
+                if why:
+                    entry.update(status='skipped', detail=why)
+                elif not backend.press_enter():
+                    raise ActionError("Enter didn't go through")
+            elif kind == 'ui':
                 if ui_stopped:
                     entry.update(status='skipped', detail="an earlier step in an app didn't happen")
                 else:
@@ -1450,18 +1655,12 @@ def replay(ops: List[dict], backend: Backend, run_command: Callable[[str], bool]
                 if not run_command(op['phrase']):
                     raise ActionError('the command did not run')
             elif kind == 'paste':
-                # Only into the window the text came from (or you were in),
-                # never into a password field.
-                now = backend.foreground()
-                if op.get('window') and (now.get('hwnd') or now.get('pid')) != op['window']:
-                    entry.update(status='skipped', detail='you moved to another window')
-                    results.append(entry)
-                    continue
-                if backend.focused_is_password():
-                    entry.update(status='skipped', detail="the cursor is in a password field")
-                    results.append(entry)
-                    continue
-                if not backend.paste(op['text']):
+                # Only into the window the text came from (or you were in, or
+                # window() brought up), never into a password field.
+                why = _not_here(op, backend)
+                if why:
+                    entry.update(status='skipped', detail=why)
+                elif not backend.paste(op['text']):
                     raise ActionError("the paste didn't go through")
             elif kind == 'copy_text':
                 # No Undo: it would keep your old clipboard (a password,
@@ -1530,8 +1729,29 @@ def replay(ops: List[dict], backend: Backend, run_command: Callable[[str], bool]
                 entry['undo'] = {'op': 'restore', 'path': op['source']}
         except Exception as e:
             entry.update(status='failed', detail=str(e) or e.__class__.__name__)
+        if kind in STOPS_THE_REST and entry['status'] != 'done':
+            stopped = True
         results.append(entry)
     return results
+
+
+# The steps whose failure stops everything after them (see replay).
+STOPS_THE_REST = ('window', 'desktop', 'paste', 'send')
+
+
+# Why text or a key must not go out now ('' when it may): the window planned
+# isn't in front (its handle, or the app's process when no handle was known),
+# or the cursor is in a password field.
+def _not_here(op: dict, backend: Backend) -> str:
+    now = backend.foreground()
+    if op.get('window') and (now.get('hwnd') or now.get('pid')) != op['window']:
+        return 'you moved to another window'
+    # A handle Windows gave to another window since: the program tells.
+    if op.get('app') and now.get('exe') and str(now['exe']).lower() != str(op['app']).lower():
+        return 'you moved to another window'
+    if backend.focused_is_password():
+        return 'the cursor is in a password field'
+    return ''
 
 
 # What puts a step in another app back: a switch is switched again, a field

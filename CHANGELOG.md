@@ -5,6 +5,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
 ## [Unreleased]
 
 ### Added
+- **AI actions you repeat start at once.** A request that worked is kept with its
+  ratings: said again, it runs with no AI call, as long as it would do the same
+  steps (a step rated dangerous still asks for your password every time). Plans
+  made only of harmless steps (bringing up a window, a desktop, an address, your
+  own words and Enter, a control with no danger word) skip the second AI check.
+  Undo, or a run that fails, forgets the request.
 - **AI actions open a web address.** "Open Chrome and open Sketch" no longer types into the
   address bar for eight rounds: the step loop has an open-address step, used only for a
   site your request names, and steps that need no control number (a key press, a wait,
