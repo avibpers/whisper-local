@@ -41,7 +41,10 @@ SM_CXPADDEDBORDER = 92
 
 if IS_WINDOWS:
     import ctypes.wintypes as wt
-    user32 = ctypes.windll.user32
+    # A private copy of user32: argtypes set here must not change the shared
+    # ctypes.windll.user32 that pywebview calls with None for unused sizes
+    # (dragging the agent chat window raised ArgumentError on every move).
+    user32 = ctypes.WinDLL('user32', use_last_error=True)
     user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
     user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
     user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t

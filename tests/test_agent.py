@@ -894,7 +894,9 @@ class PolicyTests(AgentTestCase):
                     'https://www.google.com/SECRETTOKEN/search?q=weather', 'https://www.google.com/weatherSECRETTOKEN',
                     'https://www.google.com/search?q=weatherABC+telDEF', 'https://www.google.com/weatherabc/telxyz',
                     'https://www.google.com/search?q=weather&q=tel', 'https://www.google.com/search?q=',
-                    'https://www.google.com/search/search/results?q=weather', 'https://www.google.com/search?q=weather!!!'):
+                    'https://www.google.com/search/search/results?q=weather', 'https://www.google.com/search?q=weather!!!',
+                    'https://www.google.com/search?q=Weather+TEL', 'https://www.google.com/search?q=aviv+tel+weather',
+                    'https://www.google.com/weather/weather'):
             self.assertFalse(policy.harmless({'op': 'open', 'url': url}, said), url)
         self.assertTrue(policy.harmless({'op': 'open', 'url': 'https://www.google.com/search?q=weather+tel+aviv'}, said))
 

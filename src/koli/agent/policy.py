@@ -680,14 +680,22 @@ def _named_address(url: str, sentence: str) -> bool:
     exempt = [piece.lower() for piece in pieces if piece.lower() in SEARCH_ADDRESS_WORDS]
     if len(exempt) != len(set(exempt)) or len(exempt) > 1:
         return False
+    # Letter case is a channel too: past the site, the address is lower case.
+    if any(text != text.lower() for text in [parts.path, *[k for k, _ in pairs], *[v for _, v in pairs]]):
+        return False
     query_words = [word for key, value in pairs
-                   for word in normalize_spoken(f"{'' if key.lower() in SEARCH_ADDRESS_WORDS else key} {value}").split()]
+                   for word in normalize_spoken(f"{'' if key in SEARCH_ADDRESS_WORDS else key} {value}").split()]
     path_words = [word for piece in re.split(r'[/._~-]+', parts.path)
-                  if piece and piece.lower() not in SEARCH_ADDRESS_WORDS
+                  if piece and piece not in SEARCH_ADDRESS_WORDS
                   for word in normalize_spoken(piece).split()]
-    said = set(normalize_spoken(sentence).split())
-    # Query words must be said exactly.
-    if not all(word in said for word in query_words):
+    spoken = normalize_spoken(sentence).split()
+    said = set(spoken)
+    # Query words are one run of the sentence, in its order: nothing reordered
+    # or repeated can spell anything out.
+    if query_words and not any(spoken[start:start + len(query_words)] == query_words
+                               for start in range(len(spoken))):
+        return False
+    if len(path_words) != len(set(path_words)):
         return False
     # One path word may grow by at most three letters from a said word of three
     # letters or more ("sketch" → sketch.io/sketchpad): too little to carry a
