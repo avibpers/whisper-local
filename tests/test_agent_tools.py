@@ -115,7 +115,7 @@ class TestWebSearch(unittest.TestCase):
             return {'candidates': [{'content': {'parts': [{'text': '{"understood": true, "answer": "08-1234567"}'}]}}]}
 
         with patch.object(gemini_wire.http, 'post_json', side_effect=fake_post):
-            text, _, _ = gemini_wire.complete('key', 'gemini-2.5-flash', [{'role': 'user', 'content': 'hi'}],
+            text, *_ = gemini_wire.complete('key', 'gemini-2.5-flash', [{'role': 'user', 'content': 'hi'}],
                                               json_mode=True, web=True)
         self.assertIn('08-1234567', text)
         self.assertEqual(captured['body'].get('tools'), [{'google_search': {}}])

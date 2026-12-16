@@ -311,6 +311,45 @@ class WebSearchTests(unittest.TestCase):
         self.assertEqual(sent[0]['tools'], [{'type': 'web_search'}])
         self.assertNotIn('tools', sent[1])
 
+    # Allowed to search, the transports say whether the model did.
+    def test_the_transports_say_whether_the_model_searched(self):
+        from koli.llm.transports import codex, gemini
+
+        class Stream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+        text = ('', json.dumps({'type': 'response.output_text.delta', 'delta': 'hi'}))
+        item = ('', json.dumps({'type': 'response.output_item.added', 'item': {'type': 'web_search_call'}}))
+        ask = lambda events, **more: codex.complete('https://x', {}, 'm', [{'role': 'user', 'content': 'q'}], **more)
+        for events, web, expected in (([item, text], True, True), ([text], True, False), ([item, text], False, None)):
+            with mock.patch.object(codex.http, 'post_stream', lambda *a: Stream()), \
+                    mock.patch.object(codex, 'iter_events', lambda resp, events=events: iter(events)):
+                answer = ask(events, web=web)
+            self.assertEqual(answer[3] if len(answer) > 3 else None, expected)
+        grounded = {'candidates': [{'content': {'parts': [{'text': 'x'}]}, 'groundingMetadata': {'webSearchQueries': ['q']}}]}
+        plain = {'candidates': [{'content': {'parts': [{'text': 'x'}]}}]}
+        for data, expected in ((grounded, True), (plain, False)):
+            with mock.patch.object(gemini.http, 'post_json', lambda *a, data=data: data):
+                self.assertIs(gemini.complete('k', 'm', [{'role': 'user', 'content': 'q'}], web=True)[3], expected)
+
+    # The result carries it: what the provider said, else "searched" when it was allowed to.
+    def test_the_result_says_whether_the_model_searched(self):
+        class Says:
+            searches_web = True
+
+            def __init__(self, answer):
+                self.answer = answer
+
+            def complete(self, model, messages, json_mode, on_text, timeout, **more):
+                return self.answer
+        self.assertIs(self.ask(Says(('ok', 1, 1, False)), web=True).searched, False)
+        self.assertIs(self.ask(Says(('ok', 1, 1, True)), web=True).searched, True)
+        self.assertIs(self.ask(Says(('ok', 1, 1)), web=True).searched, True, "can't tell: searched")
+        self.assertIs(self.ask(Says(('ok', 1, 1))).searched, False)
+
     def ask(self, provider, **more):
         from koli import llm
         with TempAppData(), mock.patch.object(llm.providers, 'get', lambda provider_id: provider), \

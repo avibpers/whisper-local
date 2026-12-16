@@ -820,6 +820,7 @@ class PolicyTests(AgentTestCase):
         table = [
             ({'op': 'open', 'url': 'https://sketch.io'}, True),
             ({'op': 'open', 'target': 'C:/x.txt'}, False),
+            ({'op': 'open', 'url': 'http://sketch.io'}, False),
             ({'op': 'open_app', 'name': 'Notepad', 'launch': 'Notepad'}, True),
             ({'op': 'window', 'name': 'Soul', 'hwnd': 1, 'title': 'Soul', 'exe': 'soul.exe', 'score': 3}, True),
             ({'op': 'window', 'name': 'Shell', 'hwnd': 2, 'title': 'Shell', 'exe': 'cmd.exe', 'score': 3}, False),
@@ -860,6 +861,13 @@ class PolicyTests(AgentTestCase):
                             policy.fingerprint([{'op': 'system', 'command': 'b'}]))
         move = lambda name: {'op': 'move', 'source': name, 'target_dir': 'x', 'name': name}
         self.assertEqual(policy.fingerprint([move('a.jpg')]), policy.fingerprint([move('b.jpg')]))
+        # Text the reviewer judged is in it: a write not your own, typing in a control.
+        reviewed = dict(write, own_words=False)
+        self.assertNotEqual(policy.fingerprint([window, reviewed]),
+                            policy.fingerprint([window, dict(reviewed, text='other words')]))
+        typed = {'op': 'ui', 'action': 'set_text', 'app': 'Notepad', 'name': 'Text editor', 'role': 'textfield',
+                 'text': 'a'}
+        self.assertNotEqual(policy.fingerprint([typed]), policy.fingerprint([dict(typed, text='b')]))
 
 
 # ── The real run and undo ────────────────────────────────────────────────────
@@ -2153,9 +2161,73 @@ class RouterTests(AgentTestCase):
     # action: the bare sentence must not bring it back.
     def test_run_inside_a_conversation_is_not_kept(self):
         self.planned("say('hi')").handle('hello')
+        self.planned("system('Get-Date')", review=self.READ).handle('do that again')
+        self.assertIn('conversation_so_far', self.writer_sent[-1]['content'])
+        self.assertIsNone(self.known().get('do that again'))
+
+    # A request that stands alone is kept even with turns before it.
+    def test_a_standalone_request_after_others_is_kept(self):
+        self.planned("say('hi')").handle('hello')
         self.planned("system('Get-Date')", review=self.READ).handle('what day is it')
         self.assertIn('conversation_so_far', self.writer_sent[-1]['content'])
-        self.assertIsNone(self.known().get('what day is it'))
+        self.assertIsNotNone(self.known().get('what day is it'))
+
+    def test_back_references(self):
+        from koli.agent.runner import refers_back
+        for sentence in ('do that again', 'send the same', 'open the last one', 'תעשה את זה', 'ושוב', 'שזה',
+                         'פתח את הקודם'):
+            self.assertTrue(refers_back(sentence), sentence)
+        for sentence in ('go to Soul and tell it continue', 'what day is it', 'פתח את סול'):
+            self.assertFalse(refers_back(sentence), sentence)
+
+    # The writer's model really searched (the provider says so): not kept;
+    # a route that can search but didn't: kept.
+    def test_kept_only_when_the_writer_did_not_search(self):
+        for searched, kept in ((True, False), (False, True)):
+            runner = self.planned("system('Get-Date')", review=self.READ)
+            runner.known.forget('what day is it')
+            writer = runner.complete
+
+            def complete(feature, messages, json=False, web=False, writer=writer):
+                result = writer(feature, messages, json=json)
+                result.searched = searched and web
+                return result
+            runner.complete = complete
+            runner.web_search = lambda: True
+            runner.handle('what day is it')
+            self.assertEqual(self.known().get('what day is it') is not None, kept, searched)
+
+    # A rating for a step that wasn't asked for shifts the rest: none is applied.
+    # Here the reviewer also rated "Play" (checked), so the switch would get
+    # "read" instead of its "danger".
+    def test_ratings_out_of_step_are_not_applied(self):
+        self.open_windows()
+        self.apps.controls['Soul'] = [('button', 'Play', None), ('checkbox', 'Archive all', None)]
+        shifted = {'matches': True, 'commands': [{'explain': 'Play', 'risk': 'read'},
+                                                 {'explain': 'Archive all', 'risk': 'danger', 'why': 'archives'}]}
+        script = 'window("Soul")\nui_click(ui("soul", "Play"))\nui_toggle(ui("soul", "Archive all"))'
+        pressed = lambda: [d for d in self.apps.done if 'Archive all' in d]
+        self.planned(script, review=shifted, approval=FakeApproval(answers=[])).handle('go to Soul and archive all')
+        self.assertEqual(self.models, ['writer', 'reviewer'])
+        self.assertIn('approve', self.phases(), 'the switch unrated: the password')
+        self.assertEqual(pressed(), [])
+        self.planned(script, review=shifted, approval=FakeApproval(answers=[(True, '')])).handle(
+            'go to Soul and archive all')
+        self.assertEqual(len(pressed()), 1)
+        self.assertIsNone(self.known().get('go to Soul and archive all'), 'never kept')
+
+    # A text the reviewer judged changed (a page read again): reviewed again.
+    def test_a_different_reviewed_text_is_reviewed_again(self):
+        self.open_windows()
+        self.backend.window = {'exe': 'soul.exe', 'pid': 9, 'hwnd': 501}
+        rated = {'matches': True, 'commands': [{'explain': 'Write the headline', 'risk': 'read'}]}
+        script = 'window("Soul")\nwrite(read_web("https://example.com")[:20])'
+        self.backend.read_web = lambda url: 'Headline one'
+        self.planned(script, review=rated).handle('put the headline in Soul')
+        self.assertIsNotNone(self.known().get('put the headline in Soul'))
+        self.backend.read_web = lambda url: 'Headline two'
+        self.planned(script, review=rated).handle('put the headline in Soul')
+        self.assertEqual(self.models, ['reviewer'])
 
     # A question asked on the way: not kept either.
     def test_run_after_a_question_is_not_kept(self):

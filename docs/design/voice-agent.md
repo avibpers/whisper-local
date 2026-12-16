@@ -88,13 +88,19 @@ reviewer is shown the harmless steps as "checked" and rates the others.
 
 **Rated once.** A request is stored after a run where every step was done and
 confirmed, the check held, the reviewer agreed (or wasn't needed), no
-question was asked, and the writer had no web search, no earlier
-conversation and no action to follow on from: a script written from those
-holds what was true then. With it go the plan's fingerprint (`policy.
-fingerprint`: each operation's kind and what it acts on: a command, a
-control, a window's program and title, whether written words were yours;
-never the text written or the files touched) and the reviewer's rating of
-each rated step. The same request again whose operations have the same
+question was asked, the writer's model didn't search the web (the provider
+says so: Codex's `web_search_call`, Gemini's grounding; one that can't tell
+counts as having searched), the sentence doesn't point back at earlier turns
+the writer saw ("do that again", "the same", "שוב", `runner.BACK_REFERENCES`;
+"it" doesn't count, for "tell it …"), and there was no action to follow on
+from: a script written from those holds what was true then. With it go the
+plan's fingerprint (`policy.fingerprint`: each operation's kind and what it
+acts on: a command, a control, a window's program and title, whether written
+words were yours, and a hash of a text the reviewer judged (a write not your
+own words, typing in a control); never your own words or the files touched)
+and the reviewer's rating of each rated step. Ratings are applied only when
+the reviewer gives exactly one per rated step; otherwise none is applied
+(the password decides) and the run isn't kept. The same request again whose operations have the same
 fingerprint gets those ratings and no reviewer; a different fingerprint is
 reviewed again and replaces the entry. The danger level and the password run
 on the operations every time: a step rated "danger" asks every time. A run

@@ -483,7 +483,7 @@ HARMLESS_UI = {'click', 'focus', 'hover', 'scroll', 'scroll_to', 'expand', 'coll
 def harmless(op: dict) -> bool:
     kind = op.get('op')
     if kind == 'open':
-        return bool(op.get('url'))
+        return str(op.get('url') or '').lower().startswith('https://')
     if kind in ('open_app', 'desktop'):
         return True
     if kind == 'window':
@@ -501,7 +501,12 @@ def harmless(op: dict) -> bool:
 # be rated the same. The text a step writes is left out, and so are the
 # files a file step touches (its kind is enough), so "move today's photos"
 # keeps its rating from day to day; a window's program and title, a
-# command, a control and whether written words were yours are in.
+# command, a control and whether written words were yours are in. A text
+# the reviewer judged (a write not your own words, typing in a control) is
+# in it as a hash: a different text is rated again.
+TYPED_UI = ('type', 'set_text')
+
+
 def fingerprint(ops: List[dict]) -> str:
     import hashlib
     import json
@@ -517,6 +522,13 @@ def fingerprint(ops: List[dict]) -> str:
         'run_command': ('phrase',),
         'drive': ('action',),
     }
-    parts = [[op.get('op')] + [op.get(key) for key in acts_on.get(op.get('op'), ())] for op in ops]
+    digest = lambda text: hashlib.sha1(str(text or '').encode('utf-8')).hexdigest()
+    parts = []
+    for op in ops:
+        part = [op.get('op')] + [op.get(key) for key in acts_on.get(op.get('op'), ())]
+        if (op.get('op') == 'paste' and op.get('own_words') is not True) \
+                or (op.get('op') == 'ui' and op.get('action') in TYPED_UI):
+            part.append(digest(op.get('text')))
+        parts.append(part)
     text = json.dumps(parts, ensure_ascii=False, default=str)
     return hashlib.sha1(text.encode('utf-8')).hexdigest()

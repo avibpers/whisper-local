@@ -50,6 +50,28 @@ ANSWERED = 'answered'
 CONVERSATION_S = 1800.0
 CONVERSATION_ANSWER_CHARS = 1500
 
+# Words that point back at the conversation ("do that again", "send the
+# same"): a script written for such a sentence held what was meant then, so
+# it isn't kept when the writer saw earlier turns. "it" is left out on
+# purpose: "tell it continue" names the window, not an earlier turn. A Hebrew
+# word may carry ו, ש or ה in front ("ושוב", "שזה").
+BACK_REFERENCES = frozenset({'that', 'this', 'again', 'same', 'those', 'these', 'last', 'previous', 'him', 'her',
+                             'them', 'זה', 'זאת', 'שוב', 'אותו', 'אותה', 'אותם', 'האחרון', 'הקודם'})
+HEBREW_PREFIXES = 'ושה'
+
+
+# Whether the sentence points back at something said or done before.
+def refers_back(sentence: str) -> bool:
+    from ..utils import normalize_spoken
+    for word in normalize_spoken(sentence or '').split():
+        for cut in range(3):
+            if word[cut:] in BACK_REFERENCES:
+                return True
+            if cut < len(word) and word[cut] not in HEBREW_PREFIXES:
+                break
+    return False
+
+
 # Added to the plan's bubble when its end check failed and nothing more is tried.
 UNCONFIRMED_PLAN = "I couldn't confirm it worked"
 
@@ -168,6 +190,7 @@ class AgentRunner:
         open_apps = self._open_apps() if other_apps == 'available' else []
         windows = self._window_lines()
         recent = self._recent()
+        searched = False        # the writer's model really searched the web, in any round
         while True:
             started = time.monotonic()
             can_web = bool(self.web_search())
@@ -181,6 +204,9 @@ class AgentRunner:
             if not result.ok:
                 self._say('failed', result.error or 'The AI model gave no answer')
                 return FAILED
+            # A model that can't tell whether it searched counts as having searched.
+            did_search = getattr(result, 'searched', None)
+            searched = searched or (can_web if did_search is None else bool(did_search))
             plan = planner.parse_plan(result.text)
             logger.info(f"AI action: plan written in {time.monotonic() - started:.1f}s")
             if plan and plan['question'] and not plan['understood']:
@@ -223,9 +249,10 @@ class AgentRunner:
                 continue
             outcome = self._after_plan(sentence, plan, handed, outcome, other_apps)
             # Kept only when the script stands on the sentence alone: not
-            # written from a web search, the conversation, the action before
-            # it or your answers; those held what was true then.
-            if not (handed or recent or previous or conversation or can_web):
+            # written from a web search, from earlier turns the sentence points
+            # back at, on the action before it or from your answers; those
+            # held what was true then.
+            if not (handed or (recent and refers_back(sentence)) or previous or conversation or searched):
                 self._keep(sentence, plan['script'], plan.get('check') or {})
             return outcome
 
@@ -550,10 +577,17 @@ class AgentRunner:
                 if not matches:
                     mismatch = reason or 'the plan may not be what you asked'
                     self._rated['ok'] = False
-                # Each system command gets the reviewer's plain words and risk;
-                # one it skipped stays unrated, so the policy asks for the password.
-                for op, rating in zip(commands, ratings):
-                    op.update({k: v for k, v in rating.items() if k != 'why' and v}, risk_reason=rating['why'])
+                # Each system command gets the reviewer's plain words and risk,
+                # only when there is exactly one rating per rated step: one
+                # rating too many or too few shifts every later one onto the
+                # wrong step. Then none is applied (unrated steps ask for the
+                # password) and the run is never kept.
+                if len(ratings) == len(commands):
+                    for op, rating in zip(commands, ratings):
+                        op.update({k: v for k, v in rating.items() if k != 'why' and v}, risk_reason=rating['why'])
+                else:
+                    logger.info(f"AI action: {len(ratings)} rating(s) for {len(commands)} step(s); none applied")
+                    self._rated['ok'] = False
                 if commands:
                     lines = actions.describe(ops)
                     logger.info("AI action: system command(s) rated " + ', '.join(op.get('risk') or 'unrated' for op in commands))

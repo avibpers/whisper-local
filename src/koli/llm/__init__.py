@@ -133,7 +133,8 @@ def complete(feature: str, messages: list, json: bool = False, on_text=None,
             if web and getattr(provider, 'searches_web', False):
                 extra['web'] = True
             try:
-                text, tokens_in, tokens_out = provider.complete(model_id, sent, json, on_text, remaining, **extra)
+                text, tokens_in, tokens_out, searched = _answer(
+                    provider.complete(model_id, sent, json, on_text, remaining, **extra), extra)
             except (http.HttpError, ProviderError) as e:
                 if not (images.has_images(sent) and _refuses_pictures(e)):
                     raise
@@ -141,8 +142,8 @@ def complete(feature: str, messages: list, json: bool = False, on_text=None,
                 # picture, and sent none for the rest of the session.
                 logger.info(f"AI {feature}: {spec} takes no pictures; asking without")
                 _NO_PICTURES.add(spec)
-                text, tokens_in, tokens_out = provider.complete(
-                    model_id, images.without_images(sent), json, on_text, max(deadline - time.monotonic(), 1.0))
+                text, tokens_in, tokens_out, searched = _answer(provider.complete(
+                    model_id, images.without_images(sent), json, on_text, max(deadline - time.monotonic(), 1.0)), {})
             text = strip_reasoning(text)
             if text:
                 # Every answer is counted (Usage screen); a meeting's own calls
@@ -155,7 +156,7 @@ def complete(feature: str, messages: list, json: bool = False, on_text=None,
                             f"({tokens_in}→{tokens_out} tokens"
                             f"{f', ${cost:.4f}' if cost else ''})")
                 return Result(text=text, provider=provider_id, model=model_id,
-                              tokens_in=tokens_in, tokens_out=tokens_out, cost=cost)
+                              tokens_in=tokens_in, tokens_out=tokens_out, cost=cost, searched=searched)
             last = Result(error=f"{provider.label} gave an empty answer", provider=provider_id, model=model_id)
         except AnswerStopped:
             raise
@@ -167,6 +168,15 @@ def complete(feature: str, messages: list, json: bool = False, on_text=None,
     if not last.error:
         last.error = f"No answer within {limit:g} seconds"
     return last
+
+
+# A provider's answer as (text, tokens in, tokens out, searched). A provider
+# that may search says whether it did as a fourth item; one asked to search
+# that doesn't say counts as having searched.
+def _answer(answer: tuple, extra: dict) -> tuple:
+    text, tokens_in, tokens_out = answer[:3]
+    searched = bool(answer[3]) if len(answer) > 3 else bool(extra.get('web'))
+    return text, tokens_in, tokens_out, searched
 
 
 # Loads an Ollama model ahead of its first use. Raises when it can't.
