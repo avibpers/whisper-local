@@ -1386,6 +1386,70 @@ class TestSkills(unittest.TestCase):
         self.assertNotIn('How this app works', plain[1]['content'])
 
 
+class RecipeSlotTests(unittest.TestCase):
+    TYPE = {'action': 'set_text', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world', 'risk': 'change'}
+
+    def test_the_text_of_a_step_in_the_sentence_becomes_a_blank(self):
+        from src.koli.agent import app_memory
+        slots = app_memory.with_slots('write hello world in notepad', [self.TYPE])
+        self.assertEqual(slots['pattern'], 'write {1} in notepad')
+        self.assertEqual(slots['steps'], [{**self.TYPE, 'text': '{1}'}])
+        self.assertEqual(self.TYPE['text'], 'hello world', 'the original step stays')
+        # Case, a trailing full stop and whole words only.
+        self.assertEqual(app_memory.with_slots('Write Hello World in Notepad.', [self.TYPE])['pattern'],
+                         'Write {1} in Notepad')
+        self.assertIsNone(app_memory.with_slots('write hello worlds in notepad', [self.TYPE]))
+
+    def test_no_blank_without_the_input_in_the_sentence(self):
+        from src.koli.agent import app_memory
+        click = [{'action': 'click', 'name': 'Daily Mix 6', 'role': 'link'},
+                 {'action': 'click', 'name': 'Play Daily Mix 6', 'role': 'button'}]
+        self.assertIsNone(app_memory.with_slots('play daily mix 6 on spotify', click), 'a name is never a slot')
+        self.assertIsNone(app_memory.with_slots('save it in notepad', [self.TYPE]))
+        short = [{**self.TYPE, 'text': 'hi'}]
+        self.assertIsNone(app_memory.with_slots('write hi in notepad', short), 'under 3 characters')
+        self.assertIsNone(app_memory.with_slots('hello world', [self.TYPE]), 'a sentence of only blanks')
+
+    def test_an_option_and_two_blanks_are_numbered_in_the_sentence_order(self):
+        from src.koli.agent import app_memory
+        steps = [{'action': 'select', 'name': 'Font', 'role': 'combobox', 'option': 'Arial'},
+                 {'action': 'set_text', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world'}]
+        slots = app_memory.with_slots('write hello world in notepad with arial', steps)
+        self.assertEqual(slots['pattern'], 'write {1} in notepad with {2}')
+        self.assertEqual([step.get('option') or step.get('text') for step in slots['steps']], ['{2}', '{1}'])
+        entry = {'slots': slots}
+        self.assertEqual(app_memory.slot_count(entry), 2)
+        filled = app_memory.fill(entry, ['good night', 'Calibri'])
+        self.assertEqual([step.get('option') or step.get('text') for step in filled], ['Calibri', 'good night'])
+        self.assertEqual(slots['steps'][1]['text'], '{1}', 'the recipe itself is not changed')
+        with self.assertRaises(ValueError):
+            app_memory.fill(entry, ['only one'])
+
+    def test_memory_keeps_the_recipe_and_lists_it(self):
+        from src.koli.agent import app_memory
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = app_memory.AppMemory(os.path.join(tmp, 'agent'))
+            memory.add('Notepad', 'write hello world in notepad', [self.TYPE], worked=True)
+            memory.add('Notepad', 'write good night in notepad', [{**self.TYPE, 'text': 'good night'}], worked=True)
+            memory.add('Notepad', 'write stuck in notepad', [{**self.TYPE, 'text': 'stuck'}], worked=False, stuck='x')
+            memory.add('Spotify', 'play daily mix 6 on spotify', [{'action': 'click', 'name': 'Daily Mix 6'}],
+                       worked=True)
+            self.assertEqual(memory.slotted(), [{'id': 1, 'app': 'Notepad', 'pattern': 'write {1} in notepad'}],
+                             'one per pattern, the newest; none stuck or without a blank')
+            self.assertEqual(memory.slot_entry(1, 'write {1} in notepad')['said'], 'write good night in notepad')
+            self.assertIsNone(memory.slot_entry(1, 'something else'))
+            self.assertIsNone(memory.slot_entry(9, 'write {1} in notepad'))
+            self.assertTrue(memory.recipe('Notepad', 'write hello world in notepad'), 'the exact request still replays')
+
+    def test_values_must_be_words_of_the_sentence_in_order(self):
+        from src.koli.agent import app_memory
+        said = 'Write Shopping List, then milk in notepad'
+        self.assertEqual(app_memory.values_from_sentence(said, ['shopping list']), ['Shopping List'])
+        self.assertEqual(app_memory.values_from_sentence(said, ['shopping list', 'MILK']), ['Shopping List', 'milk'])
+        for values in (['list shopping'], ['shopping list eggs'], ['milk', 'shopping'], [''], [], 'milk', [4], None):
+            self.assertIsNone(app_memory.values_from_sentence(said, values), values)
+
+
 def app_steps_module():
     from src.koli.agent import app_steps
     return app_steps

@@ -246,6 +246,22 @@ class AppSteps:
                 return self._end(FAILED, f"The AI couldn't find what to press in {app}")
         return self._end(FAILED, f"Not finished after {MAX_ROUNDS} looks at {app}")
 
+    # A recipe with its blanks filled (agent/app_memory.py `fill`) replayed in
+    # `app` with no AI call, every step through the same gate as a loop step.
+    # The end (RAN, or CANCELLED) when all happened; None when one didn't
+    # (`ops` and `results` say what was done, for the runner to decide whether
+    # anything may be tried again). A text or option in the steps came from
+    # the person's words: it is read against the danger list too.
+    def run_recipe(self, sentence: str, app: str, steps: List[dict]) -> Optional[dict]:
+        self.sentence, self.app = sentence, app
+        self.ops, self.results, self.trail = [], [], []
+        return self._replay({'steps': steps}, filled=True)
+
+    # The end of a recipe replay that stopped partway after a change: failed,
+    # nothing learned, so the recipe that worked before isn't replaced.
+    def end_unfinished(self, text: str) -> dict:
+        return self._end(FAILED, text)
+
     # The app's window you'd see (the focused one, else the most recently used
     # one in view), brought to the front. (window id or None, why not): None
     # with no reason when the program can't name a window (the app is read by
@@ -476,7 +492,7 @@ class AppSteps:
     # The very same request done before: its steps again, by label, with no
     # AI call. The end when they all happen; None when one didn't (the loop
     # goes on from there, the trail saying what happened).
-    def _replay(self, recipe: dict) -> Optional[dict]:
+    def _replay(self, recipe: dict, filled: bool = False) -> Optional[dict]:
         self.say('working', 'Doing it the way that worked last time…')
         for step in recipe.get('steps') or []:
             op = {'op': 'ui', 'action': step.get('action') or 'click', 'app': self.app,
@@ -485,6 +501,8 @@ class AppSteps:
             if op['action'] == 'set_text':
                 op['text'] = step.get('text') or ''
                 op.update(self._old_text(op))
+                if filled and policy.ui_dangers(op['text']):
+                    op['risk'] = 'danger'       # live: the password gate asks, as for a control named so
             elif op['action'] == 'select':
                 op['option'] = step.get('option') or ''
             status = self._do(op)

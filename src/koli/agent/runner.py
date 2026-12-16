@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from . import actions, app_steps, planner, policy, reflex, sandbox
+from . import actions, app_memory, app_steps, planner, policy, reflex, sandbox
 from . import skills as skill_files
 from .app_memory import AppMemory
 from .known import RATING_KEYS, Known
@@ -310,9 +310,12 @@ class AgentRunner:
     # reviewer would look at or the password would guard.
     def _run_reflex(self, sentence: str, windows: List[str], other_apps: str) -> Optional[str]:
         started = time.monotonic()
+        # Recipes with a blank only where apps can be worked in at all.
+        recipes = self.memory.slotted() if other_apps == 'available' else []
+        lines = [f"{recipe['id']}: {recipe['app']} · {recipe['pattern']}" for recipe in recipes]
         try:
             with self.watch.stage('route'):
-                result = self.complete('reflex', reflex.messages(sentence, windows, []), json=True,
+                result = self.complete('reflex', reflex.messages(sentence, windows, lines), json=True,
                                        fallbacks=False, options=reflex.OLLAMA_OPTIONS)
         except Exception as e:
             logger.info(f"AI action: the reflex model failed ({e}); the writer takes it")
@@ -320,10 +323,10 @@ class AgentRunner:
         calls = reflex.parse(result.text) if result.ok and not self._cancel.is_set() else None
         logger.info(f"AI action: reflex answered in {time.monotonic() - started:.1f}s: "
                     f"{len(calls) if calls else 'no'} call(s)")
-        # Recipes come with Task 12: until the runner wires recipe(), the
-        # writer takes a request the reflex answered with one.
-        if not calls or any(call['do'] == 'recipe' for call in calls):
+        if not calls:
             return None
+        if any(call['do'] == 'recipe' for call in calls):
+            return self._run_recipe(sentence, calls, recipes)
         self.speed = 'reflex'
         outcome = self._run_script(reflex.to_script(calls), sentence, '', '', review=False, hold_final=True,
                                    hand_over=True)
@@ -332,6 +335,43 @@ class AgentRunner:
             self.speed = 'plan'
             return None
         return self._after_plan(sentence, {'check': {}}, '', outcome, other_apps)
+
+    # A recipe with a blank (agent/app_memory.py) the small model chose, run
+    # with the person's own words in the blank: the steps that worked in the
+    # app, no writer. None (the writer takes it, nothing was done) when the
+    # model chose it with other calls, one it wasn't shown, or values that
+    # aren't words of the request or don't fit the blanks, or the app isn't open.
+    def _run_recipe(self, sentence: str, calls: List[dict], recipes: List[dict]) -> Optional[str]:
+        call = calls[0]
+        listed = next((recipe for recipe in recipes if recipe['id'] == call['id']), None) if len(calls) == 1 else None
+        entry = self.memory.slot_entry(listed['id'], listed['pattern']) if listed else None
+        values = app_memory.values_from_sentence(sentence, call['values']) if entry else None
+        if values is None or len(values) != app_memory.slot_count(entry):
+            logger.info("AI action: the recipe doesn't fit the request; the writer takes it")
+            return None
+        from . import desktop
+        app = desktop.wait_for_app(self.backend.desktop, entry['app'], seconds=0.0)
+        if app is None:
+            return None
+        return self._in_app_recipe(sentence, app, app_memory.fill(entry, values))
+
+    # The filled steps of a recipe replayed in `app` (agent/app_steps.py), each
+    # through the loop's own gate: front-window check, danger list, password.
+    # A replay that doesn't complete goes to the writer (None) only when it
+    # changed nothing; after a change it ends here, never redone (Ruling 16).
+    def _in_app_recipe(self, sentence: str, app: str, steps: List[dict]) -> Optional[str]:
+        loop = app_steps.AppSteps(self.complete, self.backend, self.memory, self._say, self._approved, self._cancel,
+                                  pictures=self.backend.pictures_enabled, watch=self.watch, skills=self.skills)
+        self.speed = 'reflex'
+        ended = loop.run_recipe(sentence, app, steps)
+        if ended is None:
+            if not self._changed_something(loop.ops, loop.results):
+                logger.info("AI action: the recipe didn't happen and changed nothing; the writer takes it")
+                self.speed = 'plan'
+                return None
+            logger.info("AI action: the recipe stopped after a change; not tried again")
+            ended = loop.end_unfinished("I couldn't finish it, so I stopped there")
+        return self._finish_in_app(sentence, app, ended)
 
     # Stores the plan just run (agent/known.py) when it worked: every step
     # done and confirmed, its check held, the reviewer agreed or wasn't
@@ -805,6 +845,12 @@ class AgentRunner:
         if outcome == app_steps.NOT_HERE:
             self.speed = 'plan'         # the writer takes it
             return outcome
+        return self._finish_in_app(sentence, app, ended)
+
+    # What a step-by-step run (or a replayed recipe) did, said and kept in the
+    # history: the outcome of the request.
+    def _finish_in_app(self, sentence: str, app: str, ended: dict) -> str:
+        outcome = ended['outcome']
         if outcome == app_steps.CANCELLED:
             return CANCELLED if ended['told'] else self._cancelled()
         ops, results = ended['ops'], ended['results']

@@ -20,8 +20,9 @@ MAX_WINDOWS = 20
 # as the dictation fix, so Ollama keeps one loaded copy of the small model.
 OLLAMA_OPTIONS = SMALL_MODEL_OPTIONS
 
-# Each call the reflex may answer, with its required fields. `recipe` is
-# accepted here; the runner hands it to the writer until recipes are wired.
+# Each call the reflex may answer, with its required fields. `recipe` (one of
+# your remembered recipes with a blank, agent/app_memory.py) is the only call
+# in its answer; the runner checks it and its values before anything runs.
 CALL_FIELDS = {
     'window': ('name',),
     'desktop': ('which',),
@@ -41,7 +42,8 @@ The calls:
 {"do": "write", "text": TEXT} writes TEXT in the window brought up just before.
 {"do": "send"} presses Enter there, sending what was written.
 {"do": "open", "url": "https://..."} opens a web address the person named.
-{"do": "recipe", "id": ID, "values": {...}} runs one of the "Recipes" listed, with its values.
+{"do": "recipe", "id": ID, "values": [TEXT, ...]} runs the recipe numbered ID from "Recipes", alone, with the person's
+  own words for {1}, {2}... in order, unchanged. Only for a request of the same kind as the recipe's line.
 
 Rules:
 - Answer {"calls": []} unless the WHOLE request is covered by these calls. When unsure, answer {"calls": []}.
@@ -65,7 +67,9 @@ Examples, with these open windows: ["soul · “Soul”", "chrome · “Sketchpa
 "move my photos to Pictures" -> {"calls": []}
 "open the report I saved yesterday" -> {"calls": []}
 "tell Soul something nice" -> {"calls": []}
-"answer Soul politely that I'm busy" -> {"calls": []}"""
+"answer Soul politely that I'm busy" -> {"calls": []}
+With Recipes: ["3: notepad · write {1} in notepad"]
+"write shopping list in notepad" -> {"calls": [{"do": "recipe", "id": 3, "values": ["shopping list"]}]}"""
 
 
 # The messages for the reflex model: the rules, then the live windows (data,
@@ -87,8 +91,10 @@ def _valid(kind: str, field: str, value) -> bool:
         if isinstance(value, int):
             return value >= 1
         return isinstance(value, str) and (value.strip().isdecimal() or value.strip().lower() in ('next', 'previous'))
+    if field == 'id':
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
     if field == 'values':
-        return isinstance(value, dict)
+        return isinstance(value, list) and bool(value) and all(isinstance(v, str) and v.strip() for v in value)
     if not isinstance(value, str) or not value.strip():
         return False
     if kind == 'open':

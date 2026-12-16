@@ -69,6 +69,14 @@ timing line of the log (`agent/stopwatch.py`):
   run with no AI call. When it
   no longer fits (its window is gone, nothing to do) it is forgotten and the
   writer takes the request; nothing was done.
+- **Reflex, by the small model**: a short request ("go to Soul and tell it
+  continue") goes first to a small model on this PC (`ai.reflex.model`, empty =
+  off; `agent/reflex.py`). It answers a few calls (`window`, `desktop`, `write`,
+  `send`, `open`, `recipe`), turned into a script of Koli's own actions and run
+  with no writer and no reviewer. Unsure, slow, an unreadable answer, a window
+  that isn't listed, anything the reviewer would look at or the password guards:
+  nothing runs and the writer takes the request. Its text is only the words you
+  said.
 - **Plan**: the writer's one script, with the open windows' titles, run as a
   batch, then the plan's own check (a window in front, a text in an app).
 - **Explore**: step by step in an app (`agent/app_steps.py`), only when the
@@ -440,6 +448,29 @@ from the steps so far what did. A run with any step at a point is no recipe
 (points of one picture mean nothing on the next): the next "draw a house" looks
 again.
 
+**Skills.** How an app works ("a new tab is ctrl+t") is written once in a
+short Markdown file (`agent/skills/*.md`, yours in `<data>/agent/skills/`;
+`agent/skills.py`) and given to the writer and the step loop whenever the
+request names that app, so neither researches it again.
+
+**Recipes with a blank.** When a run that worked typed or chose something the
+sentence itself says, the memory also keeps it with a blank: "write hello
+world in notepad" is kept as `write {1} in notepad` with the step "write
+`{1}` in Text editor" (`app_memory.with_slots`). A step's text or option of
+three characters or more, a whole-word part of the sentence, becomes a blank;
+a control's name never does. The small model is shown these ("3: notepad ·
+write {1} in notepad", the 20 newest worked ones, one per pattern) and may
+answer `{"do": "recipe", "id": 3, "values": ["shopping list"]}` as its only
+call. Each value must be words of your request, in order, and the count must
+match the blanks, or the writer takes the request (the model never invents the
+text). The steps then replay with your words in the blanks, no model call
+after the first, each through the same gate as a step of the loop (the
+window in front, the danger list, your password; text you said that is on the
+danger list asks too). A replay that does not complete goes to the writer
+only when nothing was typed or clicked yet; after a change it stops and says
+it couldn't finish, never redoing it (as for a plan). A replay that worked is
+remembered like any run.
+
 **Windows.** Koli works in one window of the app for the whole request: the
 focused one, else the one on top (`desktop._main_window`), chosen before the
 first look, so the controls and the picture always come from the same window
@@ -539,7 +570,9 @@ commands appear among the voice commands as "AI script".
 - `agent/desktop.py`: other apps through agent-desktop (finding the program,
   matching app names, finding controls, a step for real, seeing an app).
 - `agent/app_steps.py`: the step-by-step loop in an app.
-- `agent/app_memory.py`: what worked in each app, and replaying it.
+- `agent/app_memory.py`: what worked in each app, replaying it, and recipes with a blank.
+- `agent/reflex.py`: the small model's calls for a short request, with recipes.
+- `agent/skills.py` and `agent/skills/`: how each app works, written once.
 - `agent/known.py`: requests rated once, run again with no AI call.
 - `llm/images.py`: pictures in a request, for every provider.
 - `platform/*/files.py`: Recycle Bin (`SHFileOperationW` on Windows), Start-menu

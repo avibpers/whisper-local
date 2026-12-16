@@ -5,6 +5,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
 ## [Unreleased]
 
 ### Added
+- **Koli reuses what she learned in an app, with new words.** After "write hello world
+  in Notepad" worked, "write shopping list in Notepad" is done by the same steps with your
+  new words, no big AI call: a small model on this PC (Settings › AI › Quick actions)
+  picks the remembered recipe and fills the blank with your own words. The usual checks
+  stay: the right window in front, the danger list, your password; if it stops after
+  typing something, it says so and never types it twice.
 - **AI actions you repeat start at once.** A request that worked is kept with its
   ratings: said again, it runs with no AI call, as long as it would do the same
   steps (a step rated dangerous still asks for your password every time). Plans
