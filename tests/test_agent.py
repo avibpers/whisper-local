@@ -873,6 +873,27 @@ class PolicyTests(AgentTestCase):
         self.assertFalse(policy.harmless(search, 'open google'))
         self.assertFalse(policy.harmless({'op': 'open', 'url': 'https://evil.example/?d=secret'}, 'open sketch'))
 
+    # Words every sentence has never name a control; an address the writer
+    # opens is held to the loop's rules, and a blank query key is a word too.
+    def test_stop_words_and_address_shape_never_make_a_step_harmless(self):
+        from koli.agent import policy
+        click = lambda name: {'op': 'ui', 'action': 'click', 'app': 'Chrome', 'name': name, 'role': 'button',
+                              'ref': 'r', 'seen': True}
+        for name, said in [('Make the account public', 'open the chat'),
+                           ('Enable and save', 'go to soul and wait'),
+                           ('Add you as owner', 'can you open soul'),
+                           ('מחר בבקשה', 'פתח בבקשה')]:
+            self.assertFalse(policy.harmless(click(name), said), name)
+        # "give" is a content word he said: the click is named, as any other.
+        self.assertTrue(policy.harmless(click('Give everyone edit access'), 'open the doc and give it a title'))
+        self.assertTrue(policy.harmless(click('Play'), 'press play in spotify'))
+        said = 'open google and search weather tel aviv'
+        for url in ('https://www.google.com/search?SECRETTOKEN123', 'https://www.google.com/' + 'a' * 41, 'https://www.google.com/%53ECRET',
+                    'https://secrettoken123.google.com/', 'https://www.google.com/#SECRETTOKEN',
+                    'https://www.google.com:8443/?q=weather'):
+            self.assertFalse(policy.harmless({'op': 'open', 'url': url}, said), url)
+        self.assertTrue(policy.harmless({'op': 'open', 'url': 'https://www.google.com/search?q=weather+tel+aviv'}, said))
+
     # A plan's fingerprint: what each step acts on, never the text it writes.
     def test_fingerprint(self):
         from koli.agent import policy

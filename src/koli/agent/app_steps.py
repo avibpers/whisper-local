@@ -101,11 +101,18 @@ def address_allowed(url: str, sentence: str, app: str = '') -> bool:
     clean = planner.web_address(url)
     if not clean or not site_named(clean, sentence, app):
         return False
+    return not urllib.parse.urlsplit(clean).query and address_shape_allowed(clean)
+
+
+# Whether a clean address (planner.web_address) carries nothing outside its
+# query: the usual port, no fragment, a short path without "%", only usual
+# subdomains. The writer's open() is held to this too (policy._named_address).
+def address_shape_allowed(clean: str) -> bool:
     parts = urllib.parse.urlsplit(clean)
     if parts.port not in (None, 443 if parts.scheme == 'https' else 80):
         return False
     # No "%" in the path: a server decodes "/%64elete" to a word the danger list never saw.
-    if parts.query or parts.fragment or '%' in parts.path or len(parts.path) > MAX_ADDRESS_PATH:
+    if parts.fragment or '%' in parts.path or len(parts.path) > MAX_ADDRESS_PATH:
         return False
     # Labels in front of the site's name carry data as well as a path does:
     # only the usual ones ("www", "docs") are allowed.

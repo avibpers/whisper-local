@@ -519,17 +519,30 @@ def harmless(op: dict, sentence: str = '') -> bool:
 # Hebrew one-letter prefixes stripped once when words are compared ("לסול").
 WORD_PREFIXES = 'והבלש'
 MIN_SHARED_WORD = 3            # letters
+# Words every sentence has, so they never make a control "named": the function
+# words of app_steps' NOT_A_SITE_NAME and _COMMON (kept here, as app_steps
+# imports this module) and a few more. Words that name a control ("open",
+# "search", "new", "tab") are left out on purpose: "press Open" names it.
+STOP_WORDS = {
+    'the', 'and', 'for', 'with', 'from', 'into', 'this', 'that', 'please', 'you', 'all', 'now', 'can', 'its',
+    'your', 'my', 'our', 'ok', 'okay', 'yes', 'no', 'not', 'are', 'was', 'will', 'just', 'then', 'them', 'they',
+    'there', 'here', 'what', 'some', 'out', 'too', 'also',
+    'את', 'של', 'עם', 'על', 'לי', 'אל', 'זה', 'זו', 'גם', 'או', 'כל', 'הכל', 'אני', 'אתה', 'שלי', 'שלך',
+    'בבקשה', 'עכשיו', 'כן', 'לא', 'אם',
+}
 
 
 # A text's words of MIN_SHARED_WORD letters or more, each also without one
-# Hebrew prefix.
+# Hebrew prefix; a word that is a stop word, with its prefix or without, is dropped.
 def _word_forms(text: str) -> set:
     from ..utils import normalize_spoken
     forms = set()
     for word in normalize_spoken(text or '').split():
-        forms.add(word)
+        word_forms = {word}
         if len(word) > 1 and word[0] in WORD_PREFIXES:
-            forms.add(word[1:])
+            word_forms.add(word[1:])
+        if not word_forms & STOP_WORDS:
+            forms |= word_forms
     return {form for form in forms if len(form) >= MIN_SHARED_WORD}
 
 
@@ -539,21 +552,27 @@ def _shares_a_word(name: str, sentence: str) -> bool:
 
 
 # Whether an address is one you asked for: https, its site named in what you
-# said (app_steps.site_named), and every word of every query value yours
-# ("weather tel aviv" in "search google for weather tel aviv").
+# said (app_steps.site_named), shaped as the loop's own addresses must be
+# (app_steps.address_shape_allowed: usual port and subdomains, no fragment, a
+# short path without "%"), and every word of every query value and of every
+# query key left blank ("?SECRET") yours ("weather tel aviv" in "search google
+# for weather tel aviv").
 def _named_address(url: str, sentence: str) -> bool:
     import urllib.parse
     from ..utils import normalize_spoken
-    from .app_steps import site_named          # here: app_steps imports this module
-    if not url.lower().startswith('https://') or not site_named(url, sentence):
+    from .app_steps import address_shape_allowed, site_named     # here: app_steps imports this module
+    from .planner import web_address
+    clean = web_address(url) if url.lower().startswith('https://') else None
+    if not clean or not site_named(clean, sentence) or not address_shape_allowed(clean):
         return False
-    said = set(normalize_spoken(sentence).split())
+    parts = urllib.parse.urlsplit(clean)
     try:
-        values = [value for _, value in urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query,
-                                                               keep_blank_values=True)]
+        pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
     except ValueError:
         return False
-    return all(word in said for value in values for word in normalize_spoken(value).split())
+    texts = [value if value else key for key, value in pairs]
+    said = set(normalize_spoken(sentence).split())
+    return all(word in said for text in texts for word in normalize_spoken(text).split())
 
 
 # What a plan acts on, as one key: two runs with the same fingerprint would
