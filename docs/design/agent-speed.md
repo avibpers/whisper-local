@@ -1,6 +1,6 @@
 # Koli's agent, near real time
 
-Status: design, waiting for the owner's approval (2026-12-16). Nothing is built yet.
+Status: design approved by the owner 2026-12-16 ("all as proposed"). Nothing is built yet.
 
 ## Why
 
@@ -108,8 +108,7 @@ After the batch, **one cheap check**: the plan states what should be true ("the 
 "the text … shows in the app"), checked with a title read or agent-desktop's `wait --text`. If a step fails or
 the check does not hold, Explore takes over with the list of what was already done, so nothing is repeated.
 
-**The reviewer** (a second AI call that rates a plan before it runs) costs about 3 s. Proposal, the owner's
-to confirm: it is skipped when every operation in the plan is one the policy code already rates as harmless on
+**The reviewer** (a second AI call that rates a plan before it runs) costs about 3 s. Approved by the owner: it is skipped when every operation in the plan is one the policy code already rates as harmless on
 its own (bringing a window up, switching desktop, opening a web address, pressing a named control that carries no
 danger word). Writing text into another app and sending it, and everything else, are reviewed as today. The
 spoken-password gate does not change either way.
@@ -218,7 +217,7 @@ cheap check is written in a plan, test layout, and the thresholds for "two windo
 - **Exact-repeat replay moves up** from inside the loop (`app_memory.recipe`, per app) to the router, for
   scripts as well as loop recipes.
 
-## Open, the owner's to decide
+## Decided by the owner (2026-12-16): every proposal below is approved as written
 
 1. **Your own words into a window you named.** "Go to Soul, tell it …, send" writes and sends text in another
    app. Today the three roads disagree: a script's paste is free, a scripted key press is reviewed and may ask
