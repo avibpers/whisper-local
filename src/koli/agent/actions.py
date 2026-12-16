@@ -38,9 +38,17 @@ MAX_UNDO_TEXT = 2000      # a field's old text kept so Undo can put it back
 MAX_TEXT = 20000          # characters of selected or clipboard text one request works on
 MAX_AI_CALLS = 3          # ai() calls in one request (translate, then shorten...)
 MAX_SAID = 4000           # an answer say() shows: a translation is as long as its text
-# Windows where Ctrl+C stops the running program when nothing is selected.
+# Command lines: Ctrl+C stops the running program when nothing is selected,
+# and text typed there runs. Also every WSL distribution's own exe (ubuntu*, debian*).
 CONSOLES = {'cmd.exe', 'powershell.exe', 'pwsh.exe', 'windowsterminal.exe', 'conhost.exe', 'wsl.exe',
-            'mintty.exe', 'wezterm-gui.exe', 'alacritty.exe'}
+            'mintty.exe', 'wezterm-gui.exe', 'alacritty.exe', 'bash.exe', 'wt.exe', 'conemu.exe',
+            'conemu64.exe', 'putty.exe', 'tabby.exe', 'hyper.exe'}
+CONSOLE_PREFIXES = ('ubuntu', 'debian')
+
+
+def is_console(exe: str) -> bool:
+    exe = str(exe or '').lower()
+    return exe in CONSOLES or exe.startswith(CONSOLE_PREFIXES)
 
 KINDS = {
     'image': {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.heic', '.tif', '.tiff', '.svg', '.raw', '.cr2', '.nef'},
@@ -693,7 +701,7 @@ class Recorder:
 
     def selection(self) -> str:
         info = self._your_window('use the selected text')
-        if (info.get('exe') or '').lower() in CONSOLES:
+        if is_console(info.get('exe')):
             raise ActionError("Koli doesn't press Ctrl+C in a terminal (it stops what runs there): "
                               "copy the text yourself and ask about the clipboard")
         text = self.backend.read_selection()
@@ -795,7 +803,8 @@ class Recorder:
         from .policy import own_words
         window, exe = self._write_target('write there')
         own = bool(self._target) and own_words(text, self.sentence, self._target['name'])
-        self.ops.append({'op': 'paste', 'text': text[:MAX_TEXT], 'app': exe, 'window': window, 'own_words': own})
+        self.ops.append({'op': 'paste', 'text': text[:MAX_TEXT], 'app': exe, 'window': window, 'own_words': own,
+                         'named_window': bool(self._target)})
 
     # Presses Enter in the target window. Free only when what it sends is
     # your words alone: the one text written there since the last Enter, by
@@ -808,7 +817,9 @@ class Recorder:
         for op in reversed(self.ops):
             if op['op'] == 'send':
                 break
-            if op['op'] == 'paste' or (op['op'] == 'ui' and op.get('action') in ('set_text', 'type')):
+            # Anything that may have put text in a box: a paste, any step in
+            # an app, one of your voice commands.
+            if op['op'] in ('paste', 'ui', 'run_command'):
                 since.append(op)
         last = self.ops[-1] if self.ops else {}
         own = (len(since) == 1 and since[0] is last and last.get('window') == window
@@ -1316,7 +1327,10 @@ def describe(ops: List[dict], limit: int = 4, past: bool = False) -> List[str]:
             key = (kind, op.get('name') or op.get('phrase') or '', '')
         groups.setdefault(key, []).append(op)
     lines = []
+    kept = set()        # lines never folded into "and N more": the text you approve and its Enter
     for (kind, a, b), group in groups.items():
+        if kind == 'send' or (kind == 'paste' and 'own_words' in group[0]):
+            kept.add(len(lines))
         n = sum(op.get('weight', 1) for op in group)
         things = f"{n} item{'s' if n != 1 else ''}" if kind in ('copy', 'move', 'delete') else ''
         if kind in ('copy', 'move'):
@@ -1369,7 +1383,10 @@ def describe(ops: List[dict], limit: int = 4, past: bool = False) -> List[str]:
     if past:
         lines = [_past(line) for line in lines]
     if len(lines) > limit:
-        lines = lines[:limit] + [f"and {len(lines) - limit} more"]
+        # The first `limit` lines, and every write and Enter after them.
+        shown = [line for i, line in enumerate(lines) if i < limit or i in kept]
+        folded = len(lines) - len(shown)
+        lines = shown + ([f"and {folded} more"] if folded else [])
     return lines
 
 
@@ -1714,6 +1731,9 @@ STOPS_THE_REST = ('window', 'desktop', 'paste', 'send')
 def _not_here(op: dict, backend: Backend) -> str:
     now = backend.foreground()
     if op.get('window') and (now.get('hwnd') or now.get('pid')) != op['window']:
+        return 'you moved to another window'
+    # A handle Windows gave to another window since: the program tells.
+    if op.get('app') and now.get('exe') and str(now['exe']).lower() != str(op['app']).lower():
         return 'you moved to another window'
     if backend.focused_is_password():
         return 'the cursor is in a password field'

@@ -598,50 +598,64 @@ class PolicyTests(AgentTestCase):
         level, reasons = self.send_level('window("Soul")\nwrite("Please proceed with the roadmap")\nsend()',
                                          'go to Soul and tell it continue with the plan')
         self.assertEqual(level, policy.PASSWORD)
-        self.assertIn("didn't say", reasons[0])
+        self.assertIn("sends text you didn't say yourself", reasons)
 
     def test_own_words_hebrew(self):
         from koli.agent.policy import own_words
-        self.assertTrue(own_words('תמשיך עם התוכנית', 'לך לסול ותגיד לו: תמשיך עם התוכנית.'))
-        self.assertFalse(own_words('המשך', 'תגיד לו תמשיך'))
-        self.assertTrue(own_words('תמשיך עם התוכנית', 'תגיד לו תמשיך עם התוכנית ותשלח'))
-        self.assertFalse(own_words('תדחוף למיין', 'תגיד לו אל תדחוף למיין'))
-        self.assertFalse(own_words('תדחוף למיין', 'תגיד לו ואל תדחוף למיין'))
-        self.assertFalse(own_words('תדחוף למיין', 'תגיד לו שלא תדחוף למיין'))
-        self.assertTrue(own_words('תמשיך עם התוכנית', 'תגיד לסול תמשיך עם התוכנית', 'לסול'))
+        self.assertTrue(own_words('תמשיך עם התוכנית', 'לך לסול ותגיד לו: תמשיך עם התוכנית.', 'סול'))
+        self.assertTrue(own_words('תמשיך עם התוכנית', 'תגיד לסול תמשיך עם התוכנית ותשלח', 'סול'))
+        self.assertTrue(own_words('תמשיך עם התוכנית', 'תגיד לו תמשיך עם התוכנית בסול', 'סול'))
+        self.assertFalse(own_words('המשך', 'תגיד לסול תמשיך', 'סול'))
+        self.assertFalse(own_words('תדחוף למיין', 'תגיד לסול אל תדחוף למיין', 'סול'))
+        self.assertFalse(own_words('תדחוף למיין', 'תגיד לסול ואל תדחוף למיין', 'סול'))
+        self.assertFalse(own_words('תדחוף למיין', 'תגיד לסול שלא תדחוף למיין', 'סול'))
+        # Probes from the review: the hand-over word again inside the message.
+        self.assertFalse(own_words('תודה', 'תגיד לו לא להגיד לה תודה בסול', 'סול'))
+        self.assertFalse(own_words('כן', 'תגיד לו לא לענות לה כן בסול', 'סול'))
 
-    # One unbroken run of what was said, right after a word that hands it
-    # over ("tell it", "תגיד לו") or the window name you said, and nothing
-    # after it but words that route it (and, send, that name).
-    def test_own_words_must_be_one_run(self):
+    # Your words start right after the first tell-verb (and "it", "him",
+    # the name) and run to the end, but for "and send it" or "in Soul".
+    def test_own_words_start_where_you_hand_them_over(self):
         from koli.agent.policy import own_words
-        self.assertFalse(own_words('push to main', "tell it don't push to main"))
-        self.assertTrue(own_words("don't push to main", "tell it don't push to main"), 'the meaning is kept')
-        self.assertFalse(own_words('push to main', "tell it it shouldn't push to main"))
-        self.assertFalse(own_words('push to main', "tell it it won't push to main"))
-        self.assertFalse(own_words('push to main', 'tell it to never ever push to main'))
-        self.assertFalse(own_words('tell it push to main', "tell it don't push to main"), 'nothing before the run')
-        self.assertFalse(own_words('do push to main', "tell it don't push to main"))
-        self.assertFalse(own_words('push to main', 'tell it push to main is forbidden'))
-        self.assertFalse(own_words('push', 'tell it pushing is fine'))
-        self.assertFalse(own_words('', 'tell it nothing'))
-        self.assertTrue(own_words('continue with the plan', 'go to Soul and tell it continue with the plan'))
-        self.assertTrue(own_words('continue with the plan', 'tell Soul continue with the plan and send it', 'Soul'))
-        self.assertTrue(own_words('continue with the plan', 'tell Soul continue with the plan', 'Soul'))
-        self.assertFalse(own_words('continue with the plan', 'tell Soul continue with the plan'), 'Soul not said as the name')
-        self.assertTrue(own_words('Continue with the plan.', 'tell it continue with the plan in Soul now', 'in Soul'))
-        self.assertFalse(own_words('continue with the plan', 'tell it continue with the plan in soul', 'soul'))
-        # The first "push to main" follows a "don't"; the second is free.
-        self.assertTrue(own_words('push to main', "don't push to main, tell it push to main"))
-        # A line break is never something said: in a terminal it runs a command.
-        self.assertFalse(own_words('continue\nwith the plan', 'tell it continue with the plan'))
+        soul = lambda text, sentence: own_words(text, sentence, 'Soul')
+        self.assertTrue(soul('continue with the plan', 'go to Soul and tell it continue with the plan'))
+        self.assertTrue(soul('continue with the plan', 'tell Soul continue with the plan and send it'))
+        self.assertTrue(soul('continue with the plan', 'write continue with the plan in Soul'))
+        self.assertTrue(soul('Continue with the plan.', 'tell it continue with the plan in Soul'))
+        self.assertTrue(soul("dont push to main", "go to Soul and tell it don't push to main"), 'the meaning is kept')
+        self.assertFalse(soul('push to main', "go to Soul and tell it don't push to main"))
+        self.assertFalse(soul('push to main', "tell Soul it shouldn't push to main"))
+        self.assertFalse(soul('push to main', "tell Soul it won't push to main"))
+        self.assertFalse(soul('push to main', 'tell Soul to never ever push to main'))
+        self.assertFalse(soul('push to main', 'tell Soul push to main is forbidden'))
+        self.assertFalse(soul('push', 'tell Soul pushing is fine'))
+        self.assertFalse(soul('', 'tell Soul nothing'))
+        self.assertFalse(soul('continue with the plan', 'continue with the plan in Soul'), 'no tell-verb')
+        self.assertFalse(soul('continue with the plan', 'tell it continue with the plan in Soul now'))
+        # Probes from the review: a hand-over word again inside the message.
+        self.assertFalse(soul('works', "tell Soul I don't think it works"))
+        self.assertFalse(soul('yes', "tell Soul don't say yes"))
+        self.assertFalse(soul('rm', 'tell Soul not to type rm'))
+        self.assertFalse(soul('passes', 'tell Soul the build never says it passes'))
+        self.assertFalse(soul('approve', 'tell Soul to not answer approve'))
+        self.assertFalse(soul('dont', "tell Soul don't send"))
+        self.assertFalse(soul('push to main', "tell Soul don't push to main, tell it push to main"),
+                         'the first tell-verb only')
+        # Only what speech looks like: no command starts, no hidden characters.
+        self.assertFalse(soul('!git push --force', 'tell Soul git push force'))
+        self.assertFalse(soul('/clear', 'tell Soul clear'))
+        for hidden in ('\t', '\u2028', '\x0b', '\n', '\r', '\u200b', '  '):
+            self.assertFalse(soul(f'continue{hidden}with the plan', 'tell Soul continue with the plan'), repr(hidden))
+        # The window must be one you named: the AI's choice of window doesn't count.
+        self.assertFalse(soul('continue with the plan', 'tell it continue with the plan'))
+        self.assertFalse(own_words('continue with the plan', 'tell it continue with the plan'))
 
     def test_write_must_carry_the_whole_message(self):
         from koli.agent import policy
         level, reasons = self.send_level('window("Soul")\nwrite("push to main")\nsend()',
                                          "go to Soul and tell it don't push to main")
         self.assertEqual(level, policy.PASSWORD)
-        self.assertIn("didn't say", reasons[0])
+        self.assertIn("sends text you didn't say yourself", reasons)
         from koli.agent.planner import WRITER_RULES
         self.assertIn('after "tell it"', WRITER_RULES)
 
@@ -696,7 +710,41 @@ class PolicyTests(AgentTestCase):
         from koli.agent import policy
         level, reasons = self.send_level('window("Soul")\nwrite("continue\\nrm -rf /")',
                                          'go to Soul and tell it continue')
-        self.assertEqual((level, reasons), (policy.PASSWORD, ['writes more than one line']))
+        self.assertEqual(level, policy.PASSWORD)
+        self.assertIn('writes more than one line', reasons)
+
+    # A voice command or a step in an app between the window and your words
+    # may have put text in the box: the Enter asks.
+    def test_a_command_before_your_words_makes_the_send_ask(self):
+        from koli.agent import policy
+        self.open_windows()
+        rec = self.rehearse('window("Soul")\nrun_command("paste signature")\nwrite("continue with the plan")\nsend()',
+                            commands=('paste signature',), sentence='go to Soul and tell it continue with the plan')
+        self.assertIn("sends text you didn't say yourself", policy.level(rec.ops, self.folders())[1])
+
+    # Text that isn't your words, written into a named window, is rated by the
+    # reviewer like typing in an app: unrated it asks, rated "read" it doesn't.
+    def test_other_text_into_a_named_window_is_reviewed(self):
+        from koli.agent import planner, policy
+        self.open_windows()
+        ops = self.rehearse('window("Soul")\nwrite("Please proceed with the roadmap")',
+                            sentence='go to Soul and tell it continue with the plan').ops
+        self.assertTrue(policy.changes_anything(ops))
+        self.assertEqual(policy.level(ops, self.folders())[0], policy.PASSWORD)
+        shown = __import__('json').loads(planner.reviewer_messages('s', [], ops)[1]['content'])['operations']
+        self.assertEqual([op['op'] for op in shown], ['window', 'write'])
+        ops[1]['risk'] = 'read'
+        self.assertEqual(policy.level(ops, self.folders()), (policy.RUN, []))
+        own = self.rehearse('window("Soul")\nwrite("continue with the plan")',
+                            sentence='go to Soul and tell it continue with the plan').ops
+        self.assertFalse(policy.changes_anything(own), 'your own words are not sent to the reviewer')
+
+    def test_command_lines_by_name(self):
+        from koli.agent.actions import is_console
+        for exe in ('cmd.exe', 'WT.exe', 'bash.exe', 'putty.exe', 'ubuntu2204.exe', 'debian.exe', 'conemu64.exe'):
+            self.assertTrue(is_console(exe), exe)
+        for exe in ('notepad.exe', 'soul.exe', ''):
+            self.assertFalse(is_console(exe), exe)
 
     def test_window_and_desktop_alone_add_nothing(self):
         from koli.agent import policy
@@ -793,6 +841,23 @@ class ReplayTests(AgentTestCase):
                                                  'Press Enter in soul to send “continue with the plan”'])
         self.assertEqual(actions.describe(ops, past=True)[:2], ['Brought up “Soul”',
                                                                 'Wrote “continue with the plan” in soul'])
+
+    # A handle Windows reused for another program's window: the exe tells.
+    def test_a_reused_window_handle_is_caught_by_its_program(self):
+        from koli.agent import actions
+        ops = self.soul_plan()
+        self.backend.window = {'exe': 'chrome.exe', 'pid': 9, 'hwnd': 501}
+        results = actions.replay(ops, self.backend)
+        self.assertEqual([r['status'] for r in results], ['done', 'skipped', 'skipped'])
+        self.assertFalse(hasattr(self.backend, 'entered'))
+
+    # The approval never hides the text or its Enter behind "and N more".
+    def test_write_and_send_lines_are_never_folded(self):
+        from koli.agent import actions
+        opens = [{'op': 'open', 'url': f'https://example.com/{n}'} for n in range(5)]
+        lines = actions.describe(opens + self.soul_plan())
+        self.assertEqual(lines[4:], ['Write “continue with the plan” in soul',
+                                     'Press Enter in soul to send “continue with the plan”', 'and 2 more'])
 
     # The text you approve is shown whole, and a cut is counted, never silent.
     def test_written_text_is_shown_whole(self):

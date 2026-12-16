@@ -107,14 +107,23 @@ def level(ops: List[dict], folders: Folders, mismatch: str = '') -> tuple:
 # window you named, and Enter, runs at once, as dictation with auto-send does.
 # Any other text that would go out with the Enter waits for your password.
 
-# The word right before your words must be one that hands them over ("tell
-# it …", "תגיד לו …") or the window's name you said ("tell Soul …"): a list
-# of what turns them around ("don't", "shouldn't", "ואל") can never be whole.
-ROUTING_BEFORE = frozenset({'it', 'him', 'her', 'them', 'say', 'write', 'type', 'saying', 'that',
-                            'לו', 'לה', 'להם', 'תגיד', 'תכתוב', 'כתוב', 'תרשום', 'תאמר', 'תענה'})
-# Words that may follow your words in the sentence: they only route them.
+# Your words start right where you hand them over: after the FIRST of these
+# verbs ("tell it …", "ותגיד לו …"), and one object word after it. No other
+# start is tried: "tell it I don't think it works" never yields "works".
+TELL_VERBS = frozenset({'tell', 'say', 'write', 'type', 'ask', 'answer', 'reply',
+                        'תגיד', 'תאמר', 'תכתוב', 'כתוב', 'תרשום', 'תענה', 'תשאל', 'שלח', 'תשלח'})
+TELL_OBJECTS = frozenset({'it', 'him', 'her', 'them', 'that', 'לו', 'לה', 'להם'})
+# Words that may follow your words, after an "and" (or a ו word): they only route them.
 ROUTING_WORDS = frozenset({'and', 'send', 'it', 'then', 'press', 'enter', 'please', 'now',
                            'ו', 'שלח', 'ושלח', 'תשלח', 'ותשלח', 'עכשיו', 'בבקשה'})
+# "… in Soul", "… בסול": a place word, then the window's name you said.
+PLACE_WORDS = frozenset({'in', 'to', 'on', 'at', 'ב', 'ל'})
+# Hebrew letters that attach to the front of a word (and, in, to, the, that).
+HEBREW_PREFIXES = 'ובלהש'
+# Punctuation your own words may carry: anything else (/, --, $, tabs, line
+# breaks, invisible characters) is not something said, and in a terminal or a
+# chat box it can run a command.
+SPOKEN_PUNCTUATION = set(".,?!'\":-׳״־")
 # Why a send whose words were yours still asks: the window was a weak match.
 WEAK_WINDOW = 'the window was found by part of its title'
 # Text typed into a command line runs there: always your password.
@@ -122,35 +131,69 @@ CONSOLE = 'types into a command line'
 MULTI_LINE = 'writes more than one line'
 
 
-# Whether `text` is exactly words you said in `sentence`: one unbroken run of
-# them, right after a word that hands them over or the window name you said
-# (`said_name`, window()'s argument), followed by nothing but routing words or
-# that name. Punctuation and case don't count; a line break is never yours.
+# A word with one attached Hebrew prefix letter taken off ("לסול" → "סול"),
+# when `letters` allow it; the word itself otherwise.
+def _unprefixed(word: str, letters: str = HEBREW_PREFIXES) -> str:
+    return word[1:] if len(word) > 1 and word[0] in letters else word
+
+
+# Whether two words are the same, give or take one Hebrew prefix on either.
+def _same_word(a: str, b: str) -> bool:
+    return bool({a, _unprefixed(a)} & {b, _unprefixed(b)})
+
+
+# Whether raw text looks like speech: letters, digits, single spaces and the
+# spoken punctuation only, not starting a command ("!git", "/clear").
+def _speech_like(text: str) -> bool:
+    if not text or text[0] in '!/' or '  ' in text or text != text.strip():
+        return False
+    return all(ch.isalnum() or ch == ' ' or ch in SPOKEN_PUNCTUATION for ch in text)
+
+
+# Whether `text` is exactly words you said in `sentence`, to the window you
+# named (`said_name`, window()'s argument, itself said in the sentence): they
+# start right after the first tell-verb (and one object word: "it", "לו",
+# the name) and run to the end, but for "and send it" or "in Soul".
 def own_words(text: str, sentence: str, said_name: str = '') -> bool:
     from ..utils import normalize_spoken
-    if '\n' in (text or '') or '\r' in (text or ''):
+    if not _speech_like(text or ''):
         return False
     said = normalize_spoken(text).split()
     heard = normalize_spoken(sentence).split()
-    if not said:
+    name = normalize_spoken(str(said_name or '')).split()
+    if not said or not name:
         return False
-    name_words = set(normalize_spoken(str(said_name or '')).split())
-    may_precede = ROUTING_BEFORE | name_words
-    may_follow = ROUTING_WORDS | name_words
-    for start in range(1, len(heard) - len(said) + 1):
-        if heard[start:start + len(said)] != said:
-            continue
-        if heard[start - 1] not in may_precede:
-            continue
-        if all(word in may_follow for word in heard[start + len(said):]):
-            return True
-    return False
+    is_name = lambda word: any(_same_word(word, part) for part in name)
+    if not all(any(_same_word(word, part) for word in heard) for part in name):
+        return False                                  # the window wasn't one you named
+    verb = next((i for i, word in enumerate(heard)
+                 if word in TELL_VERBS or _unprefixed(word, 'וש') in TELL_VERBS), None)
+    if verb is None:
+        return False
+    start = verb + 1
+    if start < len(heard) and (heard[start] in TELL_OBJECTS or is_name(heard[start])):
+        start += 1
+    if heard[start:start + len(said)] != said:
+        return False
+    tail = heard[start + len(said):]
+    if not tail:
+        return True
+    first = tail[0]
+    if first == 'and' or (first[0] == 'ו'):
+        return all(word in ROUTING_WORDS for word in tail)
+    if first in PLACE_WORDS:
+        rest = tail[1:]
+    elif len(first) > 1 and first[0] in 'בל':
+        rest = [first[1:]] + tail[1:]
+    else:
+        return False
+    return bool(rest) and all(is_name(word) for word in rest)
 
 
 # Whether this op's app is a command line (cmd, PowerShell, a terminal).
 def _console(op: dict) -> bool:
-    from .actions import CONSOLES
-    return str(op.get('app') or op.get('exe') or '').lower() in CONSOLES
+    from .actions import is_console
+    return is_console(op.get('app') or op.get('exe') or '')
 
 
 # Why bringing up a window needs your password: only a command line.
@@ -167,7 +210,27 @@ def write_reasons(op: dict) -> List[str]:
     text = op.get('text') or ''
     if '\n' in text or '\r' in text:
         reasons.append(MULTI_LINE)
+    if reviewed_write(op):
+        reasons.extend(_typed_reasons(op))
     return reasons
+
+
+# A write() of text that isn't your own words into a window you named: the
+# reviewer rates it, as it rates typing into a control (ui_type).
+def reviewed_write(op: dict) -> bool:
+    return op.get('op') == 'paste' and op.get('named_window') and not op.get('own_words')
+
+
+# Typing text the reviewer rated: reading or a setting runs, anything more or
+# unrated asks (a typed text can't be put back).
+def _typed_reasons(op: dict) -> List[str]:
+    what = op.get('explain') or 'Write text in the app'
+    risk = op.get('risk')
+    if risk in ('read', 'setting'):
+        return []
+    if risk in ('change', 'danger'):
+        return [f"{what}: {op.get('risk_reason') or 'writes in the app'}"]
+    return [f"{what}: it couldn't be checked"]
 
 
 # Why one Enter needs your password ([] when it sends only your own words).
@@ -297,4 +360,5 @@ def ui_reasons(op: dict) -> List[str]:
 # Whether the reviewer must look: anything that changes files, and every
 # system command and step in another app (its rating decides the level).
 def changes_anything(ops: List[dict]) -> bool:
-    return any(op.get('op') in CHANGES or op.get('op') in ('system', 'ui', 'drive') for op in ops)
+    return any(op.get('op') in CHANGES or op.get('op') in ('system', 'ui', 'drive') or reviewed_write(op)
+               for op in ops)

@@ -302,7 +302,9 @@ class AgentRunner:
         follows = previous[0]['id'] if previous and any(t[0] == 'last' for t in recorder.trace) else None
         mismatch = ''
         # System commands and steps in other apps: the reviewer rates each.
-        commands = [op for op in ops if op['op'] in ('system', 'ui')]
+        # A write() of text that isn't your own words into a named window is
+        # rated like typing in an app (policy.reviewed_write).
+        commands = [op for op in ops if op['op'] in ('system', 'ui') or policy.reviewed_write(op)]
         # A saved command skips the writer, not the reviewer's rating of its
         # system commands and app steps: what they do is judged every time they run.
         if (review and policy.changes_anything(ops)) or commands:
@@ -329,7 +331,8 @@ class AgentRunner:
         if level == policy.PASSWORD:
             logger.info(f"AI action needs approval: {'; '.join(reasons)}")
             # The exact commands are on the bubble (on hover) for you to read.
-            detail = '\n'.join(op['command'] if op['op'] == 'system' else actions.ui_line(op) for op in commands)
+            detail = '\n'.join(op['command'] if op['op'] == 'system' else actions.ui_line(op) if op['op'] == 'ui'
+                               else actions.describe([op])[0] for op in commands)
             if not self._approved(lines, reasons, detail=detail):
                 return CANCELLED
         self._say('working', 'Working…', lines=lines)
