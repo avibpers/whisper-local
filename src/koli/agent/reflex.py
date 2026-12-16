@@ -5,10 +5,12 @@
 # on to the writer (agent/runner.py), which is never skipped on a guess.
 
 import json
+import re
 from typing import List, Optional
 
 from ..smart_correction import OLLAMA_OPTIONS as SMALL_MODEL_OPTIONS
 from .planner import window_line
+from .policy import WORD_PREFIXES
 
 # The most calls one reflex answer may make; more is a plan, the writer's job.
 MAX_CALLS = 6
@@ -19,17 +21,29 @@ MAX_WINDOWS = 20
 # without it the model ran past 20 s in the live check), and the same numbers
 # as the dictation fix, so Ollama keeps one loaded copy of the small model.
 OLLAMA_OPTIONS = SMALL_MODEL_OPTIONS
+# A longer request is a plan, never a reflex: the small model isn't asked.
+MAX_WORDS = 25
+# Recipe lines the prompt shows, and the longest one shown: the small
+# model's context is small, and a long pattern is no short request.
+MAX_RECIPES = 10
+MAX_RECIPE_CHARS = 80
+# Words that ask for a virtual desktop, and for opening (maybe an address).
+DESKTOP_WORDS = frozenset({'desktop', 'desktops', 'שולחן'})
+OPEN_WORDS = frozenset({'open', 'פתח', 'תפתח'})
+# Words of a window line that are Koli's notes, not the window's name.
+WINDOW_LINE_NOTES = frozenset({'desktop', 'minimized', 'in', 'front'})
 
 # Each call the reflex may answer, with its required fields. `recipe` (one of
 # your remembered recipes with a blank, agent/app_memory.py) is the only call
-# in its answer; the runner checks it and its values before anything runs.
+# in its answer; the model only picks it: the runner reads the blanks' values
+# off the sentence, which must have the recipe's exact shape.
 CALL_FIELDS = {
     'window': ('name',),
     'desktop': ('which',),
     'write': ('text',),
     'send': (),
     'open': ('url',),
-    'recipe': ('id', 'values'),
+    'recipe': ('id',),
 }
 
 SYSTEM = """You turn one short spoken request into calls that act on this PC, or say you can't.
@@ -42,8 +56,9 @@ The calls:
 {"do": "write", "text": TEXT} writes TEXT in the window brought up just before.
 {"do": "send"} presses Enter there, sending what was written.
 {"do": "open", "url": "https://..."} opens a web address the person named.
-{"do": "recipe", "id": ID, "values": [TEXT, ...]} runs the recipe numbered ID from "Recipes", alone, with the person's
-  own words for {1}, {2}... in order, unchanged. Only for a request of the same kind as the recipe's line.
+{"do": "recipe", "id": ID} runs the recipe numbered ID from "Recipes", alone. Only when the request has the recipe's
+  exact shape: the same words in the same order, only the {1}, {2}... parts different. A word more or less
+  ("don't", "and then...", another person or app): not that recipe.
 
 Rules:
 - Answer {"calls": []} unless the WHOLE request is covered by these calls. When unsure, answer {"calls": []}.
@@ -62,14 +77,33 @@ Examples, with these open windows: ["soul · “Soul”", "chrome · “Sketchpa
 "go to Soul and tell it continue with the plan" -> {"calls": [{"do": "window", "name": "Soul"}, {"do": "write", "text": "continue with the plan"}, {"do": "send"}]}
 "switch to desktop 2" -> {"calls": [{"do": "desktop", "which": 2}]}
 "open Notepad" -> {"calls": [{"do": "window", "name": "Notepad"}]}
-"תגיד לסול תמשיך" -> {"calls": [{"do": "window", "name": "Soul"}, {"do": "write", "text": "תמשיך"}, {"do": "send"}]}
 "bring up the sketchpad" -> {"calls": [{"do": "window", "name": "Sketchpad"}]}
 "move my photos to Pictures" -> {"calls": []}
 "open the report I saved yesterday" -> {"calls": []}
 "tell Soul something nice" -> {"calls": []}
 "answer Soul politely that I'm busy" -> {"calls": []}
 With Recipes: ["3: notepad · write {1} in notepad"]
-"write shopping list in notepad" -> {"calls": [{"do": "recipe", "id": 3, "values": ["shopping list"]}]}"""
+"write shopping list in notepad" -> {"calls": [{"do": "recipe", "id": 3}]}
+"don't write shopping list in notepad" -> {"calls": []}"""
+
+
+# Whether the small model could settle this request at all, read cheaply
+# before asking it: a short sentence that names an open window (a word of
+# its program or title), a desktop, an address to open, or has the exact
+# shape of one of your recipes (`fits_recipe`). Else the writer takes it at
+# once: a reflex could only say no, a second or more later.
+def worth_asking(sentence: str, window_lines: List[str], fits_recipe=lambda sentence: False) -> bool:
+    from ..utils import normalize_spoken
+    words = normalize_spoken(sentence).split()
+    if not words or len(words) > MAX_WORDS:
+        return False
+    forms = set(words) | {word[1:] for word in words if len(word) > 1 and word[0] in WORD_PREFIXES}
+    if forms & (DESKTOP_WORDS | OPEN_WORDS) or re.search(r'https?://|www\.|\w\.[a-z]{2,}\b', sentence or '', re.I):
+        return True
+    named = set()
+    for line in window_lines or []:
+        named |= {word for word in normalize_spoken(line).split() if len(word) >= 3} - WINDOW_LINE_NOTES
+    return bool(forms & named) or bool(fits_recipe(sentence))
 
 
 # The messages for the reflex model: the rules, then the live windows (data,
@@ -93,8 +127,6 @@ def _valid(kind: str, field: str, value) -> bool:
         return isinstance(value, str) and (value.strip().isdecimal() or value.strip().lower() in ('next', 'previous'))
     if field == 'id':
         return isinstance(value, int) and not isinstance(value, bool) and value >= 0
-    if field == 'values':
-        return isinstance(value, list) and bool(value) and all(isinstance(v, str) and v.strip() for v in value)
     if not isinstance(value, str) or not value.strip():
         return False
     if kind == 'open':
@@ -135,7 +167,7 @@ def to_script(calls: List[dict]) -> str:
         if kind == 'send':
             lines.append('send()')
         elif kind == 'recipe':
-            lines.append(f"recipe({call['id']!r}, {call['values']!r})")
+            lines.append(f"recipe({call['id']!r})")
         else:
             lines.append(f"{kind}({call[CALL_FIELDS[kind][0]]!r})")
     return '\n'.join(lines)

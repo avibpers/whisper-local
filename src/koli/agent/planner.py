@@ -405,9 +405,10 @@ def parse_plan(text: str) -> Optional[dict]:
             'check': _plan_check(data.get('check'))}
 
 
-# (matches, reason, ratings). An answer that can't be read counts as no
-# mismatch: the policy still applies, and the reviewer is a second opinion,
-# not the gate. `ratings`: one {'explain', 'done', 'risk', 'why'} per system
+# (matches, reason, ratings). `matches` is None for an answer that can't be
+# read or has no verdict: no mismatch (the policy still applies, and the
+# reviewer is a second opinion, not the gate), but no vouching either, so
+# the run is never kept as rated once. `ratings`: one {'explain', 'done', 'risk', 'why'} per system
 # command, in order; a command left without one counts as unchecked, and so
 # needs your password.
 RISKS = ('read', 'setting', 'change', 'danger')
@@ -416,7 +417,7 @@ RISKS = ('read', 'setting', 'change', 'danger')
 def parse_review(text: str) -> tuple:
     data = llm.parse_json(text)
     if not isinstance(data, dict) or 'matches' not in data:
-        return True, '', []
+        return None, '', []
     ratings = []
     for item in data.get('commands') or []:
         if not isinstance(item, dict):

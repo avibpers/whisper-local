@@ -444,7 +444,9 @@ def ui_reasons(op: dict) -> List[str]:
         return [f"{what}: {', '.join(found)}"]
     risk = op.get('risk')
     if op.get('live'):
-        return [f"{what}: the AI rated it risky"] if risk == 'danger' else []
+        # A recipe's value on the danger list, or typed into a command line,
+        # carries its own reason (`danger_reason`); else the AI rated it.
+        return [f"{what}: {op.get('danger_reason') or 'the AI rated it risky'}"] if risk == 'danger' else []
     # A switch, or a field whose old text Koli kept, can be put back: like a
     # move in your folders, it runs with Undo even when it changes something.
     undoable = op.get('action') == 'toggle' \
@@ -518,6 +520,48 @@ def harmless(op: dict, sentence: str = '') -> bool:
 
 # Hebrew one-letter prefixes stripped once when words are compared ("לסול").
 WORD_PREFIXES = 'והבלש'
+
+# ── Requests that only go somewhere ──
+
+# Words that ask only to bring a window, a desktop or an address up: the
+# grammar's openers, then "show me the next desktop" and its Hebrew ("עבור
+# לשולחן העבודה הבא"). "and", "it" and "close" are left out on purpose: they
+# start another part of the request.
+ROUTING_WORDS = (frozenset({w for opener in EN_OPENERS for w in opener}) | HE_OPENERS
+                 | frozenset({'show', 'me', 'the', 'a', 'my', 'please', 'window', 'app', 'desktop', 'virtual',
+                              'number', 'next', 'previous', 'one', 'two', 'three', 'four', 'five', 'six', 'seven',
+                              'eight', 'nine', 'ten', 'first', 'second', 'third', 'fourth', 'fifth',
+                              'תביא', 'הבא', 'הקודם', 'שולחן', 'עבודה', 'מספר', 'בבקשה', 'תראה', 'לי', 'את', 'אל',
+                              'חלון', 'אחד', 'אחת', 'שתיים', 'שניים', 'שתים', 'שלוש', 'ארבע', 'חמש'}))
+
+
+# A spoken word and the word under its Hebrew prefix ("לשולחן" → "שולחן").
+def _with_prefix_cut(word: str) -> set:
+    return {word, word[1:]} if len(word) > 1 and word[0] in WORD_PREFIXES else {word}
+
+
+# Whether reflex calls that only bring things up (window, desktop, open)
+# cover the whole sentence: every word said is a routing word, a number, or
+# a word of a window or address the calls name, and every named window's
+# words were said. "go to Soul and close it" with only window("Soul") is
+# more than the calls do: False, and the writer takes it.
+def routing_only(calls: List[dict], sentence: str) -> bool:
+    from ..utils import normalize_spoken
+    said = [_with_prefix_cut(word) for word in normalize_spoken(sentence).split()]
+    said_forms = set().union(*said) if said else set()
+    named = set()
+    for call in calls:
+        if call.get('do') == 'window':
+            words = normalize_spoken(str(call.get('name') or '')).split()
+            if not words or not set(words) <= said_forms:
+                return False
+            named |= set(words)
+        elif call.get('do') == 'open':
+            named |= set(re.findall(r'\w+', str(call.get('url') or '').lower()))
+        elif call.get('do') != 'desktop':
+            return False
+    return bool(said) and all(forms & (ROUTING_WORDS | named) or any(form.isdigit() for form in forms)
+                              for forms in said)
 MIN_SHARED_WORD = 3            # letters
 # Words every sentence has, so they never make a control "named": the function
 # words of app_steps' NOT_A_SITE_NAME and _COMMON (kept here, as app_steps

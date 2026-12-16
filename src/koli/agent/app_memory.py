@@ -83,12 +83,9 @@ class AppMemory:
         entries = self.entries()
         for index in range(len(entries) - 1, -1, -1):
             entry = entries[index]
-            if not isinstance(entry, dict):
+            if not _runnable_slots(entry):
                 continue
-            slots = entry.get('slots')
-            if not entry.get('worked') or not isinstance(slots, dict) or not slots.get('steps') \
-                    or not isinstance(slots.get('pattern'), str):
-                continue
+            slots = entry['slots']
             key = (str(entry.get('app', '')).lower(), slots['pattern'].lower())
             if key in seen:
                 continue
@@ -105,8 +102,7 @@ class AppMemory:
         if isinstance(entry_id, bool) or not isinstance(entry_id, int) or not 0 <= entry_id < len(entries):
             return None
         entry = entries[entry_id]
-        slots = entry.get('slots') if isinstance(entry, dict) else None
-        if not isinstance(slots, dict) or not entry.get('worked') or slots.get('pattern') != pattern \
+        if not _runnable_slots(entry) or entry['slots']['pattern'] != pattern \
                 or str(entry.get('app', '')).lower() != app.lower():
             return None
         return entry
@@ -115,15 +111,19 @@ class AppMemory:
 
     # One finished request: `steps` as {'action', 'name', 'role', 'text'?,
     # 'option'?, 'risk'?}; `worked` when it ended done; `stuck` says why not.
-    def add(self, app: str, sentence: str, steps: List[dict], worked: bool, stuck: str = '', answer: str = ''):
+    # `whole_request`: these steps did all of it from the start (no plan's
+    # steps before them, no app a script opened): only then may they become a
+    # recipe with a blank, which replays them alone for a new sentence.
+    def add(self, app: str, sentence: str, steps: List[dict], worked: bool, stuck: str = '', answer: str = '',
+            whole_request: bool = False):
         entry = {'app': app, 'said': sentence, 'steps': steps, 'worked': worked, 'at': time.time()}
         if stuck:
             entry['stuck'] = stuck
         if answer:
             entry['answer'] = answer[:200]
-        slots = with_slots(sentence, steps) if worked else None
+        slots = with_slots(sentence, steps) if worked and whole_request else None
         if slots:
-            entry['slots'] = slots
+            entry['slots'] = {**slots, 'whole_request': True}
         with self._lock:
             entries = self.entries()
             key = normalize(sentence)
@@ -145,13 +145,25 @@ class AppMemory:
 _SLOT = re.compile(r'\{(\d+)\}')
 
 
+# Whether an entry holds a recipe with a blank that may run: it worked, has
+# a pattern and steps, and was marked as a run of the whole request (an
+# entry without the mark may have left a plan's earlier steps out).
+def _runnable_slots(entry) -> bool:
+    slots = entry.get('slots') if isinstance(entry, dict) else None
+    return (isinstance(slots, dict) and bool(entry.get('worked')) and bool(slots.get('steps'))
+            and isinstance(slots.get('pattern'), str) and slots.get('whole_request') is True)
+
+
 # The request and its steps with the changing text left blank: for "write
 # hello world in notepad" done with a set_text of "hello world",
 # {'pattern': 'write {1} in notepad', 'steps': [set_text "{1}"]}. A step's text
 # or option of 3 characters or more that is a whole-word part of the sentence
 # (ignoring case) becomes a blank, numbered in the order of the sentence. A
 # step's name never does: a control's name is the path, not the input. None
-# when no step's text is in the sentence, or the sentence is only blanks.
+# when no step's text is in the sentence, the sentence is only blanks, or a
+# step that stays fixed holds a word of a blank (search "Dana", then click
+# "Dana Cohen": that click depends on the value, and replayed for another
+# name it would pick the same person).
 def with_slots(sentence: str, steps: List[dict]) -> Optional[dict]:
     sentence = ' '.join((sentence or '').split())
     wanted = {}                                  # lower-cased text → the text
@@ -183,9 +195,28 @@ def with_slots(sentence: str, steps: List[dict]) -> Optional[dict]:
     def blank(value):
         key = ' '.join(value.split()).lower() if isinstance(value, str) else ''
         return '{%d}' % number[key] if key in number else value
-    return {'pattern': pattern,
-            'steps': [{**step, **{field: blank(step[field]) for field in ('text', 'option') if field in step}}
-                      for step in steps]}
+    blanked = [{**step, **{field: blank(step[field]) for field in ('text', 'option') if field in step}}
+               for step in steps]
+    if _fixed_text_holds_a_blank(blanked, order):
+        return None
+    return {'pattern': pattern, 'steps': blanked}
+
+
+# Fields of a step that say what it is, never what it acts on.
+_NOT_FIXED_TEXT = ('action', 'role', 'risk')
+
+
+# Whether a step's fixed text (its control's name, a text or option that
+# stayed as it was, a drop target...) shares a word with a blank's value.
+def _fixed_text_holds_a_blank(blanked_steps: List[dict], values: List[str]) -> bool:
+    value_words = set().union(*(_words(value) for value in values))
+    for step in blanked_steps:
+        for field, text in step.items():
+            if field in _NOT_FIXED_TEXT or not isinstance(text, str) or _SLOT.fullmatch(text):
+                continue
+            if _words(text) & value_words:
+                return True
+    return False
 
 
 # How many blanks a recipe's pattern has.
@@ -206,28 +237,57 @@ def fill(entry: dict, values: List[str]) -> List[dict]:
             for step in (entry.get('slots') or {}).get('steps') or []]
 
 
-# The model's values as the person's own words: each value's words must
-# appear in the request, one after another and in the order of the blanks, and
-# each comes back as the request wrote it ("Shopping List!" stays as said).
-# None when a value is empty or has a word that isn't in the request there:
-# the model never invents the text.
-def values_from_sentence(sentence: str, values) -> Optional[List[str]]:
-    if not isinstance(values, list) or not values:
-        return None
-    tokens = [(m.group().lower(), m.start(), m.end()) for m in re.finditer(r'\w+', sentence or '')]
-    taken, found = 0, []
-    for value in values:
-        words = re.findall(r'\w+', value.lower()) if isinstance(value, str) else []
+# Spaces and spoken punctuation around a blank's value, never part of it.
+EDGE_PUNCTUATION = ' \t\n.,!?;:'
+
+
+# The pattern as a regular expression over a spoken sentence: its fixed
+# words literally, in order, with anything but letters and digits between
+# them, and each blank one group. `lazy`: each blank takes as few words as
+# it can (else as many).
+def _pattern_regex(pattern: str, lazy: bool) -> tuple:
+    parts = _SLOT.split(pattern)              # fixed text, blank number, fixed text, ...
+    regex, numbers = r'^\W*', []
+    for index, part in enumerate(parts):
+        if index % 2:
+            regex += r'(.+?)' if lazy else r'(.+)'
+            numbers.append(int(part))
+            continue
+        words = re.findall(r'\w+', part)
         if not words:
+            if 0 < index < len(parts) - 1:
+                regex += r'\W+'              # two blanks side by side
+            continue
+        fixed = r'\W+'.join(re.escape(word) for word in words)
+        regex += (r'\W+' if index > 0 else '') + fixed + (r'\W+' if index < len(parts) - 1 else '')
+    return re.compile(regex + r'\W*$', re.IGNORECASE), numbers
+
+
+# The values for a recipe's blanks, read off the sentence: the whole sentence
+# must have the pattern's shape (its fixed words all there, in place, nothing
+# before or after: "don't write X in notepad" and "write X in notepad and
+# email it" don't fit "write {1} in notepad"). Each value comes back as said
+# ("Shopping List"), in the order of the blank numbers. None when the
+# sentence doesn't fit, a blank would be empty, or the blanks could be split
+# two ways ("send go to the shop to Dana" for "send {1} to {2}"): a guess.
+def values_from_pattern(pattern: str, sentence: str) -> Optional[List[str]]:
+    if not isinstance(pattern, str) or not _SLOT.search(pattern) or not (sentence or '').strip():
+        return None
+    readings = []
+    for lazy in (True, False):
+        regex, numbers = _pattern_regex(pattern, lazy)
+        found = regex.match(sentence)
+        if not found:
             return None
-        for start in range(taken, len(tokens) - len(words) + 1):
-            if [token[0] for token in tokens[start:start + len(words)]] == words:
-                found.append(sentence[tokens[start][1]:tokens[start + len(words) - 1][2]])
-                taken = start + len(words)
-                break
-        else:
+        values = [value.strip(EDGE_PUNCTUATION) for value in found.groups()]
+        if not all(re.search(r'\w', value) for value in values):
             return None
-    return found
+        by_number = {}
+        for number, value in zip(numbers, values):
+            if by_number.setdefault(number, value) != value:
+                return None                    # the same blank twice, two texts
+        readings.append([by_number[number] for number in sorted(by_number)])
+    return readings[0] if readings[0] == readings[1] else None
 
 
 # How a past entry reads to the AI: "play daily mix 6 on spotify → click link

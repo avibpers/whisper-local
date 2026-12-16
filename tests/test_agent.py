@@ -2190,6 +2190,24 @@ class RouterTests(AgentTestCase):
         self.assertEqual(self.backend.ran, ['Get-Date', 'Get-Date'])
         self.assertEqual((runner.speed, self.events[-1]['speed']), ('reflex', 'reflex'))
 
+    # A reviewer answer with no "matches" can't vouch for the plan: it runs
+    # by the policy as before, but is never kept as rated once.
+    def test_a_review_without_matches_is_not_kept(self):
+        from koli.agent import planner
+        from koli.agent.runner import RAN
+        self.assertIsNone(planner.parse_review('{"reason": "x"}')[0])
+        self.assertIsNone(planner.parse_review('not json')[0])
+        self.assertIs(planner.parse_review('{"matches": true}')[0], True)
+        self.assertIs(planner.parse_review('{"matches": false}')[0], False)
+        self.file(self.downloads, 'a.jpg')
+        approval = FakeApproval()
+        runner = self.planned("move(find_files('downloads'), 'pictures')", approval=approval,
+                              review={'reason': 'no verdict'})
+        self.assertEqual(runner.handle('move my downloads to pictures'), RAN)
+        self.assertEqual(self.models, ['writer', 'reviewer'])
+        self.assertEqual(approval.asked, 0, 'no password: the gate is the same')
+        self.assertIsNone(self.known().get('move my downloads to pictures'))
+
     # The stored script now does something else: the reviewer rates it again,
     # and the new rating replaces the old one.
     def test_changed_operations_are_reviewed_again(self):
@@ -2425,11 +2443,11 @@ class ReflexTests(AgentTestCase):
         self.assertEqual(reflex.parse(dumps({'calls': [{'do': 'send'}] * 6})), [{'do': 'send'}] * 6)
         self.assertEqual(reflex.parse(dumps({'calls': [{'do': 'desktop', 'which': 2}]})),
                          [{'do': 'desktop', 'which': 2}])
-        recipe = [{'do': 'recipe', 'id': 3, 'values': ['hi']}]
+        recipe = [{'do': 'recipe', 'id': 3}]
         self.assertEqual(reflex.parse(dumps({'calls': recipe})), recipe)
-        for bad in ({'id': '3', 'values': ['hi']}, {'id': True, 'values': ['hi']}, {'id': 3, 'values': []},
-                    {'id': 3, 'values': {'text': 'hi'}}, {'id': 3, 'values': [' ']}, {'id': 3, 'values': [4]},
-                    {'id': 3}):
+        self.assertEqual(reflex.parse(dumps({'calls': [{'do': 'recipe', 'id': 3, 'values': ['x']}]})), recipe,
+                         'values the model adds are dropped: the sentence gives them')
+        for bad in ({'id': '3'}, {'id': True}, {'id': -1}, {}):
             self.assertIsNone(reflex.parse(dumps({'calls': [{'do': 'recipe', **bad}]})), bad)
 
     def test_to_script_quotes_every_argument(self):
@@ -2452,6 +2470,8 @@ class ReflexTests(AgentTestCase):
         self.assertNotIn('“W20”', many, 'the most recent windows only: the context is small')
         self.assertIn('own words', text)
         self.assertEqual(sent[-1]['role'], 'user')
+        self.assertNotIn('לסול', sent[0]['content'], 'no example whose English window name the Hebrew never says')
+        self.assertIn('exact shape', sent[0]['content'])
 
     def test_reflex_runs_without_the_writer(self):
         from koli.agent.runner import RAN
@@ -2498,11 +2518,12 @@ class ReflexTests(AgentTestCase):
         self.assertEqual(self.backend.opened, ['https://sketch.io/sketchpad/'])
 
     # No such window, or two that fit alike: nothing runs, nothing is said.
+    # A name no open window has isn't even sent to the small model.
     def test_reflex_with_no_window_or_two_goes_to_the_writer(self):
-        for name in ('Spotify', "Dave's Studio"):
+        for name, models in (('Spotify', ['writer']), ("Dave's Studio", ['reflex', 'writer'])):
             runner = self.reflexed([{'do': 'window', 'name': name}], understood=False)
             runner.handle(f'go to {name}')
-            self.assertEqual(self.models, ['reflex', 'writer'], name)
+            self.assertEqual(self.models, models, name)
             self.assertNotIn('failed', self.phases(), name)
             self.assertEqual(getattr(self.backend, 'fronted', []), [], name)
 
@@ -2529,17 +2550,18 @@ class ReflexTests(AgentTestCase):
         from koli.agent.app_memory import AppMemory
         memory = AppMemory(self.home / 'agent')
         memory.add('Notepad', sentence, [{'action': 'set_text', 'name': 'Text editor', 'role': 'textfield',
-                                          'text': text, 'risk': 'change'}], worked=True, answer='Wrote hello world')
+                                          'text': text, 'risk': 'change'}], worked=True, answer='Wrote hello world',
+                   whole_request=True)
         return memory
 
-    def recipe_call(self, values, sentence, entry_id=0, extra=()):
-        runner = self.reflexed([{'do': 'recipe', 'id': entry_id, 'values': values}, *extra], understood=False)
+    def recipe_call(self, sentence, entry_id=0, extra=(), approval=None):
+        runner = self.reflexed([{'do': 'recipe', 'id': entry_id}, *extra], understood=False, approval=approval)
         return runner, runner.handle(sentence)
 
     def test_the_reflex_model_runs_a_recipe_with_a_new_value_and_no_other_call(self):
         from koli.agent.runner import RAN
         self.remember_notepad()
-        runner, outcome = self.recipe_call(['shopping list'], 'write shopping list in notepad')
+        runner, outcome = self.recipe_call('write shopping list in notepad')
         self.assertEqual((outcome, self.models), (RAN, ['reflex']), 'no writer, no reviewer, no loop')
         self.assertIn('0: Notepad · write {1} in notepad', self.reflex_sent[-1]['content'])
         self.assertIn(('textfield', 'Text editor', 'shopping list'), self.apps.controls['Notepad'])
@@ -2548,34 +2570,49 @@ class ReflexTests(AgentTestCase):
         from koli.agent.app_memory import AppMemory
         self.assertTrue(AppMemory(self.home / 'agent').recipe('Notepad', 'write shopping list in notepad'))
 
-    def test_values_that_are_not_the_requests_words_or_the_wrong_count_go_to_the_writer(self):
+    # The model only picks the recipe; the sentence must have its exact shape.
+    # "don't …" and "… and email it to Dana" are other requests: the writer's.
+    def test_a_recipe_runs_only_for_a_sentence_of_its_own_shape(self):
         self.remember_notepad()
-        for values, sentence in ((['milk and eggs'], 'write shopping list in notepad'),   # invented
-                                 (['shopping', 'list'], 'write shopping list in notepad'),    # wrong length
-                                 ([], 'write shopping list in notepad'),
-                                 (['list shopping'], 'write shopping list in notepad')):      # not in order
-            runner, _ = self.recipe_call(values, sentence)
-            self.assertEqual(self.models[:2], ['reflex', 'writer'], values)
-            self.assertNotIn(('textfield', 'Text editor', values[0] if values else ''), self.apps.controls['Notepad'])
-        runner, _ = self.recipe_call(['shopping list'], 'write shopping list in notepad', entry_id=7)
+        for sentence in ("don't write shopping list in notepad",
+                         'write shopping list in notepad and email it to Dana',
+                         'please write shopping list in notepad now'):
+            runner, _ = self.recipe_call(sentence)
+            self.assertEqual(self.models[:2], ['reflex', 'writer'], sentence)
+            self.assertEqual([c for c in self.apps.controls['Notepad'] if c[1] == 'Text editor'],
+                             [('textfield', 'Text editor', 'old text')], sentence)
+            self.assertNotIn('working', self.phases(), sentence)
+        runner, _ = self.recipe_call('write shopping list in notepad', entry_id=7)
         self.assertEqual(self.models[:2], ['reflex', 'writer'], 'an id it was not shown')
-        runner, _ = self.recipe_call(['shopping list'], 'write shopping list in notepad',
-                                     extra=[{'do': 'send'}])
+        runner, _ = self.recipe_call('write shopping list in notepad', extra=[{'do': 'send'}])
         self.assertEqual(self.models[:2], ['reflex', 'writer'], 'a recipe is the only call')
+
+    # A recipe whose steps want a blank its pattern lacks: the writer, no error.
+    def test_a_recipe_with_a_blank_its_pattern_lacks_goes_to_the_writer(self):
+        import json
+        memory = self.remember_notepad()
+        entries = memory.entries()
+        entries[0]['slots']['steps'][0]['text'] = '{2}'
+        memory.path.write_text(json.dumps(entries), encoding='utf-8')
+        runner, _ = self.recipe_call('write shopping list in notepad')
+        self.assertEqual(self.models[:2], ['reflex', 'writer'])
+        self.assertNotIn('failed', self.phases())
 
     def test_a_recipe_whose_app_is_closed_goes_to_the_writer(self):
         self.remember_notepad()
         del self.apps.controls['Notepad']
-        self.recipe_call(['shopping list'], 'write shopping list in notepad')
+        self.recipe_call('write shopping list in notepad')
         self.assertEqual(self.models[:2], ['reflex', 'writer'])
 
     # A control that is gone before anything changed: the writer takes over.
     def test_a_recipe_that_changed_nothing_hands_on_to_the_writer(self):
         self.remember_notepad()
         self.apps.controls['Notepad'] = [c for c in self.apps.controls['Notepad'] if c[1] != 'Text editor']
-        runner, _ = self.recipe_call(['shopping list'], 'write shopping list in notepad')
+        runner, _ = self.recipe_call('write shopping list in notepad')
         self.assertEqual(self.models[:2], ['reflex', 'writer'])
         self.assertEqual(runner.speed, 'plan')
+        before_writer = self.phases()[:self.phases().index('not_understood')]
+        self.assertNotIn('working', before_writer, 'nothing said about a recipe that never ran')
 
     # After a step already wrote something, never the writer: it says so.
     def test_a_recipe_that_stopped_after_a_change_is_not_redone(self):
@@ -2585,8 +2622,9 @@ class ReflexTests(AgentTestCase):
         memory.add('Notepad', 'write hello world in notepad',
                    [{'action': 'set_text', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world',
                      'risk': 'change'},
-                    {'action': 'click', 'name': 'Gone button', 'role': 'button', 'risk': 'change'}], worked=True)
-        runner, outcome = self.recipe_call(['shopping list'], 'write shopping list in notepad')
+                    {'action': 'click', 'name': 'Gone button', 'role': 'button', 'risk': 'change'}], worked=True,
+                   whole_request=True)
+        runner, outcome = self.recipe_call('write shopping list in notepad')
         self.assertEqual((outcome, self.models), (FAILED, ['reflex']))
         self.assertIn(('textfield', 'Text editor', 'shopping list'), self.apps.controls['Notepad'])
         self.assertIn("couldn't finish", self.events[-1]['text'])
@@ -2599,17 +2637,16 @@ class ReflexTests(AgentTestCase):
         memory = self.remember_notepad()
         memory.add('Notepad', 'type hello world in notepad',
                    [{'action': 'type', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world',
-                     'risk': 'change'}], worked=True)
+                     'risk': 'change'}], worked=True, whole_request=True)
         listed = [r for r in memory.slotted() if r['id'] == 1]
         self.assertEqual(listed[0]['pattern'], 'type {1} in notepad')
-        runner = self.reflexed([{'do': 'recipe', 'id': 1, 'values': ['shopping list']}], understood=False)
+        runner = self.reflexed([{'do': 'recipe', 'id': 1}], understood=False)
         self.assertEqual(runner.handle('type shopping list in notepad'), RAN)
         self.assertIn(('type', 'Notepad', 'Text editor', 'shopping list'), self.apps.done)
         # A danger word in typed text asks, as for set_text.
         approval = FakeApproval()
         newest = next(r['id'] for r in memory.slotted() if r['pattern'] == 'type {1} in notepad')
-        runner = self.reflexed([{'do': 'recipe', 'id': newest, 'values': ['delete everything']}], understood=False,
-                               approval=approval)
+        runner = self.reflexed([{'do': 'recipe', 'id': newest}], understood=False, approval=approval)
         runner.handle('type delete everything in notepad')
         self.assertGreaterEqual(approval.asked, 1)
         self.assertNotIn(('type', 'Notepad', 'Text editor', 'delete everything'), self.apps.done)
@@ -2622,27 +2659,140 @@ class ReflexTests(AgentTestCase):
         AppMemory(self.home / 'agent').add(
             'cmd', 'run hello world in cmd',
             [{'action': 'set_text', 'name': 'Command line', 'role': 'textfield', 'text': 'hello world',
-              'risk': 'change'}], worked=True)
+              'risk': 'change'}], worked=True, whole_request=True)
         approval = FakeApproval()
-        runner = self.reflexed([{'do': 'recipe', 'id': 0, 'values': ['dir']}], understood=False, approval=approval)
+        runner = self.reflexed([{'do': 'recipe', 'id': 0}], understood=False, approval=approval)
         runner.handle('run dir in cmd')
         self.assertGreaterEqual(approval.asked, 1, 'asked for the password')
         self.assertEqual(self.models, ['reflex'])
         self.assertNotIn(('set-value', 'cmd', 'Command line', 'dir'), self.apps.done)
+        reasons = next(e for e in self.events if e['phase'] == 'approve')['reasons']
+        self.assertIn('command line', ' '.join(reasons))
+        self.assertNotIn('the AI rated it risky', ' '.join(reasons), 'the real reason, not the AI')
         approval = FakeApproval(answers=[(True, 'koli approve blue')] * 3)
-        runner = self.reflexed([{'do': 'recipe', 'id': 0, 'values': ['dir']}], understood=False, approval=approval)
+        runner = self.reflexed([{'do': 'recipe', 'id': 0}], understood=False, approval=approval)
         self.assertEqual(runner.handle('run dir in cmd'), RAN, 'it works with approval')
 
     # What it types is read against the danger list, as the loop's steps are.
     def test_a_recipe_value_on_the_danger_list_asks_first(self):
         self.remember_notepad()
         approval = FakeApproval()               # nobody says the password
-        runner = self.reflexed([{'do': 'recipe', 'id': 0, 'values': ['delete everything']}], understood=False,
-                               approval=approval)
+        runner = self.reflexed([{'do': 'recipe', 'id': 0}], understood=False, approval=approval)
         runner.handle('write delete everything in notepad')
         self.assertGreaterEqual(approval.asked, 1, 'the password gate was asked')
         self.assertNotIn(('textfield', 'Text editor', 'delete everything'), self.apps.controls['Notepad'])
         self.assertEqual(self.models, ['reflex'])
+        reasons = next(e for e in self.events if e['phase'] == 'approve')['reasons']
+        self.assertNotIn('the AI rated it risky', ' '.join(reasons), 'the danger word is the reason')
+
+    # Approved once, a danger word in the blank doesn't make the recipe's step
+    # dangerous for the next, harmless value.
+    def test_a_filled_value_s_danger_is_not_stored_in_the_recipe(self):
+        from koli.agent.app_memory import AppMemory
+        from koli.agent.runner import RAN
+        self.remember_notepad()
+        approval = FakeApproval(answers=[(True, 'koli approve blue')] * 3)
+        runner = self.reflexed([{'do': 'recipe', 'id': 0}], understood=False, approval=approval)
+        self.assertEqual(runner.handle('write delete everything in notepad'), RAN)
+        stored = AppMemory(self.home / 'agent').recipe('Notepad', 'write delete everything in notepad')
+        self.assertEqual(stored['steps'][0]['risk'], 'change')
+
+    # A harmless press the recipe made, then a step that failed: the press
+    # counts as a change (Play twice pauses), so the writer doesn't redo it.
+    def test_a_recipe_press_then_a_failed_step_is_not_redone(self):
+        from koli.agent.app_memory import AppMemory
+        from koli.agent.runner import FAILED
+        self.apps.controls['Notepad'].append(('button', 'Shopping', None))
+        AppMemory(self.home / 'agent').add(
+            'Notepad', 'write hello world in notepad',
+            [{'action': 'click', 'name': 'Shopping', 'role': 'button', 'risk': 'read'},
+             {'action': 'set_text', 'name': 'Gone field', 'role': 'textfield', 'text': 'hello world',
+              'risk': 'change'}], worked=True, whole_request=True)
+        runner, outcome = self.recipe_call('write shopping list in notepad')
+        self.assertEqual((outcome, self.models), (FAILED, ['reflex']))
+        self.assertIn(('click', 'Notepad', 'Shopping'), self.apps.done)
+
+    # Only window or desktop calls: settled by the reflex only when every
+    # word said is a routing word or the window's name. "and close it" is
+    # more than the calls do: the writer takes the whole request.
+    def test_a_window_only_answer_must_cover_every_word(self):
+        from koli.agent.runner import RAN
+        self.backend.desktop_position = (1, 2)      # read with the first picture of the windows
+        runner = self.reflexed([{'do': 'window', 'name': 'Soul'}], understood=False)
+        runner.handle('go to Soul and close it')
+        self.assertEqual(self.models, ['reflex', 'writer'])
+        self.assertEqual(getattr(self.backend, 'fronted', []), [])
+        runner = self.reflexed([{'do': 'window', 'name': 'Soul'}])
+        self.assertEqual(runner.handle('please go to the Soul window'), RAN)
+        self.assertEqual(self.models, ['reflex'])
+        runner = self.reflexed([{'do': 'window', 'name': 'Notepad'}], understood=False)
+        runner.handle('go to Soul')
+        self.assertEqual(self.models, ['reflex', 'writer'], "the window it names isn't the one said")
+        runner = self.reflexed([{'do': 'desktop', 'which': 2}])
+        self.assertEqual(runner.handle('switch to desktop 2'), RAN)
+        self.assertEqual(self.models, ['reflex'])
+        runner = self.reflexed([{'do': 'desktop', 'which': 2}], understood=False)
+        runner.handle('switch to desktop 2 and delete my files')
+        self.assertEqual(self.models, ['reflex', 'writer'])
+
+    def test_the_routing_check(self):
+        from koli.agent import policy
+        window = lambda name: [{'do': 'window', 'name': name}]
+        self.assertTrue(policy.routing_only(window('Soul'), 'Go to Soul.'))
+        self.assertTrue(policy.routing_only(window('Soul'), 'bring up soul please'))
+        self.assertTrue(policy.routing_only(window('Soul'), 'תעבור לSoul'))
+        self.assertTrue(policy.routing_only([{'do': 'desktop', 'which': 'next'}], 'עבור לשולחן העבודה הבא'))
+        self.assertTrue(policy.routing_only([{'do': 'open', 'url': 'https://sketch.io/sketchpad/'}], 'open sketch'))
+        self.assertFalse(policy.routing_only(window('Soul'), 'go to Soul and close it'))
+        self.assertFalse(policy.routing_only(window('Soul'), 'go to'), "the window's name isn't said")
+        self.assertFalse(policy.routing_only(window('Soul'), 'go to Soul and tell it continue'))
+        self.assertFalse(policy.routing_only([{'do': 'open', 'url': 'https://sketch.io/'}], 'open sketch and delete it'))
+
+    # Long sentences and ones naming no open window, desktop, address or
+    # recipe never reach the small model: it could only say no, seconds later.
+    def test_the_reflex_is_skipped_where_it_cannot_help(self):
+        long = 'go to Soul and tell it ' + ' '.join(['continue'] * 30)
+        runner = self.reflexed(self.TELL, understood=False)
+        runner.handle(long)
+        self.assertEqual(self.models, ['writer'])
+        runner = self.reflexed(self.TELL, understood=False)
+        runner.handle('what is the weather tomorrow')
+        self.assertEqual(self.models, ['writer'])
+        for sentence in ('go to Soul', 'switch to desktop 2', 'open https://example.com', 'open sketch'):
+            runner = self.reflexed([], understood=False)
+            runner.handle(sentence)
+            self.assertEqual(self.models[0], 'reflex', sentence)
+
+    # Recipe lines are capped: a long pattern isn't shown, and only a few are.
+    def test_recipe_lines_are_capped(self):
+        from koli.agent import reflex
+        from koli.agent.app_memory import AppMemory
+        memory = AppMemory(self.home / 'agent')
+        for n in range(reflex.MAX_RECIPES + 3):
+            memory.add('Notepad', f'write hello world in notepad page{n}',
+                       [{'action': 'set_text', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world'}],
+                       worked=True, whole_request=True)
+        memory.add('Notepad', 'write hello world in notepad ' + 'x' * 90,
+                   [{'action': 'set_text', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world'}],
+                   worked=True, whole_request=True)
+        self.reflexed([]).handle('write shopping list in notepad')
+        shown = self.reflex_sent[-1]['content'].split('Recipes:\n', 1)[1].split('\n\nRequest:', 1)[0].splitlines()
+        self.assertEqual(len(shown), reflex.MAX_RECIPES)
+        self.assertTrue(all(len(line) <= reflex.MAX_RECIPE_CHARS for line in shown))
+        self.assertNotIn('x' * 90, self.reflex_sent[-1]['content'])
+
+    # Enter pressed on what is already in the field is no text you said: the
+    # password would guard it, so the writer takes the request alone.
+    def test_a_reflex_send_that_needs_the_password_goes_to_the_writer_alone(self):
+        approval = FakeApproval(answers=[(True, '')])
+        runner = self.reflexed([{'do': 'window', 'name': 'Soul'}, {'do': 'send'}], understood=False,
+                               approval=approval)
+        runner.handle('go to Soul and send it')
+        self.assertEqual(self.models, ['reflex', 'writer'])
+        self.assertEqual(approval.asked, 0)
+        self.assertNotIn('approve', self.phases())
+        self.assertEqual(getattr(self.backend, 'entered', 0), 0)
+        self.assertEqual(getattr(self.backend, 'fronted', []), [])
 
     def test_no_reflex_model_set(self):
         runner = self.reflexed(self.TELL, model='')
@@ -2787,6 +2937,25 @@ class AppStepsTests(AgentTestCase):
             return FakeResult(dumps(writer))
         runner.complete = complete
         return runner
+
+    # A loop that went on from a plan's steps (or an app the plan opened)
+    # recorded only its own part: no recipe with a blank is made of it, or it
+    # would replay without the plan's steps. A fresh run makes one.
+    def test_a_run_after_a_plan_makes_no_recipe_with_a_blank(self):
+        from koli.agent.app_memory import AppMemory
+        from koli.agent.runner import RAN
+        write = [{'steps': [('write', 'Text editor', {'text': 'hello world', 'risk': 'change'})], 'final': 'Wrote it'}]
+        for kwargs in ({'done': ['Brought up “Notes - Notepad”']}, {'opened': True}):
+            (self.home / 'agent' / 'app_memory.json').unlink(missing_ok=True)
+            runner = self.stepper(list(write))
+            self.assertEqual(runner._in_app('write hello world in notepad', 'Notepad', **kwargs), RAN)
+            memory = AppMemory(self.home / 'agent')
+            self.assertTrue(memory.recipe('Notepad', 'write hello world in notepad'), kwargs)
+            self.assertEqual(memory.slotted(), [], kwargs)
+        (self.home / 'agent' / 'app_memory.json').unlink(missing_ok=True)
+        runner = self.stepper(list(write))
+        self.assertEqual(runner._in_app('write hello world in notepad', 'Notepad'), RAN)
+        self.assertEqual([r['pattern'] for r in AppMemory(self.home / 'agent').slotted()], ['write {1} in notepad'])
 
     def test_a_playlist_is_played_in_two_rounds_and_remembered(self):
         from koli.agent.app_memory import AppMemory

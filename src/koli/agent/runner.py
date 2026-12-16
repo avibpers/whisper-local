@@ -337,14 +337,27 @@ class AgentRunner:
 
     # The small local model's calls for a short request, run with no writer
     # and no reviewer. None hands the request to the writer, with nothing
-    # said and nothing run: the model unsure, unreachable or slow, an answer
-    # that doesn't parse, no such window or two alike, or anything the
-    # reviewer would look at or the password would guard.
+    # said and nothing run: a request the model couldn't settle (long, or
+    # naming no open window, desktop, address or recipe: not even asked),
+    # the model unsure, unreachable or slow, an answer that doesn't parse,
+    # calls that only bring things up but leave words of the request undone,
+    # no such window or two alike, or anything the reviewer would look at or
+    # the password would guard.
     def _run_reflex(self, sentence: str, windows: List[str], other_apps: str) -> Optional[str]:
         started = time.monotonic()
-        # Recipes with a blank only where apps can be worked in at all.
-        recipes = self.memory.slotted() if other_apps == 'available' else []
-        lines = [f"{recipe['id']}: {recipe['app']} · {recipe['pattern']}" for recipe in recipes]
+        # Recipes with a blank only where apps can be worked in at all; a
+        # few short lines, as the small model's context is small.
+        recipes = []
+        for recipe in self.memory.slotted() if other_apps == 'available' else []:
+            recipe['line'] = f"{recipe['id']}: {recipe['app']} · {recipe['pattern']}"
+            if len(recipe['line']) <= reflex.MAX_RECIPE_CHARS:
+                recipes.append(recipe)
+        recipes = recipes[:reflex.MAX_RECIPES]
+        lines = [recipe['line'] for recipe in recipes]
+        fits_recipe = lambda said: any(app_memory.values_from_pattern(recipe['pattern'], said) for recipe in recipes)
+        if not reflex.worth_asking(sentence, windows, fits_recipe):
+            logger.info("AI action: no reflex for this request (long, or no window, desktop, address or recipe in it)")
+            return None
         try:
             with self.watch.stage('route'):
                 result = self.complete('reflex', reflex.messages(sentence, windows, lines), json=True,
@@ -359,6 +372,11 @@ class AgentRunner:
             return None
         if any(call['do'] == 'recipe' for call in calls):
             return self._run_recipe(sentence, calls, recipes)
+        if not any(call['do'] in ('write', 'send') for call in calls) and not policy.routing_only(calls, sentence):
+            # Only window, desktop or address calls, on the model's word: the
+            # request must say nothing more than they do.
+            logger.info("AI action: the reflex only brings things up, but the request says more; the writer takes it")
+            return None
         self.speed = 'reflex'
         outcome = self._run_script(reflex.to_script(calls), sentence, '', '', review=False, hold_final=True,
                                    hand_over=True)
@@ -370,21 +388,28 @@ class AgentRunner:
 
     # A recipe with a blank (agent/app_memory.py) the small model chose, run
     # with the person's own words in the blank: the steps that worked in the
-    # app, no writer. None (the writer takes it, nothing was done) when the
-    # model chose it with other calls, one it wasn't shown, or values that
-    # aren't words of the request or don't fit the blanks, or the app isn't open.
+    # app, no writer. The model only picks the recipe; the values are read off
+    # the sentence, which must have the recipe's exact shape. None (the writer
+    # takes it, nothing was done) when the model chose it with other calls,
+    # one it wasn't shown, the sentence doesn't have its shape, a step wants a
+    # blank the pattern lacks, or the app isn't open.
     def _run_recipe(self, sentence: str, calls: List[dict], recipes: List[dict]) -> Optional[str]:
         call = calls[0]
         listed = next((recipe for recipe in recipes if recipe['id'] == call['id']), None) if len(calls) == 1 else None
         entry = self.memory.slot_entry(listed['id'], listed['pattern'], listed['app']) if listed else None
-        values = app_memory.values_from_sentence(sentence, call['values']) if entry else None
+        values = app_memory.values_from_pattern(entry['slots']['pattern'], sentence) if entry else None
         if values is None or len(values) != app_memory.slot_count(entry):
             logger.info("AI action: the recipe doesn't fit the request; the writer takes it")
+            return None
+        try:
+            steps = app_memory.fill(entry, values)
+        except ValueError as e:
+            logger.info(f"AI action: the recipe's steps don't fit its pattern ({e}); the writer takes it")
             return None
         app = desktop.wait_for_app(self.backend.desktop, entry['app'], seconds=0.0)
         if app is None:
             return None
-        return self._in_app_recipe(sentence, app, app_memory.fill(entry, values))
+        return self._in_app_recipe(sentence, app, steps)
 
     # The filled steps of a recipe replayed in `app` (agent/app_steps.py), each
     # through the loop's own gate: front-window check, danger list, password.
@@ -706,7 +731,12 @@ class AgentRunner:
                     sentence, lines, ops, previous=previous[0].get('sentence') or '' if follows else ''), json=True)
             if answer.ok:
                 matches, reason, ratings = planner.parse_review(answer.text)
-                if not matches:
+                if matches is None:
+                    # No verdict at all: the policy decides as before, but the
+                    # run is never kept as rated once.
+                    logger.info("AI action: the reviewer's answer had no verdict; the run won't be kept")
+                    self._rated['ok'] = False
+                elif not matches:
                     mismatch = reason or 'the plan may not be what you asked'
                     self._rated['ok'] = False
                 # Each system command gets the reviewer's plain words and risk,
@@ -871,7 +901,9 @@ class AgentRunner:
         loop = app_steps.AppSteps(self.complete, self.backend, self.memory, self._say, self._approved, self._cancel,
                                   pictures=self.backend.pictures_enabled, watch=self.watch, skills=self.skills)
         self.speed = 'explore'
-        ended = loop.run(sentence, app, recent=self._recent(), done=list(done))
+        # Only a run that does the whole request from the start may become a
+        # recipe with a blank: after a plan's steps, it would leave them out.
+        ended = loop.run(sentence, app, recent=self._recent(), done=list(done), whole_request=not (opened or done))
         outcome = ended['outcome']
         if outcome == app_steps.NOT_HERE:
             self.speed = 'plan'         # the writer takes it

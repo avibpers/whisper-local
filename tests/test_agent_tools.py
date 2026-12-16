@@ -1429,11 +1429,13 @@ class RecipeSlotTests(unittest.TestCase):
         from src.koli.agent import app_memory
         with tempfile.TemporaryDirectory() as tmp:
             memory = app_memory.AppMemory(os.path.join(tmp, 'agent'))
-            memory.add('Notepad', 'write hello world in notepad', [self.TYPE], worked=True)
-            memory.add('Notepad', 'write good night in notepad', [{**self.TYPE, 'text': 'good night'}], worked=True)
-            memory.add('Notepad', 'write stuck in notepad', [{**self.TYPE, 'text': 'stuck'}], worked=False, stuck='x')
+            memory.add('Notepad', 'write hello world in notepad', [self.TYPE], worked=True, whole_request=True)
+            memory.add('Notepad', 'write good night in notepad', [{**self.TYPE, 'text': 'good night'}], worked=True,
+                       whole_request=True)
+            memory.add('Notepad', 'write stuck in notepad', [{**self.TYPE, 'text': 'stuck'}], worked=False, stuck='x',
+                       whole_request=True)
             memory.add('Spotify', 'play daily mix 6 on spotify', [{'action': 'click', 'name': 'Daily Mix 6'}],
-                       worked=True)
+                       worked=True, whole_request=True)
             self.assertEqual(memory.slotted(), [{'id': 1, 'app': 'Notepad', 'pattern': 'write {1} in notepad'}],
                              'one per pattern, the newest; none stuck or without a blank')
             self.assertEqual(memory.slot_entry(1, 'write {1} in notepad', 'Notepad')['said'], 'write good night in notepad')
@@ -1442,13 +1444,52 @@ class RecipeSlotTests(unittest.TestCase):
             self.assertIsNone(memory.slot_entry(1, 'write {1} in notepad', 'Spotify'), 'another app: the ids shifted')
             self.assertTrue(memory.recipe('Notepad', 'write hello world in notepad'), 'the exact request still replays')
 
-    def test_values_must_be_words_of_the_sentence_in_order(self):
+    # A run that went on from earlier steps (a plan before it, an app it
+    # opened) recorded only its own part: its steps are no recipe with a blank.
+    # Nor is an entry written before the mark existed.
+    def test_only_a_run_of_the_whole_request_becomes_a_recipe_with_a_blank(self):
         from src.koli.agent import app_memory
-        said = 'Write Shopping List, then milk in notepad'
-        self.assertEqual(app_memory.values_from_sentence(said, ['shopping list']), ['Shopping List'])
-        self.assertEqual(app_memory.values_from_sentence(said, ['shopping list', 'MILK']), ['Shopping List', 'milk'])
-        for values in (['list shopping'], ['shopping list eggs'], ['milk', 'shopping'], [''], [], 'milk', [4], None):
-            self.assertIsNone(app_memory.values_from_sentence(said, values), values)
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = app_memory.AppMemory(os.path.join(tmp, 'agent'))
+            memory.add('Notepad', 'write hello world in notepad', [self.TYPE], worked=True)
+            self.assertEqual(memory.slotted(), [])
+            self.assertIsNone(memory.slot_entry(0, 'write {1} in notepad', 'Notepad'))
+            self.assertTrue(memory.recipe('Notepad', 'write hello world in notepad'), 'the exact request still replays')
+            entries = memory.entries()
+            entries[0]['slots'] = app_memory.with_slots('write hello world in notepad', [self.TYPE])
+            memory.path.write_text(json.dumps(entries), encoding='utf-8')
+            self.assertEqual(memory.slotted(), [], 'an entry with no mark of a whole run')
+
+    # Search "Dana", then click "Dana Cohen": the click depends on the value,
+    # so `send {1} to {2}` with "Dana Cohen" fixed would message the wrong person.
+    def test_a_fixed_step_that_holds_a_blank_value_makes_no_recipe(self):
+        from src.koli.agent import app_memory
+        steps = [{'action': 'set_text', 'name': 'Search', 'role': 'textfield', 'text': 'Dana'},
+                 {'action': 'click', 'name': 'Dana Cohen', 'role': 'listitem'},
+                 {'action': 'set_text', 'name': 'Message', 'role': 'textfield', 'text': 'good morning'}]
+        self.assertIsNone(app_memory.with_slots('send good morning to Dana', steps))
+        # A fixed text that holds a blank's word counts too.
+        steps = [{'action': 'set_text', 'name': 'Message', 'role': 'textfield', 'text': 'good morning'},
+                 {'action': 'set_text', 'name': 'Subject', 'role': 'textfield', 'text': 'morning note'}]
+        self.assertIsNone(app_memory.with_slots('write good morning in mail', steps))
+
+    # The values come from the sentence matched against the whole pattern: the
+    # fixed words must all be there, in place, with nothing before or after.
+    def test_values_come_from_the_sentence_matching_the_whole_pattern(self):
+        from src.koli.agent import app_memory
+        self.assertEqual(app_memory.values_from_pattern('write {1} in notepad', 'Write Shopping List, in Notepad!'),
+                         ['Shopping List'])
+        self.assertEqual(app_memory.values_from_pattern('write {1} in notepad with {2}',
+                                                        'write good night in notepad with Calibri.'),
+                         ['good night', 'Calibri'])
+        for pattern, sentence in (
+                ('write {1} in notepad', "don't write shopping list in notepad"),                 # negation
+                ('write {1} in notepad', 'write shopping list in notepad and email it to Dana'),  # an extra part
+                ('send {1} to Dana in whatsapp', 'send good morning to Avi in whatsapp'),         # another person
+                ('write {1} in notepad', 'write in notepad'),                                     # an empty blank
+                ('send {1} to {2}', 'send go to the shop to Dana'),                                # two ways to split
+                ('write {1} in notepad', '')):
+            self.assertIsNone(app_memory.values_from_pattern(pattern, sentence), sentence)
 
 
 def app_steps_module():
