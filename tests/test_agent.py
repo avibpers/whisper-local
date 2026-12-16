@@ -723,6 +723,25 @@ class RunnerTests(AgentTestCase):
     def phases(self):
         return [e['phase'] for e in self.events]
 
+    # Every stage of a request is timed; stages that took no time stay out of the line.
+    def test_stopwatch_line(self):
+        from koli.agent.stopwatch import Stopwatch
+        ticks = iter([0.0, 0.0, 3.4, 3.4, 4.9, 5.0])
+        watch = Stopwatch(clock=lambda: next(ticks))
+        with watch.stage('ai'):
+            pass
+        with watch.stage('act'):
+            pass
+        self.assertEqual(watch.line('plan'), 'AI action timing: plan · ai 3.4s · act 1.5s · total 5.0s')
+
+    # A request the writer's script settles is the "plan" speed, told to the chat.
+    def test_a_writer_only_run_reports_the_plan_speed(self):
+        self.file(self.downloads, 'a.jpg')
+        runner = self.runner("move(find_files('downloads'), 'pictures')")
+        runner.handle('move my downloads to pictures')
+        self.assertEqual(self.events[-1]['speed'], 'plan')
+        self.assertEqual(runner.speed, 'plan')
+
     def test_a_move_runs_with_undo_and_the_writer_never_sees_file_names(self):
         from koli.agent.runner import RAN
         self.file(self.downloads, 'secret-name.jpg')

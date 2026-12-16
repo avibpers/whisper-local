@@ -95,6 +95,13 @@ class SessionTests(unittest.TestCase):
         live_timer().fire()
         self.assertFalse(chat.is_open())
 
+    # The speed a request ran at rides on its finished turn for the page's small label.
+    def test_a_finished_turn_carries_the_speed(self):
+        chat, _ = session()
+        chat.open()
+        chat.on_agent({'phase': 'done', 'text': 'Done', 'speed': 'plan'})
+        self.assertEqual(chat.turns[-1]['speed'], 'plan')
+
     def test_an_old_timer_never_closes_a_new_conversation(self):
         chat, _ = session()
         chat.open()

@@ -16,6 +16,7 @@ import time
 from typing import Callable, List, Optional
 
 from . import actions, app_memory, desktop, planner, policy
+from .stopwatch import Stopwatch
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,8 @@ class AppSteps:
     # AI may see the app's window; `cancel`: set when you cancel.
     def __init__(self, complete: Callable, backend: actions.Backend, memory: app_memory.AppMemory,
                  say: Callable, approve: Callable, cancel: threading.Event,
-                 pictures: Callable[[], bool] = lambda: True, clock: Callable[[], float] = time.monotonic):
+                 pictures: Callable[[], bool] = lambda: True, clock: Callable[[], float] = time.monotonic,
+                 watch: Stopwatch = None):
         self.complete = complete
         self.backend = backend
         self.memory = memory
@@ -65,6 +67,7 @@ class AppSteps:
         self.cancel = cancel
         self.pictures = pictures
         self.clock = clock
+        self.watch = watch or Stopwatch()       # the request's stopwatch: looking, asking the AI, doing
 
     # One request in `app` (its running name). `recent`: the conversation so far
     # ({'you', 'koli'} turns) so references like "dial this number" make sense.
@@ -78,7 +81,8 @@ class AppSteps:
         self.trail: List[str] = []          # "Click “Daily Mix 6” in Spotify: done", for the next round
         recipe = self.memory.recipe(app, sentence)
         if recipe:
-            ended = self._replay(recipe)
+            with self.watch.stage('act'):
+                ended = self._replay(recipe)
             if ended is not None:
                 return ended
             logger.info("AI action: the remembered steps didn't all happen; looking at the app")
@@ -96,7 +100,8 @@ class AppSteps:
                 return self._end(FAILED, f"It took longer than {int(TIME_LIMIT_S)} seconds")
             self.say('thinking', f"Looking at {app}…" if round_no == 1 else f"Looking at {app} again…")
             try:
-                view = desktop.see(self.backend.desktop, app, words, picture=self.pictures(), window=window)
+                with self.watch.stage('look'):
+                    view = desktop.see(self.backend.desktop, app, words, picture=self.pictures(), window=window)
             except desktop.DesktopError as e:
                 return self._end(FAILED, str(e))
             window = view.get('window') or window
@@ -105,8 +110,9 @@ class AppSteps:
             view['pointing'] = bool(view.get('geometry')) and headed
             view['screens'] = screens
             started = self.clock()
-            answer = self.complete('commands', planner.step_messages(
-                sentence, view, self.trail, worked_before, round_no, MAX_ROUNDS, recent=recent), json=True)
+            with self.watch.stage('ai'):
+                answer = self.complete('commands', planner.step_messages(
+                    sentence, view, self.trail, worked_before, round_no, MAX_ROUNDS, recent=recent), json=True)
             if self.cancel.is_set():
                 return self._end(CANCELLED, '')
             if not answer.ok:
@@ -123,7 +129,8 @@ class AppSteps:
                     return self._end(RAN, step['done'])
                 return self._end(FAILED, step['stuck'] or 'The AI gave no step', learned=bool(step['stuck']))
             before = len(self.ops)
-            ran_all = self._round(view, step)
+            with self.watch.stage('act'):
+                ran_all = self._round(view, step)
             if ran_all == CANCELLED:
                 return self._end(CANCELLED, '', told=True)
             if ran_all and step['final']:
