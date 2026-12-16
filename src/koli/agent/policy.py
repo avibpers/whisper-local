@@ -479,7 +479,7 @@ HARMLESS_UI = {'click', 'focus', 'hover', 'scroll', 'scroll_to', 'expand', 'coll
 # and their Enter, or a control seen in the rehearsal whose action is harmless
 # and whose name, option, drop target and what lies under it carry no danger
 # word. A control planned unseen is judged by its real name only when it runs,
-# so it is never harmless here.
+# and one with no name can't be judged by it: never harmless here.
 def harmless(op: dict) -> bool:
     kind = op.get('op')
     if kind == 'open':
@@ -492,7 +492,8 @@ def harmless(op: dict) -> bool:
         return op.get('own_words') is True
     if kind == 'ui':
         words = f"{op.get('name', '')} {op.get('option', '')} {op.get('to_name', '')} {op.get('under', '')}"
-        return op.get('seen') is True and op.get('action') in HARMLESS_UI and not ui_dangers(words)
+        return (op.get('seen') is True and bool(str(op.get('name') or '').strip())
+                and op.get('action') in HARMLESS_UI and not ui_dangers(words))
     return False
 
 

@@ -236,6 +236,12 @@ class AgentRunner:
     # fails its check is forgotten; the writer never runs after it.
     def _run_known(self, sentence: str, stored: dict, other_apps: str) -> Optional[str]:
         self.speed = 'reflex'
+        # The windows as they are now: a picture a moment old could bring up
+        # a window that has closed, or miss the one that replaced it.
+        try:
+            self.backend.world.refresh()
+        except Exception as e:
+            logger.info(f"AI action: the windows couldn't be read again ({e})")
         outcome = self._run_script(stored.get('script') or '', sentence, '', '', review=True, hold_final=True,
                                    known=stored, quiet=True)
         if outcome is None:

@@ -65,7 +65,8 @@ timing line of the log (`agent/stopwatch.py`):
 
 - **Reflex**: the same request worked before. Its stored script
   (`agent/known.py`, `<data>/agent/known.json`, keyed by the sentence in
-  lower case, words only) is rehearsed again and run with no AI call. When it
+  lower case, words only) is rehearsed again, on the windows read anew, and
+  run with no AI call. When it
   no longer fits (its window is gone, nothing to do) it is forgotten and the
   writer takes the request; nothing was done.
 - **Plan**: the writer's one script, with the open windows' titles, run as a
@@ -78,7 +79,7 @@ timing line of the log (`agent/stopwatch.py`):
 (`policy.harmless`), so a plan made only of them needs no reviewer: an
 `https://` address opened, an app started, a window brought up (not a command
 line), a desktop, your own words written into the window you named and their
-Enter (`own_words`), and a control seen in the rehearsal whose action is a
+Enter (`own_words`), and a named control seen in the rehearsal whose action is a
 click, focus, hover, scroll, expand, collapse, wait or a window move, with no
 danger word in its name, option, drop target or what lies under it (rated
 "read"). A control planned unseen, typing, a key press, a point, closing an

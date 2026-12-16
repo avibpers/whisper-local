@@ -834,6 +834,7 @@ class PolicyTests(AgentTestCase):
             (ui('click', 'Play'), True),
             (ui('click', 'Send'), False),
             (ui('click', 'Play', seen=False), False),
+            (ui('click', ''), False),
             (ui('select', 'Speed', option='Delete all'), False),
             (ui('scroll', 'List'), True),
             (ui('set_text', 'Search', text='x'), False),
@@ -2174,6 +2175,16 @@ class RouterTests(AgentTestCase):
         self.assertEqual(self.models, ['writer'])
         self.assertEqual(self.events[-1]['text'], 'Soul is not open')
         self.assertIsNone(self.known().get('go to soul'))
+
+    # The reflex reads the windows anew: Soul reopened has another handle.
+    def test_known_run_reads_the_windows_again(self):
+        self.open_windows()
+        self.backend.window_list[0]['front'] = True
+        self.planned('window("Soul")', check={'window': 'Soul'}).handle('go to Soul')
+        self.backend.window_list[0]['hwnd'] = 555
+        self.planned('window("Soul")', check={'window': 'Soul'}).handle('go to Soul')
+        self.assertEqual(self.models, [])
+        self.assertEqual(self.backend.fronted, [501, 555])
 
     # A stored run that fails its check is forgotten (and not done again by the writer).
     def test_known_run_that_fails_its_check_is_forgotten(self):
