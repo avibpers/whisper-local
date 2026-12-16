@@ -494,15 +494,19 @@ class AppSteps:
     # goes on from there, the trail saying what happened).
     def _replay(self, recipe: dict, filled: bool = False) -> Optional[dict]:
         self.say('working', 'Doing it the way that worked last time…')
+        console = filled and self._console_app()
         for step in recipe.get('steps') or []:
             op = {'op': 'ui', 'action': step.get('action') or 'click', 'app': self.app,
                   'name': step.get('name') or '', 'role': step.get('role') or '', 'ref': '',
                   'seen': True, 'live': True, 'risk': step.get('risk') or 'change'}
-            if op['action'] == 'set_text':
+            if op['action'] in ('set_text', 'type'):
                 op['text'] = step.get('text') or ''
-                op.update(self._old_text(op))
-                if filled and policy.ui_dangers(op['text']):
-                    op['risk'] = 'danger'       # live: the password gate asks, as for a control named so
+                if op['action'] == 'set_text':
+                    op.update(self._old_text(op))
+                # The words came from the request: on the danger list, or typed into a command
+                # line (as write() is), the password gate asks (live: only 'danger' does).
+                if filled and (policy.ui_dangers(op['text']) or console):
+                    op['risk'] = 'danger'
             elif op['action'] == 'select':
                 op['option'] = step.get('option') or ''
             status = self._do(op)
@@ -512,6 +516,21 @@ class AppSteps:
                 return None
         logger.info(f"AI action: done from memory in {self.app}")
         return self._end(RAN, recipe.get('answer') or '')
+
+    # Whether the app is a command line (cmd, PowerShell, a terminal), by its
+    # program or the class of its window: text typed there runs.
+    def _console_app(self) -> bool:
+        name = str(self.app or '').lower().removesuffix('.exe')
+        if actions.is_console(name + '.exe'):
+            return True
+        try:
+            windows = self.backend.world.snapshot()['windows']
+        except Exception as e:
+            logger.info(f"AI action: the windows couldn't be read to tell a command line ({e})")
+            return False
+        return any(str(w.get('exe') or '').lower().removesuffix('.exe') == name
+                   and (actions.is_console(w.get('exe')) or w.get('class') in policy.CONSOLE_CLASSES)
+                   for w in windows)
 
     # What a field holds now, for Undo, when a remembered step writes in it.
     def _old_text(self, op: dict) -> dict:

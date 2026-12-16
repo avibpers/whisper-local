@@ -1436,9 +1436,10 @@ class RecipeSlotTests(unittest.TestCase):
                        worked=True)
             self.assertEqual(memory.slotted(), [{'id': 1, 'app': 'Notepad', 'pattern': 'write {1} in notepad'}],
                              'one per pattern, the newest; none stuck or without a blank')
-            self.assertEqual(memory.slot_entry(1, 'write {1} in notepad')['said'], 'write good night in notepad')
-            self.assertIsNone(memory.slot_entry(1, 'something else'))
-            self.assertIsNone(memory.slot_entry(9, 'write {1} in notepad'))
+            self.assertEqual(memory.slot_entry(1, 'write {1} in notepad', 'Notepad')['said'], 'write good night in notepad')
+            self.assertIsNone(memory.slot_entry(1, 'something else', 'Notepad'))
+            self.assertIsNone(memory.slot_entry(9, 'write {1} in notepad', 'Notepad'))
+            self.assertIsNone(memory.slot_entry(1, 'write {1} in notepad', 'Spotify'), 'another app: the ids shifted')
             self.assertTrue(memory.recipe('Notepad', 'write hello world in notepad'), 'the exact request still replays')
 
     def test_values_must_be_words_of_the_sentence_in_order(self):

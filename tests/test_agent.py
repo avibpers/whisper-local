@@ -2593,6 +2593,46 @@ class ReflexTests(AgentTestCase):
         self.assertEqual(self.events[-1]['phase'], 'failed')
         self.assertTrue(self.events[-1].get('undo'), 'what was written can be undone')
 
+    # A recipe step that types (not sets) carries its text too.
+    def test_a_type_recipe_types_the_new_text(self):
+        from koli.agent.runner import RAN
+        memory = self.remember_notepad()
+        memory.add('Notepad', 'type hello world in notepad',
+                   [{'action': 'type', 'name': 'Text editor', 'role': 'textfield', 'text': 'hello world',
+                     'risk': 'change'}], worked=True)
+        listed = [r for r in memory.slotted() if r['id'] == 1]
+        self.assertEqual(listed[0]['pattern'], 'type {1} in notepad')
+        runner = self.reflexed([{'do': 'recipe', 'id': 1, 'values': ['shopping list']}], understood=False)
+        self.assertEqual(runner.handle('type shopping list in notepad'), RAN)
+        self.assertIn(('type', 'Notepad', 'Text editor', 'shopping list'), self.apps.done)
+        # A danger word in typed text asks, as for set_text.
+        approval = FakeApproval()
+        newest = next(r['id'] for r in memory.slotted() if r['pattern'] == 'type {1} in notepad')
+        runner = self.reflexed([{'do': 'recipe', 'id': newest, 'values': ['delete everything']}], understood=False,
+                               approval=approval)
+        runner.handle('type delete everything in notepad')
+        self.assertGreaterEqual(approval.asked, 1)
+        self.assertNotIn(('type', 'Notepad', 'Text editor', 'delete everything'), self.apps.done)
+
+    # Text typed into a command line runs there: it asks, like write() does.
+    def test_a_recipe_into_a_command_line_asks(self):
+        from koli.agent.app_memory import AppMemory
+        from koli.agent.runner import RAN
+        self.apps.controls['cmd'] = [('textfield', 'Command line', '')]
+        AppMemory(self.home / 'agent').add(
+            'cmd', 'run hello world in cmd',
+            [{'action': 'set_text', 'name': 'Command line', 'role': 'textfield', 'text': 'hello world',
+              'risk': 'change'}], worked=True)
+        approval = FakeApproval()
+        runner = self.reflexed([{'do': 'recipe', 'id': 0, 'values': ['dir']}], understood=False, approval=approval)
+        runner.handle('run dir in cmd')
+        self.assertGreaterEqual(approval.asked, 1, 'asked for the password')
+        self.assertEqual(self.models, ['reflex'])
+        self.assertNotIn(('set-value', 'cmd', 'Command line', 'dir'), self.apps.done)
+        approval = FakeApproval(answers=[(True, 'koli approve blue')] * 3)
+        runner = self.reflexed([{'do': 'recipe', 'id': 0, 'values': ['dir']}], understood=False, approval=approval)
+        self.assertEqual(runner.handle('run dir in cmd'), RAN, 'it works with approval')
+
     # What it types is read against the danger list, as the loop's steps are.
     def test_a_recipe_value_on_the_danger_list_asks_first(self):
         self.remember_notepad()

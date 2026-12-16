@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from . import actions, app_memory, app_steps, planner, policy, reflex, sandbox
+from . import actions, app_memory, app_steps, desktop, planner, policy, reflex, sandbox
 from . import skills as skill_files
 from .app_memory import AppMemory
 from .known import RATING_KEYS, Known
@@ -344,12 +344,11 @@ class AgentRunner:
     def _run_recipe(self, sentence: str, calls: List[dict], recipes: List[dict]) -> Optional[str]:
         call = calls[0]
         listed = next((recipe for recipe in recipes if recipe['id'] == call['id']), None) if len(calls) == 1 else None
-        entry = self.memory.slot_entry(listed['id'], listed['pattern']) if listed else None
+        entry = self.memory.slot_entry(listed['id'], listed['pattern'], listed['app']) if listed else None
         values = app_memory.values_from_sentence(sentence, call['values']) if entry else None
         if values is None or len(values) != app_memory.slot_count(entry):
             logger.info("AI action: the recipe doesn't fit the request; the writer takes it")
             return None
-        from . import desktop
         app = desktop.wait_for_app(self.backend.desktop, entry['app'], seconds=0.0)
         if app is None:
             return None

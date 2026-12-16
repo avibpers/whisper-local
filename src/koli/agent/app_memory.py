@@ -98,15 +98,16 @@ class AppMemory:
                 break
         return listed
 
-    # The entry `slotted` listed under this id, or None when the file has
-    # changed since and the id now means something else.
-    def slot_entry(self, entry_id: int, pattern: str) -> Optional[dict]:
+    # The entry `slotted` listed under this id (with this pattern and app), or
+    # None when the file has changed since and the id now means something else.
+    def slot_entry(self, entry_id: int, pattern: str, app: str = '') -> Optional[dict]:
         entries = self.entries()
         if isinstance(entry_id, bool) or not isinstance(entry_id, int) or not 0 <= entry_id < len(entries):
             return None
         entry = entries[entry_id]
         slots = entry.get('slots') if isinstance(entry, dict) else None
-        if not isinstance(slots, dict) or not entry.get('worked') or slots.get('pattern') != pattern:
+        if not isinstance(slots, dict) or not entry.get('worked') or slots.get('pattern') != pattern \
+                or str(entry.get('app', '')).lower() != app.lower():
             return None
         return entry
 
