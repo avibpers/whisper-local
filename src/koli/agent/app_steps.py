@@ -16,7 +16,7 @@ import time
 import urllib.parse
 from typing import Callable, List, Optional
 
-from . import actions, app_memory, desktop, planner, policy
+from . import actions, app_memory, desktop, planner, policy, skills as skill_files
 from .stopwatch import Stopwatch
 from .. import utils
 
@@ -136,7 +136,7 @@ class AppSteps:
     def __init__(self, complete: Callable, backend: actions.Backend, memory: app_memory.AppMemory,
                  say: Callable, approve: Callable, cancel: threading.Event,
                  pictures: Callable[[], bool] = lambda: True, clock: Callable[[], float] = time.monotonic,
-                 watch: Stopwatch = None, sleep: Callable[[float], None] = time.sleep):
+                 watch: Stopwatch = None, sleep: Callable[[float], None] = time.sleep, skills: list = ()):
         self.complete = complete
         self.backend = backend
         self.memory = memory
@@ -147,6 +147,7 @@ class AppSteps:
         self.clock = clock
         self.watch = watch or Stopwatch()       # the request's stopwatch: looking, asking the AI, doing
         self.sleep = sleep
+        self.skills = list(skills)              # how each app works (agent/skills.py)
         self.opened_address = False             # an address was opened: the pinned window is not the one to look in
 
     # One request in `app` (its running name). `recent`: the conversation so far
@@ -171,6 +172,9 @@ class AppSteps:
         worked_before = [app_memory.describe(entry) for entry in self.memory.similar(app, sentence)]
         words = [w for w in re.sub(r'[^\w]+', ' ', sentence.lower()).split()
                  if w not in _COMMON and w not in app.lower()]
+        # How this app works: its skill, and the one of the window in front when that is another app.
+        how_it_works = skill_files.for_request(self.skills, sentence, skill_files.front_program(
+            getattr(self.backend, 'world', None)), [app])
         deadline = self.clock() + TIME_LIMIT_S
         window, idle = None, 0
         headed = bool(getattr(self.backend, 'headed_enabled', lambda: False)())
@@ -202,7 +206,8 @@ class AppSteps:
             started = self.clock()
             with self.watch.stage('ai'):
                 answer = self.complete('commands', planner.step_messages(
-                    sentence, view, self.trail, worked_before, round_no, MAX_ROUNDS, recent=recent), json=True)
+                    sentence, view, self.trail, worked_before, round_no, MAX_ROUNDS, recent=recent,
+                    skills=how_it_works), json=True)
             if self.cancel.is_set():
                 return self._end(CANCELLED, '')
             if not answer.ok:

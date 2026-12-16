@@ -1257,6 +1257,135 @@ class TestWorld(unittest.TestCase):
         self.assertTrue(picture['text_field'])
 
 
+class TestSkills(unittest.TestCase):
+    """Skills: short Markdown files saying how an app works (agent/skills.py)."""
+
+    def folder(self, files: dict) -> str:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__('shutil').rmtree(directory, ignore_errors=True))
+        for name, text in files.items():
+            with open(os.path.join(directory, name), 'w', encoding='utf-8') as handle:
+                handle.write(text)
+        return directory
+
+    CHROME = '---\nname: Chrome\napps: [chrome, msedge]\ntitles: [sketch]\n---\nOpen an address with open().\n'
+
+    def test_a_file_is_read_into_a_skill(self):
+        from src.koli.agent import skills
+        found = skills.load(shipped=self.folder({'chrome.md': self.CHROME}), own=self.folder({}))
+        self.assertEqual(len(found), 1)
+        self.assertEqual((found[0].name, found[0].apps, found[0].titles), ('Chrome', ['chrome', 'msedge'], ['sketch']))
+        self.assertEqual(found[0].text, 'Open an address with open().')
+
+    def test_your_own_file_replaces_the_shipped_one_of_the_same_name(self):
+        from src.koli.agent import skills
+        own = '---\nname: Chrome\napps: [chrome]\n---\nMine.\n'
+        found = skills.load(shipped=self.folder({'chrome.md': self.CHROME, 'orca.md': '---\nname: Orca\napps: [orca]\n---\nX\n'}),
+                            own=self.folder({'chrome.md': own}))
+        self.assertEqual({skill.name: skill.text for skill in found}, {'Chrome': 'Mine.', 'Orca': 'X'})
+
+    def test_a_long_file_is_cut_to_the_line_limit_with_a_warning(self):
+        from src.koli.agent import skills
+        body = '\n'.join(f'line {n}' for n in range(60))
+        folder = self.folder({'long.md': f'---\nname: Long\napps: [long]\n---\n{body}\n'})
+        with self.assertLogs('src.koli.agent.skills', level='WARNING'):
+            found = skills.load(shipped=folder, own=self.folder({}))
+        self.assertEqual(len(found[0].text.splitlines()), skills.MAX_LINES)
+        self.assertEqual(skills.MAX_LINES, 40)
+
+    def test_a_file_with_broken_yaml_is_skipped_with_a_warning(self):
+        from src.koli.agent import skills
+        folder = self.folder({'bad.md': '---\nname: [oops\napps: {\n---\ntext\n', 'nohead.md': 'no header at all',
+                              'chrome.md': self.CHROME})
+        with self.assertLogs('src.koli.agent.skills', level='WARNING') as logged:
+            found = skills.load(shipped=folder, own=self.folder({}))
+        self.assertEqual([skill.name for skill in found], ['Chrome'])
+        self.assertEqual(len(logged.records), 2)
+
+    def test_the_shipped_files_load_and_fit(self):
+        from src.koli.agent import skills
+        found = {skill.name: skill for skill in skills.load(own=self.folder({}))}
+        self.assertEqual(set(found), {'Chrome', 'File Explorer', 'Orca'})
+        self.assertEqual(found['Chrome'].apps, ['chrome', 'msedge', 'brave'])
+        self.assertEqual(found['File Explorer'].apps, ['explorer'])
+        self.assertEqual(found['Orca'].apps, ['orca'])
+
+    def test_a_request_gets_the_skill_of_the_app_it_names(self):
+        from src.koli.agent import skills
+        found = skills.load(shipped=self.folder({'chrome.md': self.CHROME}), own=self.folder({}))
+        text = skills.for_request(found, 'open sketch in chrome', '', [])
+        self.assertTrue(text.startswith('## Chrome\n'))
+        self.assertIn('Open an address with open().', text)
+
+    def test_an_app_in_front_or_picked_by_name_brings_its_skill(self):
+        from src.koli.agent import skills
+        found = skills.load(shipped=self.folder({'chrome.md': self.CHROME}), own=self.folder({}))
+        self.assertIn('## Chrome', skills.for_request(found, 'press play', 'chrome.exe', []))
+        self.assertIn('## Chrome', skills.for_request(found, 'press play', '', ['msedge']))
+        self.assertIn('## Chrome', skills.for_request(found, 'press play', 'soul.exe', ['Sketch - Brave']))
+
+    def test_no_skilled_app_gives_nothing(self):
+        from src.koli.agent import skills
+        found = skills.load(shipped=self.folder({'chrome.md': self.CHROME}), own=self.folder({}))
+        self.assertEqual(skills.for_request(found, 'what time is it', 'soul.exe', []), '')
+        self.assertEqual(skills.for_request(found, 'what time is it', '', []), '')
+
+    def test_the_limit_keeps_the_first_skills(self):
+        from src.koli.agent import skills
+        files = {f'a{n}.md': f'---\nname: App{n}\napps: [app{n}]\n---\nText {n}\n' for n in range(5)}
+        found = skills.load(shipped=self.folder(files), own=self.folder({}))
+        text = skills.for_request(found, 'use app0 app1 app2 app3 app4', '', [], limit=3)
+        self.assertEqual(text.count('## '), 3)
+
+    def test_the_runner_hands_skills_to_the_writer(self):
+        from src.koli.agent import skills
+        seen = []
+
+        def complete(feature, messages, json=False, web=False):
+            seen.append(messages)
+            return llm.Result(text='{"understood": false, "reply": "no"}')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = _FakeBackend(tmp)
+            backend.window_list = [{'hwnd': 1, 'exe': 'chrome.exe', 'title': 'Home', 'front': True, 'desktop': 1}]
+            agent = runner.AgentRunner(
+                complete=complete, publish=lambda p: None,
+                approval=Approval(listen=lambda s: None, transcribe=lambda a: ''),
+                backend=backend, journal=Journal(os.path.join(tmp, 'h.jsonl')),
+                skills=skills.load(own=self.folder({})))
+            agent.handle('press play')
+        self.assertIn('How these apps work:', seen[0][1]['content'])
+        self.assertIn('## Chrome', seen[0][1]['content'])
+
+    def test_the_loop_hands_the_app_its_skill(self):
+        from src.koli.agent import app_memory, app_steps, skills
+        seen = []
+
+        def complete(feature, messages, json=False):
+            seen.append(messages[1]['content'])
+            return llm.Result(text='{"steps": [], "done": "ok"}')
+
+        def see(call, app, words=(), picture=True, window=None, surfaces=True, order=None):
+            return {'app': app, 'window': 'w-1', 'controls': [], 'image': None, 'geometry': None, 'hits': []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            loop = app_steps.AppSteps(complete, _FakeBackend(tmp), app_memory.AppMemory(os.path.join(tmp, 'm')),
+                                      say=lambda *a, **k: None, approve=lambda *a: True, cancel=threading.Event(),
+                                      skills=skills.load(own=self.folder({})))
+            with patch.object(desktop, 'see', see), patch.object(desktop, 'displays', lambda call: []), \
+                    patch.object(desktop, '_main_window', lambda *a, **k: None):
+                loop.run('press play', 'chrome')
+        self.assertIn('How this app works:\n## Chrome', seen[0])
+
+    def test_the_step_messages_carry_the_skills(self):
+        view = {'app': 'chrome', 'controls': []}
+        messages = planner.step_messages('press play', view, [], [], 1, 6, skills='## Chrome\nA tip.')
+        self.assertIn('How this app works', messages[1]['content'])
+        self.assertIn('A tip.', messages[1]['content'])
+        plain = planner.step_messages('press play', view, [], [], 1, 6)
+        self.assertNotIn('How this app works', plain[1]['content'])
+
+
 def app_steps_module():
     from src.koli.agent import app_steps
     return app_steps

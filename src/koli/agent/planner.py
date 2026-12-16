@@ -432,10 +432,11 @@ def parse_review(text: str) -> tuple:
 
 # One round in an app. `view`: desktop.see()'s answer (its picture rides on
 # the message when there is one); `done_so_far`: lines like "Click “Daily Mix
-# 6” in Spotify: done"; `worked_before`: app_memory lines. A field's text is
+# 6” in Spotify: done"; `worked_before`: app_memory lines; `skills`: how this
+# app works, written down once (agent/skills.py). A field's text is
 # shown only with the picture: the person chose to show the AI the app.
 def step_messages(sentence: str, view: dict, done_so_far: list, worked_before: list, round_no: int,
-                  rounds: int, recent: Optional[list] = None) -> list:
+                  rounds: int, recent: Optional[list] = None, skills: str = '') -> list:
     from .desktop import to_picture
     picture = view.get('image')
     geometry = view.get('geometry') if view.get('pointing') else None
@@ -464,7 +465,8 @@ def step_messages(sentence: str, view: dict, done_so_far: list, worked_before: l
         context['screens'] = view['screens']
     if recent:
         context['conversation_so_far'] = recent[-MAX_CONVERSATION:]
-    content = (f"Context: {json.dumps(context, ensure_ascii=False)}\n\nControls:\n"
+    how_it_works = f"How this app works:\n{skills}\n\n" if skills else ''
+    content = (f"Context: {json.dumps(context, ensure_ascii=False)}\n\n{how_it_works}Controls:\n"
                + ('\n'.join(lines) or '(none readable)')
                + f"\n\nWrite final, done, stuck and doing in {answer_language(sentence)}.")
     user = {'role': 'user', 'content': content}

@@ -15,9 +15,11 @@ import logging
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Callable, List, Optional
 
 from . import actions, app_steps, planner, policy, sandbox
+from . import skills as skill_files
 from .app_memory import AppMemory
 from .known import RATING_KEYS, Known
 from .approval import Approval
@@ -99,7 +101,8 @@ class AgentRunner:
                  commands: Callable[[], List[str]] = lambda: [], run_fixed: Callable[[str], bool] = lambda p: False,
                  has_fixed: Optional[Callable[[str], bool]] = None,
                  enabled: Callable[[], bool] = lambda: True, hear: Callable = None,
-                 memory: AppMemory = None, web_search: Callable[[], bool] = lambda: False, known: Known = None):
+                 memory: AppMemory = None, web_search: Callable[[], bool] = lambda: False, known: Known = None,
+                 skills: Optional[list] = None):
         self.hear = hear
         self.has_fixed = has_fixed or (lambda phrase: phrase in self.commands())
         self._questions = 0
@@ -111,6 +114,8 @@ class AgentRunner:
         self.memory = memory or AppMemory()
         # Requests rated once, beside the history (<data>/agent/known.json).
         self.known = known or Known(self.journal.folder)
+        # How each app works (agent/skills.py): the shipped ones and yours in <data>/agent/skills/.
+        self.skills = skills if skills is not None else skill_files.load(own=Path(self.journal.folder) / 'skills')
         self.folders = folders or policy.Folders.from_platform()
         self.commands = commands
         self.run_fixed = run_fixed
@@ -197,7 +202,8 @@ class AgentRunner:
             result = self._complete('commands', planner.writer_messages(
                 sentence, self._folder_names(), self.commands(), recent,
                 previous=self._brief(*previous) if previous else None, conversation=conversation,
-                other_apps=other_apps, open_apps=open_apps, web_search=can_web, windows=windows),
+                other_apps=other_apps, open_apps=open_apps, web_search=can_web, windows=windows,
+                skills=skill_files.for_request(self.skills, sentence, skill_files.front_program(self.backend.world), [])),
                 json=True, web=can_web)
             if self._cancel.is_set():
                 return self._cancelled()
@@ -737,7 +743,7 @@ class AgentRunner:
             self._say('failed', f"{spoken} isn't open", heard=sentence)
             return FAILED
         loop = app_steps.AppSteps(self.complete, self.backend, self.memory, self._say, self._approved, self._cancel,
-                                  pictures=self.backend.pictures_enabled, watch=self.watch)
+                                  pictures=self.backend.pictures_enabled, watch=self.watch, skills=self.skills)
         self.speed = 'explore'
         ended = loop.run(sentence, app, recent=self._recent(), done=list(done))
         outcome = ended['outcome']
