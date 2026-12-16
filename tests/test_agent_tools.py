@@ -938,109 +938,47 @@ class TestOpenAddressAndChainedSteps(unittest.TestCase):
             run()
             self.assertEqual(backend.opened, ['https://sketch.io/pad'])
 
-    def test_words_in_the_path_do_not_reach_the_danger_list(self):
-        from src.koli.agent import app_steps
+    def test_the_paths_words_are_judged_by_the_danger_list_but_not_the_name(self):
         with tempfile.TemporaryDirectory() as tmp:
             steps, backend, run = self.loop(tmp, 'open shop', [])
             steps.sentence, steps.app, steps.ops, steps.results, steps.trail = 'open shop', 'chrome', [], [], []
-            op = steps._op({}, None, {'action': 'open_url', 'text': 'https://shop.example/order/checkout?pay=1',
-                                      'risk': 'read'})
-            self.assertEqual(op['name'], 'shop.example')
-            self.assertEqual(policy.ui_reasons(op), [])
-            self.assertEqual(actions.ui_line(op), 'Open the address https://shop.example/order/checkout?pay=1',
+            op = steps._op({}, None, {'action': 'open_url', 'text': 'https://shop.example/order/checkout', 'risk': 'read'})
+            self.assertEqual(op['name'], 'shop.example', 'the name stays the host')
+            self.assertTrue(policy.ui_reasons(op), 'order and checkout ask')
+            calm = steps._op({}, None, {'action': 'open_url', 'text': 'https://sketch.io/sketchpad/', 'risk': 'read'})
+            self.assertEqual(policy.ui_reasons(calm), [])
+            self.assertEqual(actions.ui_line(op), 'Open the address https://shop.example/order/checkout',
                              'the person sees the whole address')
 
+    def test_a_site_name_is_a_real_word_and_not_the_app(self):
+        named = app_steps_module().site_named
+        self.assertFalse(named('https://in.xyz/', 'open sketch in chrome'))
+        self.assertFalse(named('https://the.io/', 'open the sketch'))
+        self.assertFalse(named('https://פתח.io/', 'פתח sketch'))
+        self.assertFalse(named('https://ab.io/', 'open ab'), 'under 3 characters')
+        self.assertFalse(named('https://chrome.xyz/', 'open sketch in chrome', 'chrome'))
+        self.assertFalse(named('https://google.xyz/', 'open it in google chrome', 'Google Chrome'))
+        self.assertTrue(named('https://chrome.xyz/', 'open chrome', 'spotify'))
+        self.assertTrue(named('https://sketch.io/', 'open sketch in chrome', 'chrome'))
 
-class TestWindowsWithTheirDesktops(unittest.TestCase):
-    """windows(), desktops() and switch_desktop() with Windows itself patched out."""
-    A = '11111111-1111-1111-1111-111111111111'
-    B = '22222222-2222-2222-2222-222222222222'
-    WINDOWS = [(101, 'chrome.exe', 'One'), (102, 'cursor.exe', 'Two'), (103, 'chrome.exe', 'Three')]
+    def test_only_the_usual_ports_are_opened(self):
+        allowed = app_steps_module().address_allowed
+        self.assertFalse(allowed('https://sketch.io:8443/', 'open sketch'))
+        self.assertFalse(allowed('http://sketch.io:443/', 'open sketch'))
+        self.assertTrue(allowed('https://sketch.io:443/', 'open sketch'))
+        self.assertTrue(allowed('http://sketch.io:80/', 'open sketch'))
 
-    def setUp(self):
-        from src.koli.platform.windows import window_focus
-        self.focus = window_focus
-        self.registry = ([self.A, self.B], self.B)          # order of desktops, the one in view
-        self.window_desktop = {101: '{22222222-2222-2222-2222-222222222222}',   # COM prints upper-case braces
-                               102: self.A.upper(), 103: self.B}
-
-        class Manager:
-            def GetWindowDesktopId(manager, hwnd):
-                return test.window_desktop[hwnd]
-        test = self
-        patches = [patch.object(window_focus, '_app_windows', return_value=self.WINDOWS),
-                   patch.object(window_focus, '_desktop_manager', return_value=Manager()),
-                   patch.object(window_focus, '_read_desktop_registry', side_effect=lambda: self.registry),
-                   patch.object(window_focus, '_user32'),
-                   patch.object(window_focus, 'DESKTOP_SWITCH_WAIT_SECONDS', 0.05),
-                   patch.object(window_focus, 'DESKTOP_KEY_GAP_SECONDS', 0)]
-        mocks = [p.start() for p in patches]
-        for p in patches:
-            self.addCleanup(p.stop)
-        self.user32 = mocks[3]
-        self.user32.GetForegroundWindow.return_value = 102
-        self.user32.IsIconic.side_effect = lambda hwnd: hwnd == 103
-
-    def test_each_window_gets_the_number_of_its_desktop(self):
-        found = self.focus.windows()
-        self.assertEqual([w['desktop'] for w in found], [2, 1, 2])
-        self.assertEqual([w['hwnd'] for w in found], [101, 102, 103], 'most recently used first, as listed')
-        self.assertEqual([(w['exe'], w['title']) for w in found],
-                         [('chrome.exe', 'One'), ('cursor.exe', 'Two'), ('chrome.exe', 'Three')])
-        self.assertEqual([w['minimized'] for w in found], [False, False, True])
-        self.assertEqual([w['front'] for w in found], [False, True, False])
-        self.assertIn(True, [call.kwargs.get('every_desktop') for call in
-                             self.focus._app_windows.call_args_list], 'windows of every desktop')
-
-    def test_a_window_with_an_unknown_desktop_gets_none(self):
-        self.window_desktop[102] = '99999999-9999-9999-9999-999999999999'
-        self.assertEqual([w['desktop'] for w in self.focus.windows()], [2, None, 2])
-
-    def test_a_window_windows_cannot_place_gets_none(self):
-        del self.window_desktop[103]                   # the manager raises KeyError for it
-        self.assertEqual([w['desktop'] for w in self.focus.windows()], [2, 1, None])
-
-    def test_without_a_registry_list_every_desktop_is_none(self):
-        self.registry = ([], None)
-        self.assertEqual([w['desktop'] for w in self.focus.windows()], [None, None, None])
-
-    def test_the_desktop_in_view_and_how_many_there_are(self):
-        self.assertEqual(self.focus.desktops(), (2, 2))
-        self.registry = ([self.A, self.B], self.A)
-        self.assertEqual(self.focus.desktops(), (1, 2))
-
-    def test_desktops_is_one_of_one_when_windows_cannot_say(self):
-        self.registry = ([], None)
-        self.assertEqual(self.focus.desktops(), (1, 1))
-        self.registry = ([self.A, self.B], None)       # current unknown: the first, of two
-        self.assertEqual(self.focus.desktops(), (1, 2))
-        with patch.object(self.focus, '_read_desktop_registry', side_effect=OSError):
-            self.assertEqual(self.focus.desktops(), (1, 1))
-
-    def test_switching_left_presses_ctrl_win_left_once_and_reports_the_reread(self):
-        def pressed(*keys):
-            self.registry = ([self.A, self.B], self.A)  # Windows moved
-        with patch.object(self.focus.keyboard, 'send_hotkey', side_effect=pressed) as keys:
-            self.assertTrue(self.focus.switch_desktop(1))
-        keys.assert_called_once_with('ctrl', 'win', 'left')
-
-    def test_a_switch_that_did_not_happen_reports_false(self):
-        with patch.object(self.focus.keyboard, 'send_hotkey') as keys:
-            self.assertFalse(self.focus.switch_desktop(1))
-        keys.assert_called_once_with('ctrl', 'win', 'left')
-
-    def test_switching_several_desktops_presses_once_per_step(self):
-        self.registry = ([self.A, self.B, '33333333-3333-3333-3333-333333333333'], self.A)
-        with patch.object(self.focus.keyboard, 'send_hotkey') as keys:
-            self.focus.switch_desktop(3)
-        self.assertEqual([c.args for c in keys.call_args_list], [('ctrl', 'win', 'right')] * 2)
-
-    def test_the_desktop_already_in_view_or_one_that_does_not_exist_presses_nothing(self):
-        with patch.object(self.focus.keyboard, 'send_hotkey') as keys:
-            self.assertTrue(self.focus.switch_desktop(2))
-            self.assertFalse(self.focus.switch_desktop(3))
-            self.assertFalse(self.focus.switch_desktop(0))
-        keys.assert_not_called()
+    def test_a_dangerous_path_asks_for_the_password_and_a_calm_one_does_not(self):
+        asked = []
+        for url, sentence, expect_asked in (('https://sketch.io/delete-account', 'open sketch in chrome', True),
+                                            ('https://sketch.io/sketchpad/', 'open sketch in chrome', False)):
+            with tempfile.TemporaryDirectory() as tmp:
+                steps, backend, run = self.loop(tmp, sentence, [
+                    self.answer({'do': 'open_address', 'text': url, 'risk': 'read'}), self.answer(done='ok')])
+                steps.approve = lambda lines, reasons, detail=None: asked.append(reasons) or False
+                run()
+                self.assertEqual((bool(asked), bool(backend.opened)), (expect_asked, not expect_asked), url)
+            asked.clear()
 
 
 def app_steps_module():

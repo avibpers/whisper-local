@@ -33,6 +33,13 @@ NOT_REMEMBERED = planner.POINT_STEPS | {'drag', 'window_move', 'window_resize', 
                                         'open_surface', 'dismiss_notification', 'notification_action',
                                         'notifications', 'launch', 'open_url'}
 KNOWN_SUBDOMAINS = {'www', 'm', 'app', 'docs', 'drive', 'mail', 'web', 'en', 'he'}   # the only labels before the site's name
+# Words that are no site's name: a label like "in" of in.xyz would be "named" by
+# any request ("open sketch in chrome"), so the address could carry data.
+NOT_A_SITE_NAME = {'the', 'and', 'for', 'with', 'from', 'into', 'open', 'new', 'tab', 'tabs', 'go', 'page', 'site',
+                   'web', 'website', 'browser', 'search', 'please', 'this', 'that', 'in', 'on', 'to', 'my', 'of',
+                   'it', 'is', 'at', 'by', 'www', 'com', 'את', 'של', 'עם', 'על', 'פתח', 'לי', 'אל', 'זה', 'זו',
+                   'גם', 'או', 'כל', 'אני', 'בבקשה', 'חדש', 'לשונית', 'אתר'}
+MIN_SITE_NAME = 3             # characters
 MAX_ADDRESS_PATH = 40         # characters of the path of an address the loop opens: a place, not a message
 OPEN_ADDRESS_SETTLE_S = 1.5   # the browser's moment to show the page before the next look
 
@@ -87,13 +94,16 @@ def site_label(url: str) -> str:
 
 
 # Whether the loop may open this address for this request: a site the request
-# names, with no query string or fragment, a short path and only usual subdomains, so nothing a page
-# put in the AI's mind (a secret, a token) can travel in the address.
-def address_allowed(url: str, sentence: str) -> bool:
+# names (`app`: the app the loop works in, never a site's name), with no query
+# string or fragment, a short path, only usual subdomains and the usual port, so
+# nothing a page put in the AI's mind (a secret, a token) can travel in the address.
+def address_allowed(url: str, sentence: str, app: str = '') -> bool:
     clean = planner.web_address(url)
-    if not clean or not site_named(clean, sentence):
+    if not clean or not site_named(clean, sentence, app):
         return False
     parts = urllib.parse.urlsplit(clean)
+    if parts.port not in (None, 443 if parts.scheme == 'https' else 80):
+        return False
     if parts.query or parts.fragment or len(parts.path) > MAX_ADDRESS_PATH:
         return False
     # Labels in front of the site's name carry data as well as a path does:
@@ -104,9 +114,11 @@ def address_allowed(url: str, sentence: str) -> bool:
 # Whether the request itself names the site of an address, as a whole word:
 # the loop's AI reads pages, and a page could ask it to open an address that
 # carries what it sees; only a site the person said is opened.
-def site_named(url: str, sentence: str) -> bool:
+def site_named(url: str, sentence: str, app: str = '') -> bool:
     label = utils.normalize_spoken(site_label(url))
-    if not label:
+    if len(label) < MIN_SITE_NAME or label in NOT_A_SITE_NAME:
+        return False
+    if label in utils.normalize_spoken(app).split():      # "chrome" is where she works, not where she goes
         return False
     return re.search(rf'(?<!\w){re.escape(label)}(?!\w)', utils.normalize_spoken(sentence)) is not None
 
@@ -256,7 +268,7 @@ class AppSteps:
             if wanted['action'] in planner.POINT_STEPS and not view.get('pointing'):
                 self.trail.append('a step at a point needs the picture and the keyboard and mouse fallback: nothing was done')
                 return False
-            if wanted['action'] == 'open_url' and not address_allowed(wanted['text'], self.sentence or ''):
+            if wanted['action'] == 'open_url' and not address_allowed(wanted['text'], self.sentence or '', self.app):
                 # Never an address a page put in the AI's mind: only a site named in the request,
                 # with nothing in it but a short path.
                 self.trail.append('open address only for a site the request names, with a short path and '
@@ -297,9 +309,11 @@ class AppSteps:
         op = {'op': 'ui', 'action': wanted['action'], 'app': self.app, 'seen': True, 'live': True,
               'risk': wanted['risk']}
         if control is None and wanted['action'] == 'open_url':
-            # Named by its host alone: words in the path ("/order", "/share") are not a control's name.
+            # Named by its host alone; the path's words go to `under` for the danger list.
             host = urllib.parse.urlsplit(wanted['text']).hostname or ''
             op.update(name=host, role='', ref='', url=wanted['text'])
+            # The danger words judge the path too ("/delete-account" asks for your password).
+            op['under'] = re.sub(r'[/\-_.]+', ' ', urllib.parse.urlsplit(wanted['text']).path).strip()
             return op
         if control is None:
             op.update(name=wanted.get('keys') or self.app, role='', ref='')

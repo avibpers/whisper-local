@@ -314,7 +314,10 @@ no backslash, `@`, user name or `%` in the host), so the host that was checked i
 the host the browser opens, and the bubble shows the whole address. Only the usual
 subdomains may stand before the site's name (`KNOWN_SUBDOMAINS`: `www`, `m`, `app`,
 `docs`, `drive`, `mail`, `web`, `en`, `he`), since a subdomain can carry data as a
-path does. What stays accepted: the loop can still open a path of at most 40
+path does. The site's name must be a real word: at least 3 characters, not a common
+word such as "in" or "open" (`NOT_A_SITE_NAME`), and not the name of the app she works
+in; only the usual port (none, 443 for https, 80 for http) opens. The danger words
+judge the path's words too, so `/delete-account` asks for your password. What stays accepted: the loop can still open a path of at most 40
 characters on a domain whose name the person spoke (for example a look-alike domain
 with another ending). The step is named after its host alone, so words in
 a path (`/order`) never reach the danger list, and it is never kept as a recipe.
