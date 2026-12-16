@@ -47,6 +47,9 @@ ANSWERED = 'answered'
 CONVERSATION_S = 1800.0
 CONVERSATION_ANSWER_CHARS = 1500
 
+# Added to the plan's bubble when its end check failed and nothing more is tried.
+UNCONFIRMED_PLAN = "I couldn't confirm it worked"
+
 # The phases that end a request: each carries the speed it ran at ('reflex',
 # 'plan' or 'explore') for the chat to show.
 FINAL_PHASES = ('done', 'failed', 'not_understood', 'nothing', 'undone', 'cancelled', 'needs_password', 'offer_save')
@@ -224,8 +227,25 @@ class AgentRunner:
             return outcome
         missed = next((op for op, r in zip(ops, results)
                        if op['op'] == 'ui' and r['status'] in ('skipped', 'failed')), None)
-        if missed is None and (outcome != RAN or self._check(plan.get('check') or {})):
-            self._say_held()
+        if missed is None:
+            if outcome != RAN:
+                self._say_held()
+                return outcome
+            checked = self._check(plan.get('check') or {})
+            if checked is None:
+                # The check couldn't be made (the front window unknown, the
+                # app unreadable): no Explore on a guess.
+                logger.info("AI action: the plan's check couldn't be made")
+                self._say_held(unconfirmed=True)
+                return outcome
+            if checked:
+                self._say_held()
+                return outcome
+        if self._changed_something(ops, results):
+            # Something was written, sent or changed: looking again could do
+            # it twice. What the plan did stands, unconfirmed.
+            logger.info("AI action: the plan changed something and couldn't be confirmed; no Explore")
+            self._say_held(unconfirmed=True)
             return outcome
         # Where to go on looking: the app of the step that didn't happen, the
         # check's app, else the program of the window the plan brought up.
@@ -236,11 +256,11 @@ class AgentRunner:
         if not app or desktop.wait_for_app(self.backend.desktop, app, seconds=0.0) is None:
             # Nothing to look in: what the plan did is the answer.
             logger.info(f"AI action: the plan's check failed and {app or 'no app'} can't be looked in")
-            self._say_held()
+            self._say_held(unconfirmed=True)
             return outcome
         explored = self._in_app(sentence, app, done=self._done_lines(ops, results))
         if explored == app_steps.NOT_HERE:
-            self._say_held()
+            self._say_held(unconfirmed=True)
             return outcome
         return explored
 
@@ -252,18 +272,37 @@ class AgentRunner:
             return NOT_UNDERSTOOD
         return outcome
 
+    # Steps that change nothing a second run could double: bringing up a
+    # window, opening, going to a desktop, the clipboard; a step in an app
+    # only when the reviewer rated it read (a switch pressed twice is undone).
+    QUIET_OPS = ('window', 'open', 'open_app', 'desktop', 'copy_text')
+
+    # Whether a step of the plan that writes, sends or changes something ran.
+    @classmethod
+    def _changed_something(cls, ops: list, results: list) -> bool:
+        for op, result in zip(ops, results):
+            if result['status'] != 'done' or op['op'] in cls.QUIET_OPS:
+                continue
+            if op['op'] == 'ui' and op.get('risk') == 'read':
+                continue
+            return True
+        return False
+
     # What the plan's run really did, as done lines for the loop's trail.
     @staticmethod
     def _done_lines(ops: list, results: list) -> List[str]:
         return actions.describe([op for op, r in zip(ops, results) if r['status'] == 'done'], limit=100, past=True)
 
-    # Whether what the plan said should be true is: the window in front has
-    # the words in its title (the picture read again), or the text shows in
-    # the app within 3 s. No check is a pass.
-    def _check(self, check: dict) -> bool:
+    # Whether what the plan said should be true is: True, False, or None when
+    # it can't be told. `window`: every word starts a word of the front
+    # window's title ("Sketch" in "Sketchpad"), or the words are its program
+    # ("spotify" for Spotify.exe); `text`: it shows in the app within 3 s.
+    # No check is a pass.
+    def _check(self, check: dict) -> Optional[bool]:
         if not check:
             return True
         from ..utils import normalize_spoken
+        from .desktop import error_of
         with self.watch.stage('check'):
             if check.get('window'):
                 try:
@@ -271,19 +310,25 @@ class AgentRunner:
                     front = next((w for w in self.backend.world.snapshot()['windows'] if w.get('front')), None)
                 except Exception as e:
                     logger.info(f"AI action: the windows couldn't be read for the check ({e})")
-                    return False
+                    return None
                 if front is None:
-                    return False
+                    return None
+                wanted = normalize_spoken(check['window']).split()
                 title = normalize_spoken(front.get('title') or '').split()
-                return all(word in title for word in normalize_spoken(check['window']).split())
+                exe = str(front.get('exe') or '')
+                program = normalize_spoken(exe[:-4] if exe.lower().endswith('.exe') else exe).replace(' ', '')
+                return (all(any(word.startswith(w) for word in title) for w in wanted)
+                        or (bool(wanted) and ''.join(wanted) == program))
             if check.get('text') and check.get('app'):
                 try:
                     envelope = self.backend.desktop(['wait', '--text', check['text'], '--app', check['app'],
                                                      '--timeout', '3000'])
                 except Exception as e:
                     logger.info(f"AI action: the check couldn't ask the app ({e})")
-                    return False
-                return bool(envelope.get('ok'))
+                    return None
+                if envelope.get('ok'):
+                    return True
+                return False if error_of(envelope).get('code') == 'TIMEOUT' else None
         return True
 
     # A saved AI command: the same checks, no writer.
@@ -468,12 +513,13 @@ class AgentRunner:
             self._say_held()
         return RAN if done else FAILED
 
-    # Says the plan's closing bubble kept by _run_script, once.
-    def _say_held(self):
+    # Says the plan's closing bubble kept by _run_script, once; `unconfirmed`
+    # when its end check failed or couldn't be made.
+    def _say_held(self, unconfirmed: bool = False):
         if self._held:
             phase, text, extra = self._held
             self._held = None
-            self._say(phase, text, **extra)
+            self._say(phase, f"{text} · {UNCONFIRMED_PLAN}" if unconfirmed else text, **extra)
 
     # ── Approval ──
 
