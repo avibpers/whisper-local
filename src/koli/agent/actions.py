@@ -177,6 +177,9 @@ class Backend:
         # The runner's Cancel (AgentRunner sets it): an agent-desktop call
         # running when you cancel is killed, and none starts after it.
         self.stop_event: Optional[threading.Event] = None
+        # The runner's pause (AgentRunner sets it): blocks while she waits for
+        # the decision on a new message; no agent-desktop call starts then.
+        self.pause_gate: Optional[Callable[[], None]] = None
 
     # What the live picture reads from the platform (imported when read).
     def _list_windows(self) -> List[dict]:
@@ -278,7 +281,7 @@ class Backend:
     # One agent-desktop command → its JSON envelope; cut short by a Cancel.
     def desktop(self, args: List[str]) -> dict:
         from . import desktop
-        return desktop.run(args, cancel=self.stop_event)
+        return desktop.run(args, cancel=self.stop_event, pause=self.pause_gate)
 
     # ── Text: the selection, the clipboard, the AI ──
 
@@ -1576,9 +1579,10 @@ def _short(path: str) -> str:
 # [{'op', 'status': done|skipped|failed|cancelled, 'detail', 'undo': {...} or
 # None, 'place': where the result is, for the bubble's Show}]. `cancel`: once
 # it is set no further step starts (they are skipped, "stopped by you"); a
-# step in an app running then is cut short ('cancelled').
+# step in an app running then is cut short ('cancelled'). `pause()` blocks
+# before each step while a new message is decided on.
 def replay(ops: List[dict], backend: Backend, run_command: Callable[[str], bool] = lambda p: False,
-           cancel: Optional[threading.Event] = None) -> List[dict]:
+           cancel: Optional[threading.Event] = None, pause: Callable[[], None] = lambda: None) -> List[dict]:
     results = []
     # Steps in other apps build on each other (the menu, then its item): once
     # one didn't happen, the rest aren't pressed in a screen that isn't the
@@ -1594,6 +1598,7 @@ def replay(ops: List[dict], backend: Backend, run_command: Callable[[str], bool]
             entry.update(status='skipped', detail="the step before it didn't happen")
             results.append(entry)
             continue
+        pause()
         if cancel is not None and cancel.is_set():
             entry.update(status='skipped', detail='stopped by you')
             results.append(entry)

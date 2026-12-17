@@ -24,7 +24,7 @@ word.
 | Quiet for `wake_word.chat_silence_seconds` (20) | It closes. The time doesn't run while the AI works or waits for your answer |
 | × in the window, or saying only a stop phrase: "stop", "stop doing that", "wait", "hold on", "enough", "never mind", "that's all" (or עצור, תעצרי, די, מספיק, חכי, בטל) | It closes, and an AI action still running stops at once. "Stop the music" is a command, not a stop |
 | Esc (the Cancel hotkey) while the AI works | Her request stops at once, as the window's Cancel does; the conversation stays open |
-| Anything else while the AI works | Her request stops, and yours runs; joined with hers when she had changed nothing yet |
+| Anything else while the AI works | She pauses, decides what you mean (after this, instead, a change, undo, a question, stop), says so in her own words and does it |
 
 ## Decisions
 
@@ -58,7 +58,8 @@ word.
   - a fixed command ("music"): it runs, and she goes on with her request; a
     saved AI command (or "undo last action") stops her request and runs after
     it, alone, since it needs the agent she is using;
-  - anything else: the request is stopped, then your message runs. When the
+  - anything else: she decides what it means (next point). Without a decision
+    (the fixed rule): the request is stopped, then your message runs. When the
     stopped request had changed nothing yet (bringing up a window or opening an
     address doesn't count), the two become one request, "open sketch in
     chrome. no, in edge", so you can correct or extend it. When it had already
@@ -70,6 +71,44 @@ word.
   Two requests never run at once: the next waits for the stopped one to end,
   and after 5 s the window says "Still stopping the last request…" (rare now,
   see the next point).
+- **A new message is decided on, not always stop-and-join** (2026-12-17). The
+  owner: "she needs to pause to analyze the next command and understand whether
+  to continue the one she's doing and then do the second, or replace it, or
+  undo", and "she's not replying to me, her message just repeats my words".
+  - **She pauses.** No step, model call or agent-desktop call starts until the
+    decision (`AgentRunner.pause()`, a gate in the plan's run, each step in an
+    app, every model call and every agent-desktop call). What already runs
+    finishes; a model's answer that comes meanwhile waits and is used after.
+    A drawing waits between its batches of 8 lines (it isn't killed). A pause
+    never lasts more than 10 s.
+  - **The small model decides** (`ai.reflex.model`, the quick-actions model,
+    0.3–0.5 s; prompt `DECIDE_SYSTEM` in `agent/reflex.py`). It sees the
+    running request, the lines of what was done so far and the new message,
+    and answers one of:
+
+    | Decision | What happens |
+    |---|---|
+    | `continue_then` | Another task: the current one finishes, then the new one runs on its own |
+    | `replace` | The current one stops; the new one runs on its own, never joined |
+    | `change` | A correction or addition: the current one stops and the two run joined; when something was already done, the new message runs on its own and the writer sees what was done (the history's "Stopped after: …") |
+    | `undo_then` | The current one stops and what it did is undone (its runs in the history); then the new task, when the message has one. Nothing undoable: she says "I can't undo what I did here" and does the new task, or just stops |
+    | `answer` | A question or remark ("how is it going?"): she answers in one line and goes on |
+    | `stop` | She stops; nothing waiting starts |
+
+  - **The fixed rule when there is no decision**: the model is off, takes more
+    than 2 s, fails, or answers something that isn't one of these. Then the
+    rule from before: the request stops; joined when it had changed nothing
+    yet, else the message runs on its own after it. A saved AI command said
+    meanwhile always follows the fixed rule. A stop phrase never waits for a
+    decision: it stops at once.
+  - **She answers at once in her own words**, in the language you spoke: the
+    model's one line ("Okay, I'll add flowers to the house.", "After this
+    house I'll open Spotify."), or her own default line for the decision when
+    it gave none or only repeated your words. Your words are never echoed back
+    as her reply. A message said when the chat had been closed opens it again,
+    in the working state, so her reply is seen.
+  - **One log line per decision**: "AI action: new message while she works →
+    replace (reflex 0.4 s)", or "→ fallback (…)".
 - **A stop lands at once** (2026-12-17). The Cancel no longer waits for what is
   running:
   - a model call (the writer, the reviewer, the quick-actions model, each round

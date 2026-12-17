@@ -147,11 +147,15 @@ def _failure(code: str, message: str) -> dict:
 # Never raises: a missing program, a timeout or a Cancel is an envelope too.
 # `cancel`: when it is set the program isn't started, or is killed where it
 # is (a drawing mid-line); after a kill of real mouse input (--headed) any
-# mouse button it held is let go.
-def run(args: List[str], timeout: float = RUN_SECONDS, cancel: Optional[threading.Event] = None) -> dict:
+# mouse button it held is let go. `pause()` blocks before the program starts
+# while a new message is decided on (a drawing waits between its batches).
+def run(args: List[str], timeout: float = RUN_SECONDS, cancel: Optional[threading.Event] = None,
+        pause: Optional[Callable[[], None]] = None) -> dict:
     exe = program()
     if not exe:
         return _failure('NOT_INSTALLED', f'agent-desktop is not installed ({INSTALL_HINT})')
+    if pause is not None:
+        pause()
     if cancel is not None and cancel.is_set():
         return _failure(STOPPED, STOPPED_MSG)
     args = [str(a) for a in args]

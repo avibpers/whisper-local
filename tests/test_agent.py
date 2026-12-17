@@ -3337,5 +3337,97 @@ class StopAtOnceTests(AgentTestCase):
         self.assertEqual(self.phases().count('cancelled'), 1)
 
 
+
+class NewMessageWhileSheWorksTests(AgentTestCase):
+    """The runner's side of a message said while she works: the pause, the
+    small model's decision, and undoing the request (agent/inbox.py decides)."""
+    runner, phases = RunnerTests.runner, RunnerTests.phases
+
+    def test_the_small_model_decides_with_the_task_and_what_was_done(self):
+        runner = self.runner('')
+        runner.reflex_model = lambda: 'ollama/gemma4:e4b'
+        runner._sentence = 'draw a house in sketch'
+        runner._did = [([{'op': 'window', 'hwnd': 1, 'title': 'Sketch', 'exe': 'chrome.exe'}],
+                        [{'status': 'done', 'detail': '', 'undo': None}])]
+        asked = []
+
+        def complete(feature, messages, json=False, **kw):
+            asked.append((feature, kw.get('fallbacks'), messages[1]['content']))
+            return FakeResult('{"decision": "change", "then": false, "reply": "Okay, flowers too."}')
+        runner.complete = complete
+        self.assertEqual(runner.decide('and add flowers'), {'decision': 'change', 'then': False, 'reply': 'Okay, flowers too.'})
+        feature, fallbacks, body = asked[0]
+        self.assertEqual((feature, fallbacks), ('reflex', False))
+        self.assertIn('draw a house in sketch', body)
+        self.assertIn('Sketch', body, 'what was done is in the prompt')
+
+    def test_no_decision_when_the_model_is_off_slow_or_unclear(self):
+        from koli.agent import runner as runner_module
+        runner = self.runner('')
+        runner.reflex_model = lambda: ''
+        self.assertIsNone(runner.decide('and add flowers'))
+        runner.reflex_model = lambda: 'ollama/gemma4:e4b'
+        runner.complete = lambda feature, messages, json=False, **kw: FakeResult('{"decision": "maybe"}')
+        self.assertIsNone(runner.decide('and add flowers'))
+        never = threading.Event()
+        self.addCleanup(never.set)
+        runner.complete = lambda feature, messages, json=False, **kw: never.wait(5) or FakeResult('{}')
+        with unittest.mock.patch.object(runner_module, 'DECIDE_LIMIT_S', 0.1):
+            started = time.monotonic()
+            self.assertIsNone(runner.decide('and add flowers'))
+            self.assertLess(time.monotonic() - started, 1.0)
+
+    # Paused: no step of the plan starts until she is resumed.
+    def test_a_paused_plan_waits_before_its_next_step(self):
+        from koli.agent import actions
+        runner = self.runner('')
+        runner.pause()
+        results = []
+        worker = threading.Thread(target=lambda: results.append(actions.replay(
+            [{'op': 'window', 'hwnd': 5, 'title': 'Soul'}], self.backend, pause=runner._wait_if_paused)))
+        worker.start()
+        time.sleep(0.15)
+        self.assertEqual((results, getattr(self.backend, 'fronted', [])), ([], []))
+        runner.resume()
+        worker.join(2)
+        self.assertEqual(results[0][0]['status'], 'done')
+
+    # A model answer that comes while she is paused waits for the decision.
+    def test_a_model_answer_waits_while_she_is_paused(self):
+        from koli.agent.runner import cancellable
+        runner = self.runner('')
+        runner.pause()
+        got = []
+        worker = threading.Thread(target=lambda: got.append(cancellable(lambda: FakeResult('plan'), runner._cancel,
+                                                                        pause=runner._wait_if_paused)))
+        worker.start()
+        time.sleep(0.15)
+        self.assertEqual(got, [])
+        runner.resume()
+        worker.join(2)
+        self.assertEqual(got[0].text, 'plan')
+
+    # A Cancel ends a pause at once.
+    def test_a_cancel_ends_a_pause(self):
+        runner = self.runner('')
+        runner.pause()
+        threading.Timer(0.1, runner.cancel).start()
+        started = time.monotonic()
+        runner._wait_if_paused()
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    # "Undo that" said while she works: what the request did is undone, by
+    # its runs in the history; nothing to undo says False.
+    def test_the_request_is_undone_by_its_runs(self):
+        self.file(self.downloads, 'a.jpg')
+        runner = self.runner("move(find_files('downloads'), 'pictures')")
+        self.assertFalse(runner.can_undo_request())
+        runner.handle('move my downloads to pictures')
+        self.assertTrue(runner.can_undo_request())
+        self.assertTrue(runner.undo_request())
+        self.assertTrue((self.downloads / 'a.jpg').exists())
+        self.assertFalse(runner.undo_request(), 'already undone')
+
+
 if __name__ == '__main__':
     unittest.main()

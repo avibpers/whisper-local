@@ -5,6 +5,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
 ## [Unreleased]
 
 ### Added
+- **Koli decides what you mean when you talk while she works.** She pauses, and the small
+  quick-actions model decides in under a second whether your message is a task for after
+  this one, a replacement, a change to what she is doing, an undo, a question for her, or
+  a stop. She says what she'll do in her own words ("After this house I'll open Spotify."),
+  never by repeating yours, and answers a question without stopping. Without that model,
+  or when it is slow or unsure, the rule from before applies (stop; join when nothing was
+  done yet).
 - **Stopping Koli's AI works at once.** Esc (the Cancel hotkey) now stops her while she
   works, as the Cancel button does. Saying "stop doing that", "wait", "hold on",
   "enough", "never mind", "תעצרי", "חכי" or "מספיק" (with or without your wake word)

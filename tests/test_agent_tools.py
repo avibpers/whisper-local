@@ -1545,6 +1545,15 @@ class TestCancelInApps(unittest.TestCase):
         self.assertTrue(desktop.is_stopped(envelope))
         release.assert_not_called()
 
+    # While a new message is decided on, no program starts (a drawing waits
+    # between its batches); the pause is passed first.
+    def test_a_pause_is_waited_on_before_the_program_starts(self):
+        import sys
+        order = []
+        with patch.object(desktop, '_program', sys.executable):
+            desktop.run(['-c', 'print(1)'], cancel=threading.Event(), pause=lambda: order.append('paused'))
+        self.assertEqual(order, ['paused'])
+
     def test_nothing_starts_after_a_cancel(self):
         cancel = threading.Event()
         cancel.set()

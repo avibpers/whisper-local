@@ -139,17 +139,20 @@ class AppSteps:
     # `complete(feature, messages, json=True)` → llm.Result; `say(phase, text,
     # **extra)` → the bubble; `approve(lines, reasons, detail)` → True to go
     # ahead (it tells the bubble itself when not); `pictures()` → whether the
-    # AI may see the app's window; `cancel`: set when you cancel.
+    # AI may see the app's window; `cancel`: set when you cancel; `pause()`
+    # blocks while a new message is decided on (agent/inbox.py).
     def __init__(self, complete: Callable, backend: actions.Backend, memory: app_memory.AppMemory,
                  say: Callable, approve: Callable, cancel: threading.Event,
                  pictures: Callable[[], bool] = lambda: True, clock: Callable[[], float] = time.monotonic,
-                 watch: Stopwatch = None, sleep: Callable[[float], None] = time.sleep, skills: list = ()):
+                 watch: Stopwatch = None, sleep: Callable[[float], None] = time.sleep, skills: list = (),
+                 pause: Callable[[], None] = lambda: None):
         self.complete = complete
         self.backend = backend
         self.memory = memory
         self.say = say
         self.approve = approve
         self.cancel = cancel
+        self.pause = pause
         self.pictures = pictures
         self.clock = clock
         self.watch = watch or Stopwatch()       # the request's stopwatch: looking, asking the AI, doing
@@ -461,6 +464,7 @@ class AppSteps:
         reasons = policy.ui_reasons(op)
         if reasons and not self.approve([line], reasons, line):
             return CANCELLED
+        self.pause()
         if self.cancel.is_set():
             return CANCELLED
         if not quiet:

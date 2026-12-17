@@ -382,7 +382,9 @@ class InboxTests(unittest.TestCase):
         self.runner.finish.set()
         self.assertTrue(inbox.wait_idle(2))
         self.assertEqual(self.runner.most_inside, 1, 'never two requests at once')
-        self.assertIn('Stopped: open sketch in chrome · now: open sketch in chrome. no, in edge', self.koli_turns())
+        # Her own words, not yours repeated back (2026-12-17: "her message just repeats my words").
+        self.assertIn("I'm doing it again with your change.", self.koli_turns())
+        self.assertFalse(any('no, in edge' in t for t in self.koli_turns()))
         self.assertFalse(inbox.busy())
         self.assertEqual(self.chat.state, 'listening', 'listening again once nothing waits')
 
@@ -449,6 +451,213 @@ class InboxTests(unittest.TestCase):
         self.runner.may_stop.set()
         self.assertTrue(inbox.wait_idle(2))
         self.assertEqual(self.runner.started, ['open sketch'])
+
+
+class DecidingRunner(FakeRunner):
+    """A FakeRunner with the small model on: `verdict` is what decide()
+    answers (a dict, or None for no clear answer); `decide_gate` holds the
+    decision until set. `steps` counts the loop's rounds outside a pause."""
+
+    def __init__(self, verdict=None, can_undo=True, **kwargs):
+        super().__init__(**kwargs)
+        self.verdict, self.can_undo = verdict, can_undo
+        self.decide_gate = threading.Event()
+        self.decide_gate.set()
+        self._go = threading.Event()
+        self._go.set()
+        self.decided, self.undone, self.steps = [], 0, 0
+        self.steps_while_paused = 0
+
+    def can_decide(self):
+        return True
+
+    def pause(self):
+        self._go.clear()
+
+    def resume(self):
+        self._go.set()
+
+    def decide(self, message):
+        self.decide_gate.wait(2)
+        self.decided.append(message)
+        return self.verdict
+
+    def can_undo_request(self):
+        return self.can_undo
+
+    def undo_request(self):
+        self.undone += 1
+        return self.can_undo
+
+    def handle(self, request, fresh=True):
+        from koli.agent.runner import CANCELLED, RAN
+        self.begin.wait(2)
+        with self._lock:
+            self.started.append(request)
+            self.inside += 1
+        try:
+            while not self.finish.is_set():
+                if self._cancel.is_set():
+                    return CANCELLED
+                if self._go.is_set():
+                    self.steps += 1
+                else:
+                    self._go.wait(0.002)
+                time.sleep(0.002)
+            return RAN
+        finally:
+            with self._lock:
+                self.inside -= 1
+
+
+class DecisionTests(unittest.TestCase):
+    """A message while she works: she pauses, the small model decides, she says
+    what she'll do in her own words (2026-12-17)."""
+
+    def make(self, decision=None, reply='', then=False, **runner_args):
+        from koli.agent.inbox import AgentInbox
+        FakeTimer.made = []
+        verdict = {'decision': decision, 'then': then, 'reply': reply} if decision else None
+        self.runner = DecidingRunner(verdict=verdict, **runner_args)
+        self.chat = ChatSession(publish=lambda payload: None, timer=FakeTimer)
+        self.chat.open()
+        self.inbox = AgentInbox(runner=lambda: self.runner, chat=lambda: self.chat, timer=FakeTimer)
+        self.addCleanup(lambda: (self.runner.finish.set(), self.inbox.wait_idle(2)))
+        return self.inbox
+
+    def koli_turns(self):
+        return [t['text'] for t in self.chat.turns if t['who'] == 'koli']
+
+    def start(self, inbox, first='draw a house in sketch'):
+        inbox.submit(first)
+        self.assertTrue(wait_for(lambda: self.runner.started))
+
+    # The decision is waited on with her paused: nothing of hers goes on.
+    def test_she_pauses_while_it_is_decided(self):
+        inbox = self.make('continue_then', reply='After the house I will open Spotify.')
+        self.start(inbox)
+        self.runner.decide_gate.clear()
+        inbox.submit('then open spotify')
+        self.assertTrue(wait_for(lambda: not self.runner._go.is_set()))
+        time.sleep(0.02)
+        steps = self.runner.steps
+        time.sleep(0.05)
+        self.assertEqual(self.runner.steps, steps, 'no step while the decision is made')
+        self.assertEqual(self.chat.status, 'One moment…')
+        self.runner.decide_gate.set()
+        self.assertTrue(wait_for(lambda: self.runner.steps > steps), 'she goes on after it')
+
+    def test_another_task_runs_after_this_one(self):
+        inbox = self.make('continue_then', reply='After the house I will open Spotify.')
+        self.start(inbox)
+        inbox.submit('then open spotify')
+        self.assertTrue(wait_for(lambda: 'After the house I will open Spotify.' in self.koli_turns()))
+        self.assertEqual(self.runner.cancels, 0, 'the house is finished first')
+        self.runner.finish.set()
+        self.assertTrue(inbox.wait_idle(2))
+        self.assertEqual(self.runner.started, ['draw a house in sketch', 'then open spotify'])
+
+    def test_replace_stops_and_runs_the_new_one_alone(self):
+        inbox = self.make('replace', reply='Okay, a cat instead.')
+        self.start(inbox)
+        inbox.submit('forget it, draw a cat')
+        self.assertTrue(wait_for(lambda: len(self.runner.started) == 2))
+        self.assertEqual(self.runner.started[1], 'forget it, draw a cat', 'never joined with the house')
+        self.assertIn('Okay, a cat instead.', self.koli_turns())
+
+    def test_a_change_joins_the_request(self):
+        inbox = self.make('change', reply='Okay, I will add flowers to the house.')
+        self.start(inbox)
+        inbox.submit('and add flowers')
+        self.assertTrue(wait_for(lambda: len(self.runner.started) == 2))
+        self.assertEqual(self.runner.started[1], 'draw a house in sketch. and add flowers')
+        self.assertIn('Okay, I will add flowers to the house.', self.koli_turns())
+
+    def test_undo_then_undoes_before_the_new_request(self):
+        inbox = self.make('undo_then', then=True)
+        self.start(inbox)
+        inbox.submit('undo that and draw a cat')
+        self.assertTrue(wait_for(lambda: len(self.runner.started) == 2))
+        self.assertEqual(self.runner.undone, 1, 'undone before the new request')
+        self.assertEqual(self.runner.started[1], 'undo that and draw a cat')
+        self.assertIn("Okay, I'll undo what I did, then do that.", self.koli_turns())
+
+    def test_what_cant_be_undone_is_said(self):
+        inbox = self.make('undo_then', reply='Okay, taking it back.', can_undo=False)
+        self.start(inbox)
+        inbox.submit('undo that')
+        self.assertTrue(wait_for(lambda: self.runner.cancels == 1))
+        self.runner.finish.set()
+        self.assertTrue(inbox.wait_idle(2))
+        self.assertEqual((self.runner.undone, len(self.runner.started)), (0, 1))
+        self.assertIn("I can't undo what I did here; I stopped it.", self.koli_turns())
+
+    def test_a_question_is_answered_and_she_goes_on(self):
+        inbox = self.make('answer', reply='The walls are drawn; the roof is next.')
+        self.start(inbox)
+        inbox.submit("why don't you answer me?")
+        self.assertTrue(wait_for(lambda: 'The walls are drawn; the roof is next.' in self.koli_turns()))
+        self.assertTrue(self.runner._go.is_set(), 'resumed')
+        self.runner.finish.set()
+        self.assertTrue(inbox.wait_idle(2))
+        self.assertEqual((self.runner.cancels, self.runner.started), (0, ['draw a house in sketch']))
+
+    def test_stop_stops_and_nothing_runs_after(self):
+        inbox = self.make('stop', reply='Stopped.')
+        self.start(inbox)
+        inbox.submit('ok enough of that now')
+        self.assertTrue(inbox.wait_idle(2))
+        self.assertEqual(self.runner.started, ['draw a house in sketch'])
+        self.assertIn('Stopped.', self.koli_turns())
+
+    # No clear answer (model off, slow, unreadable): the fixed rule, and a line of hers.
+    def test_without_a_decision_the_fixed_rule(self):
+        from koli.agent.inbox import REPLIES
+        inbox = self.make(None)
+        self.start(inbox)
+        with self.assertLogs('koli.agent.inbox', level='INFO') as logs:
+            inbox.submit('no, in edge')
+            self.assertTrue(wait_for(lambda: len(self.runner.started) == 2))
+        self.assertEqual(self.runner.started[1], 'draw a house in sketch. no, in edge')
+        self.assertIn(REPLIES['fallback'], self.koli_turns())
+        self.assertTrue(any('new message while she works → fallback' in line for line in logs.output))
+
+    def test_each_decision_is_one_log_line(self):
+        inbox = self.make('replace', reply='Okay.')
+        self.start(inbox)
+        with self.assertLogs('koli.agent.inbox', level='INFO') as logs:
+            inbox.submit('draw a cat instead')
+            self.assertTrue(wait_for(lambda: len(self.runner.started) == 2))
+        self.assertEqual(sum('new message while she works → replace (reflex' in line for line in logs.output), 1)
+
+    # "Stop" during the decision drops the message being decided on.
+    def test_a_stop_while_deciding_drops_the_message(self):
+        inbox = self.make('continue_then')
+        self.start(inbox)
+        self.runner.decide_gate.clear()
+        inbox.submit('then open spotify')
+        self.assertTrue(wait_for(lambda: self.runner.decided == [] and not self.runner._go.is_set()))
+        self.assertTrue(inbox.stop())
+        self.runner.decide_gate.set()
+        self.assertTrue(inbox.wait_idle(2))
+        self.assertEqual(self.runner.started, ['draw a house in sketch'])
+
+
+class DecisionPromptTests(unittest.TestCase):
+    def test_the_answer_is_read_and_an_echo_is_never_her_reply(self):
+        from koli.agent.reflex import parse_decision
+        self.assertEqual(parse_decision('{"decision": "change", "then": false, "reply": "Okay, blue it is."}', 'make it blue'),
+                         {'decision': 'change', 'then': False, 'reply': 'Okay, blue it is.'})
+        self.assertEqual(parse_decision('{"decision": "change", "reply": "Make it blue!"}', 'make it blue')['reply'], '')
+        self.assertIsNone(parse_decision('{"decision": "dance"}'))
+        self.assertIsNone(parse_decision('not json'))
+
+    def test_the_prompt_holds_the_task_what_was_done_and_the_message_as_data(self):
+        from koli.agent.reflex import decide_messages
+        body = decide_messages('draw a house', ['Drew 8 lines in sketch'], 'and add flowers')[1]['content']
+        self.assertIn('"draw a house"', body)
+        self.assertIn('Drew 8 lines in sketch', body)
+        self.assertIn('"and add flowers"', body)
 
 
 class TalkWhileSheWorksTests(unittest.TestCase):
@@ -556,6 +765,18 @@ class TalkWhileSheWorksTests(unittest.TestCase):
         sm.live = None
         sm.get_current_state = lambda: 'idle'
         sm._cancel_pending_send = lambda reason: False
+
+    # The chat was closed during her run: what you say next opens it again,
+    # in the working state, so her reply is seen (log 2026-12-17).
+    def test_a_message_during_a_run_reopens_the_chat(self):
+        sm = self._sm()
+        sm._handle_command_transcription('draw a house in sketch', source='personal')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        sm.agent_chat.close('closed')
+        sm._handle_command_transcription('and add flowers', source='personal')
+        self.assertTrue(sm.agent_chat.is_open())
+        self.assertEqual(sm.agent_chat.state, 'working', 'the silence clock waits while she works')
+        self.assertEqual(sm.agent_chat.turns[0]['text'], 'and add flowers')
 
     def test_a_fixed_command_runs_and_leaves_her_working(self):
         sm = self._sm()

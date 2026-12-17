@@ -84,6 +84,11 @@ UNCONFIRMED_PLAN = "I couldn't confirm it worked"
 # and how often the wait for its answer looks at the Cancel, in seconds.
 STOPPED_BY_YOU = 'Stopped by you'
 MODEL_STOP_POLL_S = 0.1
+# While a new message is decided on (agent/inbox.py) she is paused: the
+# decision may take this long at most, and a pause never outlasts PAUSE_LIMIT_S
+# (if the decision never comes, she goes on).
+DECIDE_LIMIT_S = 2.0
+PAUSE_LIMIT_S = 10.0
 
 
 # A model call you can stop: it runs on a thread of its own while the caller
@@ -92,8 +97,13 @@ MODEL_STOP_POLL_S = 0.1
 # left to finish in the background (its answer is thrown away) and an error
 # Result comes back at once. An answer that is already there wins over a
 # Cancel set just after; an exception of the call is raised here.
-def cancellable(call: Callable[[], object], cancel: threading.Event, poll_s: float = MODEL_STOP_POLL_S):
+# `pause()` blocks while she is paused: no call starts then, and an answer
+# that comes meanwhile waits for the decision before it is used.
+def cancellable(call: Callable[[], object], cancel: threading.Event, poll_s: float = MODEL_STOP_POLL_S,
+                pause: Optional[Callable[[], None]] = None):
     from ..llm.types import Result
+    if pause is not None:
+        pause()
     if cancel.is_set():
         return Result(error=STOPPED_BY_YOU)
     box: dict = {}
@@ -112,8 +122,32 @@ def cancellable(call: Callable[[], object], cancel: threading.Event, poll_s: flo
         if cancel.is_set():
             logger.info("AI action: you cancelled during a model call; it ends in the background, its answer unused")
             return Result(error=STOPPED_BY_YOU)
+    if pause is not None:
+        pause()
     if 'error' in box:
         raise box['error']
+    return box['result']
+
+
+# The answer of `call`, or None when it takes longer than `seconds` (it is
+# left to end in the background) or raises.
+def within(call: Callable[[], object], seconds: float):
+    box: dict = {}
+    finished = threading.Event()
+
+    def work():
+        try:
+            box['result'] = call()
+        except Exception as e:
+            box['error'] = e
+        finally:
+            finished.set()
+
+    threading.Thread(target=work, daemon=True, name='agent-decision').start()
+    if not finished.wait(seconds) or 'error' in box:
+        if 'error' in box:
+            logger.info(f"AI action: the decision model failed ({box['error']})")
+        return None
     return box['result']
 
 # The phases that end a request: each carries the speed it ran at ('reflex',
@@ -170,6 +204,13 @@ class AgentRunner:
         self._cancel = threading.Event()
         # agent-desktop calls see the Cancel too: a drawing stops mid-line.
         self.backend.stop_event = self._cancel
+        # Set while she may go on; cleared while a new message is decided on
+        # (pause()). agent-desktop calls wait on it too (a drawing between batches).
+        self._go = threading.Event()
+        self._go.set()
+        self.backend.pause_gate = self._wait_if_paused
+        self._sentence = ''                 # the request running now
+        self._request_started = 0.0         # when it started (time.time()), for undo_request()
         self._click = threading.Event()
         self.busy = False
         self.watch = Stopwatch()
@@ -210,7 +251,7 @@ class AgentRunner:
     # round in an app) goes through here, so a Cancel never waits for one.
     # `self.complete` is read at each call (tests swap it).
     def _ask_model(self, *args, **kwargs):
-        return cancellable(lambda: self.complete(*args, **kwargs), self._cancel)
+        return cancellable(lambda: self.complete(*args, **kwargs), self._cancel, pause=self._wait_if_paused)
 
     # ── From the bubble ──
 
@@ -222,6 +263,75 @@ class AgentRunner:
     # just then still stops that request (agent/inbox.py).
     def clear_cancel(self):
         self._cancel.clear()
+        self._go.set()
+
+    # ── A new message while she works (agent/inbox.py decides) ──
+
+    # She holds still: no step, model call or agent-desktop call starts until
+    # resume() or a Cancel. What already runs finishes.
+    def pause(self):
+        self._go.clear()
+
+    def resume(self):
+        self._go.set()
+
+    # Every step, model call and agent-desktop call passes here first.
+    def _wait_if_paused(self):
+        if self._go.is_set():
+            return
+        deadline = time.monotonic() + PAUSE_LIMIT_S
+        while not self._go.wait(0.05):
+            if self._cancel.is_set():
+                return
+            if time.monotonic() >= deadline:
+                logger.info(f"AI action: no decision on your new message after {PAUSE_LIMIT_S:.0f} s; she goes on")
+                self._go.set()
+                return
+
+    # Whether a new message can be decided on by the small model (it is set).
+    def can_decide(self) -> bool:
+        return bool(str(self.reflex_model() or '').strip())
+
+    # What the small model makes of `message`, said while this request runs:
+    # {'decision', 'then', 'reply'} (agent/reflex.py), or None when the model
+    # is off, slower than DECIDE_LIMIT_S, or its answer can't be read.
+    def decide(self, message: str) -> Optional[dict]:
+        if not self.can_decide():
+            return None
+        prompt = reflex.decide_messages(self._sentence, self.done_so_far(), message)
+        result = within(lambda: self.complete('reflex', prompt, json=True, fallbacks=False,
+                                              options=reflex.OLLAMA_OPTIONS), DECIDE_LIMIT_S)
+        if result is None or not getattr(result, 'ok', False):
+            return None
+        return reflex.parse_decision(result.text, message)
+
+    # What the running request has done so far, as short past-tense lines.
+    def done_so_far(self) -> List[str]:
+        lines: List[str] = []
+        for item in list(self._did):
+            ops, results = (item.ops, item.results) if hasattr(item, 'ops') else item
+            lines += actions.describe([op for op, r in zip(list(ops), list(results)) if r['status'] == 'done'],
+                                      limit=20, past=True)
+        return lines
+
+    # Whether anything the running request did so far can be undone.
+    def can_undo_request(self) -> bool:
+        for item in list(self._did):
+            results = item.results if hasattr(item, 'ops') else item[1]
+            if any(r.get('undo') and r['status'] == 'done' for r in list(results)):
+                return True
+        return False
+
+    # Undoes what the last request did (its runs in the history since it
+    # started). False, with nothing said, when none of it can be undone.
+    def undo_request(self) -> bool:
+        runs = [r for r in self.journal.runs() if r.get('at', 0) >= self._request_started and not r.get('undone')
+                and any(x.get('undo') and x.get('status') == 'done' for x in r.get('results') or [])]
+        if not runs:
+            return False
+        for run in reversed(runs):
+            self.undo(run['id'])
+        return True
 
     # Whether the request running now (or just ended) wrote, sent or changed
     # something a second run could do again; bringing up a window or opening
@@ -273,6 +383,7 @@ class AgentRunner:
         if fresh:
             self._cancel.clear()
         self._did = []
+        self._sentence, self._request_started = sentence, time.time()
         self._start_watch()
         self.busy = True
         try:
@@ -494,7 +605,8 @@ class AgentRunner:
     # changed nothing; after a change it ends here, never redone (Ruling 16).
     def _in_app_recipe(self, sentence: str, app: str, steps: List[dict]) -> Optional[str]:
         loop = app_steps.AppSteps(self._ask_model, self.backend, self.memory, self._say, self._approved, self._cancel,
-                                  pictures=self.backend.pictures_enabled, watch=self.watch, skills=self.skills)
+                                  pictures=self.backend.pictures_enabled, watch=self.watch, skills=self.skills,
+                                  pause=self._wait_if_paused)
         self._did.append(loop)
         self.speed = 'reflex'
         ended = loop.run_recipe(sentence, app, steps)
@@ -677,6 +789,7 @@ class AgentRunner:
     def run_saved(self, script: str, phrase: str) -> str:
         self._cancel.clear()
         self._did = []
+        self._sentence, self._request_started = phrase, time.time()
         self._questions = 0
         self._start_watch()
         self.busy = True
@@ -872,7 +985,8 @@ class AgentRunner:
                 return CANCELLED
         self._say('working', 'Working…', lines=lines)
         with self.watch.stage('act'):
-            results = actions.replay(ops, self.backend, run_command=self.run_fixed, cancel=self._cancel)
+            results = actions.replay(ops, self.backend, run_command=self.run_fixed, cancel=self._cancel,
+                                     pause=self._wait_if_paused)
         self._replayed = (ops, results)
         self._did.append((ops, results))
         if self._cancel.is_set():
@@ -1010,7 +1124,8 @@ class AgentRunner:
             self._say('failed', f"{spoken} isn't open", heard=sentence)
             return FAILED
         loop = app_steps.AppSteps(self._ask_model, self.backend, self.memory, self._say, self._approved, self._cancel,
-                                  pictures=self.backend.pictures_enabled, watch=self.watch, skills=self.skills)
+                                  pictures=self.backend.pictures_enabled, watch=self.watch, skills=self.skills,
+                                  pause=self._wait_if_paused)
         self._did.append(loop)
         self.speed = 'explore'
         # Only a run that does the whole request from the start may become a
