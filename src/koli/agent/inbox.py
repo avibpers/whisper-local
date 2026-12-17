@@ -40,6 +40,21 @@ def join_messages(messages: List[str]) -> str:
     return joined
 
 
+# The new task the small model cut out of your message ("undo that and draw a
+# cat" → "draw a cat"), only when it is a run of your own words: text the
+# model wrote itself never becomes a request ('' then: she undoes and waits).
+def _said_part(task: str, message: str) -> str:
+    from ..utils import normalize_spoken
+    words, said = normalize_spoken(task or '').split(), normalize_spoken(message or '').split()
+    if not words:
+        return ''
+    for start in range(len(said) - len(words) + 1):
+        if said[start:start + len(words)] == words:
+            return task.strip()
+    logger.info("AI action: the new task the model gave isn't in your words; only the undo runs")
+    return ''
+
+
 def _short(text: str, limit: int = 60) -> str:
     return text if len(text) <= limit else text[:limit] + '…'
 
@@ -241,7 +256,7 @@ class AgentInbox:
                 self._interrupt()
             self._replied = True        # her reply now says it: nothing more when the run ends
         elif decision == 'undo_then':
-            task = verdict.get('task') or ''
+            task = _said_part(verdict.get('task') or '', text)
             if not self._can_undo(runner):
                 # Nothing it did has an undo: say so, and do the new part (or stop).
                 if task:

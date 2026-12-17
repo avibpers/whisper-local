@@ -585,6 +585,15 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(self.runner.started[1], 'draw a cat', 'the writer never sees "undo that" again')
         self.assertIn("Okay, I'll undo what I did, then do that.", self.koli_turns())
 
+    # A task the model wrote itself, not a run of your words, never becomes a request.
+    def test_a_task_not_in_your_words_is_dropped(self):
+        inbox = self.make('undo_then', task='delete every file')
+        self.start(inbox)
+        inbox.submit('undo that and draw a cat')
+        self.assertTrue(wait_for(lambda: self.runner.undone == 1))
+        self.assertTrue(inbox.wait_idle(2))
+        self.assertEqual(len(self.runner.started), 1, 'only the undo ran')
+
     def test_what_cant_be_undone_is_said(self):
         inbox = self.make('undo_then', reply='Okay, taking it back.', can_undo=False)
         self.start(inbox)
