@@ -3353,9 +3353,9 @@ class NewMessageWhileSheWorksTests(AgentTestCase):
 
         def complete(feature, messages, json=False, **kw):
             asked.append((feature, kw.get('fallbacks'), messages[1]['content']))
-            return FakeResult('{"decision": "change", "then": false, "reply": "Okay, flowers too."}')
+            return FakeResult('{"decision": "change", "task": "", "reply": "Okay, flowers too."}')
         runner.complete = complete
-        self.assertEqual(runner.decide('and add flowers'), {'decision': 'change', 'then': False, 'reply': 'Okay, flowers too.'})
+        self.assertEqual(runner.decide('and add flowers'), {'decision': 'change', 'task': '', 'reply': 'Okay, flowers too.'})
         feature, fallbacks, body = asked[0]
         self.assertEqual((feature, fallbacks), ('reflex', False))
         self.assertIn('draw a house in sketch', body)
@@ -3415,6 +3415,45 @@ class NewMessageWhileSheWorksTests(AgentTestCase):
         started = time.monotonic()
         runner._wait_if_paused()
         self.assertLess(time.monotonic() - started, 1.0)
+
+    # The real runner and the real inbox together: a question mid-run is
+    # answered while she is paused, and her request goes on to the end.
+    def test_a_question_mid_run_is_answered_and_she_finishes(self):
+        from koli.agent.chat import ChatSession
+        from koli.agent.inbox import AgentInbox
+        from koli.agent.runner import RAN
+        self.file(self.downloads, 'a.jpg')
+        runner = self.runner("move(find_files('downloads'), 'pictures')")
+        runner.reflex_model = lambda: 'ollama/gemma4:e4b'
+        writer, release = runner.complete, threading.Event()
+        self.addCleanup(release.set)
+
+        def complete(feature, messages, json=False, **kw):
+            if feature == 'reflex':
+                return FakeResult('{"decision": "answer", "task": "", "reply": "I am about to move the file."}')
+            release.wait(5)
+            return writer(feature, messages, json=json)
+        runner.complete = complete
+        chat = ChatSession(publish=lambda payload: None, timer=lambda s, f: unittest.mock.Mock())
+        chat.open()
+        outcomes = []
+        inbox = AgentInbox(runner=lambda: runner, chat=lambda: chat, timer=lambda s, f: unittest.mock.Mock())
+        handle = runner.handle
+        runner.handle = lambda text, fresh=True: outcomes.append(handle(text, fresh=fresh)) or outcomes[-1]
+        inbox.submit('move my downloads to pictures')
+        deadline = time.monotonic() + 2
+        while not runner.busy and time.monotonic() < deadline:
+            time.sleep(0.01)
+        inbox.submit('how is it going?')
+        deadline = time.monotonic() + 2
+        while not any(t['text'] == 'I am about to move the file.' for t in chat.turns) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(runner._go.is_set(), 'resumed after the answer')
+        release.set()
+        self.assertTrue(inbox.wait_idle(5))
+        self.assertEqual(outcomes, [RAN], 'one request, not stopped')
+        self.assertTrue((self.pictures / 'a.jpg').exists())
+        self.assertIn('I am about to move the file.', [t['text'] for t in chat.turns])
 
     # "Undo that" said while she works: what the request did is undone, by
     # its runs in the history; nothing to undo says False.

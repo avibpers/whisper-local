@@ -293,7 +293,7 @@ class AgentRunner:
         return bool(str(self.reflex_model() or '').strip())
 
     # What the small model makes of `message`, said while this request runs:
-    # {'decision', 'then', 'reply'} (agent/reflex.py), or None when the model
+    # {'decision', 'task', 'reply'} (agent/reflex.py), or None when the model
     # is off, slower than DECIDE_LIMIT_S, or its answer can't be read.
     def decide(self, message: str) -> Optional[dict]:
         if not self.can_decide():

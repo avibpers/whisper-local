@@ -91,7 +91,7 @@ word.
     | `continue_then` | Another task: the current one finishes, then the new one runs on its own |
     | `replace` | The current one stops; the new one runs on its own, never joined |
     | `change` | A correction or addition: the current one stops and the two run joined; when something was already done, the new message runs on its own and the writer sees what was done (the history's "Stopped after: …") |
-    | `undo_then` | The current one stops and what it did is undone (its runs in the history); then the new task, when the message has one. Nothing undoable: she says "I can't undo what I did here" and does the new task, or just stops |
+    | `undo_then` | The current one stops and what it did is undone (its runs in the history); then the new task, when the message has one. The model gives that task without the undo part ("draw a cat"), so the writer never takes "undo that" for a Ctrl+Z of its own. Nothing undoable: she says "I can't undo what I did here" and does the new task, or just stops |
     | `answer` | A question or remark ("how is it going?"): she answers in one line and goes on |
     | `stop` | She stops; nothing waiting starts |
 
@@ -105,8 +105,11 @@ word.
     model's one line ("Okay, I'll add flowers to the house.", "After this
     house I'll open Spotify."), or her own default line for the decision when
     it gave none or only repeated your words. Your words are never echoed back
-    as her reply. A message said when the chat had been closed opens it again,
-    in the working state, so her reply is seen.
+    as her reply. She says it once: when the request then stops and the
+    message joins it, no second line follows. When she goes on (after this,
+    an answer) her status line comes back. A message said when the chat had
+    been closed opens it again, in the working state, so her reply is seen
+    (the window's × itself stops her).
   - **One log line per decision**: "AI action: new message while she works →
     replace (reflex 0.4 s)", or "→ fallback (…)".
 - **A stop lands at once** (2026-12-17). The Cancel no longer waits for what is

@@ -82,9 +82,10 @@ class Alone:
 
 class _Deciding:
     # A message said during request number `run_id`, while the small model
-    # decides what it means.
-    def __init__(self, text: str, run_id: int):
-        self.text, self.run_id = text, run_id
+    # decides what it means; `status`: the chat's status line before it, put
+    # back when she goes on.
+    def __init__(self, text: str, run_id: int, status: str = ''):
+        self.text, self.run_id, self.status = text, run_id, status
 
 
 class AgentInbox:
@@ -104,6 +105,7 @@ class AgentInbox:
         self._current: Optional[str] = None    # the request running now
         self._run_id = 0                       # counts the requests started, for the stop watch
         self._interrupted = False              # a new message asked the current request to stop
+        self._replied = False                  # she already said what she'll do about it (a decision)
         self._worker: Optional[threading.Thread] = None
         self._idle = threading.Event()
         self._idle.set()
@@ -129,7 +131,7 @@ class AgentInbox:
         with self._lock:
             runner = self._runner() if self._worker is not None and self._current is not None else None
             if runner is not None and not isinstance(text, Job) and self._can_decide(runner):
-                deciding = _Deciding(text, self._run_id)
+                deciding = _Deciding(text, self._run_id, self._chat_status())
                 self._deciding.append(deciding)
                 runner.pause()
             else:
@@ -198,6 +200,8 @@ class AgentInbox:
             self._say(reply)
         if label in ('replace', 'change', 'fallback', 'undo_then', 'stop'):
             self._watch_stop(message.run_id)
+        elif label in ('continue_then', 'answer'):
+            self._tell_working(message.status or 'Working…')     # she goes on: not "One moment…" any more
 
     # What the decision does, under the lock. Returns (her reply, the label for
     # the log); ('', '') when the message was dropped meanwhile (a stop).
@@ -235,19 +239,20 @@ class AgentInbox:
             self._pending.append(text)
             if not self._interrupted:
                 self._interrupt()
+            self._replied = True        # her reply now says it: nothing more when the run ends
         elif decision == 'undo_then':
-            then = verdict.get('then')
+            task = verdict.get('task') or ''
             if not self._can_undo(runner):
                 # Nothing it did has an undo: say so, and do the new part (or stop).
-                if then:
-                    self._pending.append(Alone(text))
+                if task:
+                    self._pending.append(Alone(task))
                 runner.cancel()
-                reply = f"{CANT_UNDO}; {'doing what you asked instead' if then else 'I stopped it'}."
+                reply = f"{CANT_UNDO}; {'doing what you asked instead' if task else 'I stopped it'}."
             else:
                 undo = Job('undo what she did', lambda: self._undo(runner))
-                self._pending[:0] = [undo] + ([Alone(text)] if then else [])
+                self._pending[:0] = [undo] + ([Alone(task)] if task else [])
                 runner.cancel()
-                reply = reply or REPLIES['undo_then' if then else 'undo']
+                reply = reply or REPLIES['undo_then' if task else 'undo']
         elif decision == 'stop':
             self._pending = [item for item in self._pending if isinstance(item, Job)]
             runner.cancel()
@@ -349,6 +354,7 @@ class AgentInbox:
         request = str(request)
         with self._lock:
             interrupted, self._interrupted = self._interrupted, False
+            replied, self._replied = self._replied, False
             self._current = None
             if not interrupted or not self._pending:
                 return
@@ -364,7 +370,10 @@ class AgentInbox:
         logger.info(f"AI action interrupted: stopped \"{_short(request)}\", "
                     f"{'it had already changed something' if changed else 'it had done nothing yet'}; "
                     f"next{' (joined)' if joined else ''}: \"{_short(upcoming)}\"")
-        # Her own words, never yours repeated back.
+        # Her own words, never yours repeated back; once only, when her
+        # decision's reply already said what happens, nothing more.
+        if replied:
+            return
         if joined:
             self._say("I'm doing it again with your change.", 'cancelled')
         else:
@@ -392,6 +401,11 @@ class AgentInbox:
             timer.start()
         except Exception as e:
             logger.debug(f"AI action: stop watch not started ({e})")
+
+    # The chat's status line now ('' without a chat).
+    def _chat_status(self) -> str:
+        chat = self._chat()
+        return str(getattr(chat, 'status', '') or '') if chat is not None else ''
 
     # One line of hers in the chat.
     def _say(self, text: str, kind: str = 'reply') -> None:

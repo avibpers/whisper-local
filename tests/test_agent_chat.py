@@ -514,10 +514,10 @@ class DecisionTests(unittest.TestCase):
     """A message while she works: she pauses, the small model decides, she says
     what she'll do in her own words (2026-12-17)."""
 
-    def make(self, decision=None, reply='', then=False, **runner_args):
+    def make(self, decision=None, reply='', task='', **runner_args):
         from koli.agent.inbox import AgentInbox
         FakeTimer.made = []
-        verdict = {'decision': decision, 'then': then, 'reply': reply} if decision else None
+        verdict = {'decision': decision, 'task': task, 'reply': reply} if decision else None
         self.runner = DecidingRunner(verdict=verdict, **runner_args)
         self.chat = ChatSession(publish=lambda payload: None, timer=FakeTimer)
         self.chat.open()
@@ -553,6 +553,7 @@ class DecisionTests(unittest.TestCase):
         inbox.submit('then open spotify')
         self.assertTrue(wait_for(lambda: 'After the house I will open Spotify.' in self.koli_turns()))
         self.assertEqual(self.runner.cancels, 0, 'the house is finished first')
+        self.assertTrue(wait_for(lambda: self.chat.status == 'Working…'), 'not "One moment…" while she goes on')
         self.runner.finish.set()
         self.assertTrue(inbox.wait_idle(2))
         self.assertEqual(self.runner.started, ['draw a house in sketch', 'then open spotify'])
@@ -571,15 +572,17 @@ class DecisionTests(unittest.TestCase):
         inbox.submit('and add flowers')
         self.assertTrue(wait_for(lambda: len(self.runner.started) == 2))
         self.assertEqual(self.runner.started[1], 'draw a house in sketch. and add flowers')
-        self.assertIn('Okay, I will add flowers to the house.', self.koli_turns())
+        self.runner.finish.set()
+        self.assertTrue(self.inbox.wait_idle(2))
+        self.assertEqual(self.koli_turns(), ['Okay, I will add flowers to the house.'], 'one reply, hers')
 
     def test_undo_then_undoes_before_the_new_request(self):
-        inbox = self.make('undo_then', then=True)
+        inbox = self.make('undo_then', task='draw a cat')
         self.start(inbox)
         inbox.submit('undo that and draw a cat')
         self.assertTrue(wait_for(lambda: len(self.runner.started) == 2))
         self.assertEqual(self.runner.undone, 1, 'undone before the new request')
-        self.assertEqual(self.runner.started[1], 'undo that and draw a cat')
+        self.assertEqual(self.runner.started[1], 'draw a cat', 'the writer never sees "undo that" again')
         self.assertIn("Okay, I'll undo what I did, then do that.", self.koli_turns())
 
     def test_what_cant_be_undone_is_said(self):
@@ -646,8 +649,10 @@ class DecisionTests(unittest.TestCase):
 class DecisionPromptTests(unittest.TestCase):
     def test_the_answer_is_read_and_an_echo_is_never_her_reply(self):
         from koli.agent.reflex import parse_decision
-        self.assertEqual(parse_decision('{"decision": "change", "then": false, "reply": "Okay, blue it is."}', 'make it blue'),
-                         {'decision': 'change', 'then': False, 'reply': 'Okay, blue it is.'})
+        self.assertEqual(parse_decision('{"decision": "change", "task": "", "reply": "Okay, blue it is."}', 'make it blue'),
+                         {'decision': 'change', 'task': '', 'reply': 'Okay, blue it is.'})
+        self.assertEqual(parse_decision('{"decision": "undo_then", "task": "draw a cat"}')['task'], 'draw a cat')
+        self.assertEqual(parse_decision('{"decision": "replace", "task": "x"}')['task'], '', 'a task only after an undo')
         self.assertEqual(parse_decision('{"decision": "change", "reply": "Make it blue!"}', 'make it blue')['reply'], '')
         self.assertIsNone(parse_decision('{"decision": "dance"}'))
         self.assertIsNone(parse_decision('not json'))
