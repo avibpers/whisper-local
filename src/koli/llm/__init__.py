@@ -114,10 +114,15 @@ def complete(feature: str, messages: list, json: bool = False, on_text=None,
         limit = route_timeout
     deadline = time.monotonic() + limit
     last = Result()
-    for spec in models:
+    models = _without_benched(feature, models)
+    for index, spec in enumerate(models):
         remaining = deadline - time.monotonic()
         if remaining < 0.5:
             break
+        # A model with others after it gets only its share of the wait, so a
+        # slow one never leaves the next no time to answer.
+        if index < len(models) - 1:
+            remaining *= FIRST_SHARE
         provider_id, model_id = routing.parse(spec)
         # A paid model waits for next month once the online budget is used
         # up; a subscription or local model in the fallbacks still answers.
@@ -164,10 +169,44 @@ def complete(feature: str, messages: list, json: bool = False, on_text=None,
             last = Result(error=describe_error(provider_id, e), provider=provider_id, model=model_id)
             if not isinstance(e, (ConfigError, ReconnectNeeded, http.NetworkError, http.HttpError, ProviderError)):
                 logger.error(f"AI {feature}: {spec} failed unexpectedly", exc_info=True)
+            if _benches(e) and len(models) > 1:
+                _BENCHED[spec] = time.monotonic() + BENCH_S
+                logger.info(f"AI: {spec} sits out for {BENCH_S / 60:g} min; the next model in your list answers")
         logger.warning(f"AI {feature}: {spec} failed: {last.error}")
     if not last.error:
         last.error = f"No answer within {limit:g} seconds"
     return last
+
+
+# ── Slow or used-up models sit out ───────────────────────────────────────────
+# A model that didn't answer in time, hit its usage limit or wasn't reachable
+# sits out for a few minutes, for every feature, while another in your list
+# can answer: asking it again would spend the wait on the same failure.
+
+# Of the time left, what a model with others after it may use.
+FIRST_SHARE = 0.6
+BENCH_S = 300.0
+_BENCHED: dict = {}     # spec → monotonic time it may answer again
+
+
+# Whether this failure says the model is slow or out of quota right now.
+def _benches(e: Exception) -> bool:
+    if isinstance(e, http.NetworkError):
+        return True
+    return isinstance(e, http.HttpError) and (e.status in (402, 429) or e.status >= 500)
+
+
+# The route without the models sitting out; all of them when every one is.
+def _without_benched(feature: str, models: list) -> list:
+    now = time.monotonic()
+    ready = [spec for spec in models if _BENCHED.get(spec, 0) <= now]
+    if not ready:
+        return models
+    for spec in models:
+        if spec not in ready:
+            logger.info(f"AI {feature}: {spec} skipped for {(_BENCHED[spec] - now) / 60:.1f} more min "
+                        f"(it failed just now)")
+    return ready
 
 
 # A provider's answer as (text, tokens in, tokens out, searched). A provider

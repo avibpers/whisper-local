@@ -392,6 +392,71 @@ class WebSearchTests(unittest.TestCase):
         self.assertIs(seen['web'], True)
 
 
+class SlowModelTests(unittest.TestCase):
+    # 2026-12-17: Grok took the whole 40 s and timed out, and Codex after it was never asked.
+    def setUp(self):
+        from koli import llm
+        llm._BENCHED.clear()
+        self.addCleanup(llm._BENCHED.clear)
+        self.waits = []
+
+    def ask(self, answers, models=('grok/slow', 'codex/fast')):
+        from koli import llm
+
+        class Provider:
+            label = 'P'
+
+            def __init__(self, test, provider_id):
+                self.test, self.provider_id = test, provider_id
+
+            def complete(self, model, messages, json_mode, on_text, timeout):
+                self.test.waits.append((self.provider_id, round(timeout)))
+                answer = answers[self.provider_id]
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer, 1, 1
+        with TempAppData(), mock.patch.object(llm.providers, 'get', lambda pid: Provider(self, pid)), \
+                mock.patch.object(llm.ledger, 'record', lambda *a, **k: {'cost': 0}):
+            llm.configure(FakeConfig({'ai.model': models[0], 'ai.fallbacks': list(models[1:]),
+                                      'ai.commands.timeout': 40}))
+            return llm.complete('commands', [{'role': 'user', 'content': 'q'}])
+
+    def test_a_model_with_a_fallback_gets_only_its_share_of_the_wait(self):
+        from koli.llm import http
+        result = self.ask({'grok': http.TimedOut('read timed out'), 'codex': 'ok'})
+        self.assertEqual(result.text, 'ok')
+        self.assertEqual(self.waits[0], ('grok', 24))
+        self.assertGreaterEqual(self.waits[1][1], 15)
+
+    def test_a_model_that_timed_out_sits_out_and_the_next_answers(self):
+        from koli.llm import http
+        self.ask({'grok': http.TimedOut('read timed out'), 'codex': 'ok'})
+        self.waits.clear()
+        self.assertEqual(self.ask({'grok': 'late', 'codex': 'ok'}).text, 'ok')
+        self.assertEqual([who for who, _ in self.waits], ['codex'], 'grok sits out')
+
+    def test_quota_benches_but_a_wrong_answer_does_not(self):
+        from koli.llm import http
+        self.ask({'grok': http.HttpError(429, 'limit'), 'codex': 'ok'})
+        self.waits.clear()
+        self.ask({'grok': 'x', 'codex': 'ok'})
+        self.assertEqual([who for who, _ in self.waits], ['codex'])
+        from koli import llm
+        llm._BENCHED.clear()
+        self.waits.clear()
+        self.ask({'grok': http.HttpError(400, 'bad'), 'codex': 'ok'})
+        self.waits.clear()
+        self.ask({'grok': 'x', 'codex': 'ok'})
+        self.assertEqual([who for who, _ in self.waits], ['grok'], 'a 400 is no reason to sit out')
+
+    def test_the_only_model_left_is_still_asked(self):
+        from koli.llm import http
+        self.ask({'grok': http.TimedOut('t'), 'codex': http.TimedOut('t')})
+        self.waits.clear()
+        self.assertEqual(self.ask({'grok': 'ok', 'codex': 'ok'}).text, 'ok')
+        self.assertEqual(len(self.waits), 1)
+
+
 class SubscriptionTests(unittest.TestCase):
     def setUp(self):
         self.temp = TempAppData()
