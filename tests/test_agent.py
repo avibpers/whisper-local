@@ -3297,6 +3297,26 @@ class StopAtOnceTests(AgentTestCase):
         self.assertTrue(runner.changed_anything())
         self.assertEqual(self.phases().count('cancelled'), 1, 'said once')
 
+    # A stop that lands while she looks at the app (2-4 s of every round)
+    # ends the request cancelled, not failed, and nothing counts as changed:
+    # the message that stopped her may join it.
+    def test_a_stop_during_a_look_is_cancelled_not_failed(self):
+        from koli.agent import desktop
+        from koli.agent.runner import CANCELLED
+        runner = self.stepper([{'steps': [('click', 'Play', {'risk': 'change'})]}])
+        run = self.apps.run
+
+        def killed_on_look(args):
+            if args[0] == 'snapshot':
+                runner.cancel()
+                return desktop._failure(desktop.STOPPED, desktop.STOPPED_MSG)
+            return run(args)
+        self.apps.run = killed_on_look
+        self.assertEqual(runner.handle('press play in spotify'), CANCELLED)
+        self.assertEqual(self.phases().count('cancelled'), 1)
+        self.assertNotIn('failed', self.phases())
+        self.assertFalse(runner.changed_anything())
+
     # A Cancel during the plan's real run: the steps after it never run, and
     # the bubble says what was done before it.
     def test_a_cancel_during_the_plan_stops_the_steps_after_it(self):

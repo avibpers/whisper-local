@@ -210,6 +210,8 @@ class AppSteps:
                     view = desktop.see(self.backend.desktop, app, words, picture=self.pictures(), window=window,
                                        order=self.backend.window_order)
             except desktop.DesktopError as e:
+                if self.cancel.is_set():
+                    return self._end(CANCELLED, '')     # stopped while it looked: not a failure
                 return self._end(FAILED, str(e))
             window = view.get('window') or window
             # Points of the picture only with a picture whose place on the

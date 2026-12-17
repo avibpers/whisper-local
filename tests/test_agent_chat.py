@@ -530,6 +530,16 @@ class TalkWhileSheWorksTests(unittest.TestCase):
             self.assertTrue(sm.cancel_recording_hotkey_pressed(), 'an Esc after her keys is yours')
         self.assertEqual(self.runner.cancels, 1)
 
+    # Koli's own Esc (a fixed command pressing it while she works) isn't yours either.
+    def test_koli_own_esc_does_not_stop_her(self):
+        from koli.platform import keyboard
+        sm = PipelineTests._sm(self)
+        self._esc_ready(sm)
+        sm.agent.busy = True
+        with mock.patch.object(keyboard, 'sent_recently', return_value=True):
+            self.assertFalse(sm.cancel_recording_hotkey_pressed())
+        sm.agent.cancel.assert_not_called()
+
     # A saved AI command runs outside the inbox: Esc stops it through the agent.
     def test_esc_stops_a_saved_ai_command(self):
         sm = PipelineTests._sm(self)

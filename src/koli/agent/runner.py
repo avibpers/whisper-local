@@ -1004,6 +1004,8 @@ class AgentRunner:
                 whole_request: bool = True) -> str:
         from . import desktop
         app = desktop.wait_for_app(self.backend.desktop, spoken, seconds=10.0 if opened else 0.0)
+        if app is None and self._cancel.is_set():
+            return self._cancelled()            # stopped while it waited for the app
         if app is None:
             self._say('failed', f"{spoken} isn't open", heard=sentence)
             return FAILED

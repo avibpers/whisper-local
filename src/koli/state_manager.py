@@ -535,15 +535,17 @@ class StateManager:
 
     # Esc while the AI works (a request, or a saved AI command): she stops at
     # once, even mid-drawing, and nothing you said meanwhile starts. Her own
-    # key presses through agent-desktop are real keys to the hotkey library
-    # (it reads the keyboard's state, so it can't tell who pressed them): an
-    # Esc while one runs, or just after, is taken for hers and ignored.
+    # key presses through agent-desktop, and Koli's own (a fixed command that
+    # presses Esc while she works), are real keys to the hotkey library (it
+    # reads the keyboard's state, so it can't tell who pressed them): an Esc
+    # while one runs, or just after, is taken for theirs and ignored.
     def _esc_stops_agent(self) -> bool:
         agent = getattr(self, 'agent', None)
         if not (self._agent_working() or (agent is not None and getattr(agent, 'busy', False) is True)):
             return False
         from .agent import desktop
-        if desktop.keys_sent_recently():
+        from .platform import keyboard
+        if desktop.keys_sent_recently() or keyboard.sent_recently():
             self.logger.info("Esc ignored: the AI was pressing keys just then (it may be hers)")
             return False
         self.logger.info("Esc: the AI's request stopped")
