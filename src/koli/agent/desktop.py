@@ -9,7 +9,8 @@
 # isn't supported by an app), steps at a point of the screen (click, drag,
 # draw, wheel) mapped from the window's picture, waiting, the clipboard,
 # window management, Windows notifications, system surfaces, and what the AI
-# sees of an app each round of the step-by-step loop.
+# sees of an app each round of the step-by-step loop. A Cancel kills the
+# running program at once (a drawing too) and lets go of any mouse button.
 
 import difflib
 import json
@@ -69,8 +70,8 @@ DRAG_MS = 250                 # how long a drag between two points takes
 # the release was lost (the next line joined it); 200 ms was straight and released.
 STROKE_MS = 200
 MAX_DRAW_LINES = 300          # short lines in one drawing step
-# Lines a call: about 5 s, far inside RUN_SECONDS, so the program is never
-# stopped in the middle of a drag (which could leave the button held).
+# Lines a call: about 5 s, far inside RUN_SECONDS. A Cancel doesn't wait for
+# the batch: run() kills the program mid-line and lets go of the button.
 DRAW_BATCH = 8
 WAIT_LIMIT_S = 10.0           # the longest one "wait" step holds (under RUN_SECONDS, the program's own limit)
 MOVED_PX = 3                  # a window moved more than this since Koli looked: its points are stale
@@ -88,6 +89,22 @@ HEADED_OFF_MSG = 'Keyboard and mouse fallback is turned off (Settings › AI ›
 
 class DesktopError(Exception):
     """agent-desktop refused or failed; the message is for the bubble."""
+
+
+class DesktopStopped(DesktopError):
+    """You cancelled: the program was killed or never started."""
+
+
+# The code of an envelope for a call you cancelled (run() below).
+STOPPED = 'CANCELLED'
+STOPPED_MSG = 'stopped by you'
+# How often a running call looks at the Cancel, in seconds.
+STOP_POLL_S = 0.1
+# Her own key presses (agent-desktop's `press`) are real keys to the hotkey
+# library, which reads the keyboard's state and can't tell who pressed them:
+# while one runs and this long after, an Esc is taken for hers (see
+# keys_sent_recently()).
+OWN_KEYS_S = 0.5
 
 
 # ── Finding and running the program ──────────────────────────────────────────
@@ -127,26 +144,119 @@ def _failure(code: str, message: str) -> dict:
 
 
 # One command → its JSON envelope ({'ok', 'data'} or {'ok': False, 'error'}).
-# Never raises: a missing program or a timeout is an envelope too.
-def run(args: List[str], timeout: float = RUN_SECONDS) -> dict:
+# Never raises: a missing program, a timeout or a Cancel is an envelope too.
+# `cancel`: when it is set the program isn't started, or is killed where it
+# is (a drawing mid-line); after a kill of real mouse input (--headed) any
+# mouse button it held is let go.
+def run(args: List[str], timeout: float = RUN_SECONDS, cancel: Optional[threading.Event] = None) -> dict:
     exe = program()
     if not exe:
         return _failure('NOT_INSTALLED', f'agent-desktop is not installed ({INSTALL_HINT})')
+    if cancel is not None and cancel.is_set():
+        return _failure(STOPPED, STOPPED_MSG)
+    args = [str(a) for a in args]
+    presses_keys = 'press' in args[:2]
+    headed = '--headed' in args
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
+    if presses_keys:
+        _keys_started()
     try:
-        done = subprocess.run([exe, *[str(a) for a in args]], capture_output=True, timeout=timeout,
-                              creationflags=flags, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
+        try:
+            process = subprocess.Popen([exe, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       stdin=subprocess.DEVNULL, creationflags=flags)
+        except OSError as e:
+            return _failure('NOT_RUN', str(e))
+        ended = _wait_for(process, timeout, cancel)
+    finally:
+        if presses_keys:
+            _keys_ended()
+    if ended in ('timeout', 'stopped'):
+        if headed:
+            release_mouse()
+        if ended == 'stopped':
+            # It may have acted (lines drawn before the kill): never "safe" to repeat.
+            return {'ok': False, 'error': {'code': STOPPED, 'message': STOPPED_MSG,
+                                           'disposition': {'delivery': 'unknown', 'retry': 'unsafe'}}}
         # It may have acted: never "safe" to repeat.
         return {'ok': False, 'error': {'code': 'TIMEOUT', 'message': f'it took longer than {int(timeout)} s',
                                        'disposition': {'delivery': 'unknown', 'retry': 'unsafe'}}}
-    except OSError as e:
-        return _failure('NOT_RUN', str(e))
+    stdout, stderr = ended
     try:
-        envelope = json.loads(done.stdout.decode('utf-8', errors='replace'))
+        envelope = json.loads(stdout.decode('utf-8', errors='replace'))
     except ValueError:
-        return _failure('BAD_ANSWER', done.stderr.decode('utf-8', errors='replace').strip()[:200] or 'no answer')
+        return _failure('BAD_ANSWER', stderr.decode('utf-8', errors='replace').strip()[:200] or 'no answer')
     return envelope if isinstance(envelope, dict) else _failure('BAD_ANSWER', 'no answer')
+
+
+# Reads the program's output until it ends: (stdout, stderr), or 'timeout' /
+# 'stopped' once it was killed. communicate() in short slices keeps reading
+# while it waits, so a big answer (a screenshot) never fills the pipe.
+def _wait_for(process: subprocess.Popen, timeout: float, cancel: Optional[threading.Event]):
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        try:
+            return process.communicate(timeout=max(0.0, min(STOP_POLL_S if cancel is not None else left, left)))
+        except subprocess.TimeoutExpired:
+            pass
+        stopped = cancel is not None and cancel.is_set()
+        if stopped or time.monotonic() >= deadline:
+            process.kill()
+            try:
+                process.communicate(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            return 'stopped' if stopped else 'timeout'
+
+
+# Lets go of any mouse button left down: a killed drag would otherwise hold
+# it, and your next move would draw or drag. The platform does it
+# (platform/*/keyboard.py); never raises.
+def release_mouse() -> None:
+    try:
+        from ..platform import keyboard
+        keyboard.release_mouse_buttons()
+    except Exception:
+        pass
+
+
+# ── Her own key presses ──
+# A count of `press` calls running, and when the last one ended.
+_keys_lock = threading.Lock()
+_keys_running = 0
+_keys_ended_at = -1e9
+
+
+def _keys_started() -> None:
+    global _keys_running
+    with _keys_lock:
+        _keys_running += 1
+
+
+def _keys_ended() -> None:
+    global _keys_running, _keys_ended_at
+    with _keys_lock:
+        _keys_running = max(0, _keys_running - 1)
+        _keys_ended_at = time.monotonic()
+
+
+# Whether she is pressing keys now or did within `seconds`: an Esc then may be
+# her own, so it doesn't stop her (StateManager.cancel_recording_hotkey_pressed).
+# Drawing and typing don't count: an Esc during them is always yours.
+def keys_sent_recently(seconds: float = OWN_KEYS_S) -> bool:
+    with _keys_lock:
+        return _keys_running > 0 or time.monotonic() - _keys_ended_at < seconds
+
+
+# Whether an envelope is a call you cancelled.
+def is_stopped(envelope: dict) -> bool:
+    return error_of(envelope).get('code') == STOPPED
+
+
+# The error for a failed envelope: DesktopStopped for a Cancel, so loops that
+# wait for something to appear end at once instead of trying again.
+def _error_for(envelope: dict) -> DesktopError:
+    return DesktopStopped(STOPPED_MSG) if is_stopped(envelope) else DesktopError(message_of(envelope))
 
 
 def error_of(envelope: dict) -> dict:
@@ -169,7 +279,7 @@ def _safe_to_repeat(envelope: dict) -> bool:
 def running_apps(call: Callable[[List[str]], dict]) -> List[str]:
     envelope = call(['list-apps'])
     if not envelope.get('ok'):
-        raise DesktopError(message_of(envelope))
+        raise _error_for(envelope)
     names = []
     for app in (envelope.get('data') or {}).get('apps') or []:
         name = str(app.get('name') or '')
@@ -237,7 +347,7 @@ def _observe(call, args: List[str], app: str, window: Optional[str] = None) -> t
     if not envelope.get('ok'):
         if error.get('code') in ('APP_NOT_FOUND', 'WINDOW_NOT_FOUND'):
             raise DesktopError(f"{app} has no open window")
-        raise DesktopError(message_of(envelope))
+        raise _error_for(envelope)
     return envelope, window
 
 
@@ -546,6 +656,8 @@ def wait_for_control(call, app: str, name: str, role: str = None, seconds: float
     while True:
         try:
             found = find_control(call, app, name, role, window=window)
+        except DesktopStopped:
+            return []
         except DesktopError:
             found = []
         if len(found) == 1 or time.monotonic() >= deadline:
@@ -559,6 +671,8 @@ def wait_for_app(call, spoken: str, seconds: float = 10.0, sleep: Callable[[floa
     while True:
         try:
             app = match_app(spoken, running_apps(call))
+        except DesktopStopped:
+            return None
         except DesktopError:
             app = None
         if app or time.monotonic() >= deadline:
@@ -696,7 +810,9 @@ def _modifier_flags(op: dict) -> List[str]:
 # one after another, so a line through many points is a curve and a stroke of
 # one point is a dot. The lines go to the program in batches (one start of it
 # for many lines: 0.6 s a line instead of 1 s), each batch well inside its
-# 15 s, and stop at the first that fails.
+# 15 s, and stop at the first that fails. A Cancel kills the batch drawing
+# now (run()) and no batch starts after it: 'cancelled', saying how much of
+# the drawing was made.
 def _draw(op: dict, call) -> tuple:
     entries: List[dict] = []
     for stroke in op.get('strokes') or []:
@@ -710,6 +826,8 @@ def _draw(op: dict, call) -> tuple:
     entries = entries[:MAX_DRAW_LINES]
     for first in range(0, len(entries), DRAW_BATCH):
         envelope = call(['--headed', 'batch', json.dumps(entries[first:first + DRAW_BATCH]), '--stop-on-error'])
+        if is_stopped(envelope):
+            return 'cancelled', f'{STOPPED_MSG}: {_lines_drawn(first, len(entries))}'
         if not envelope.get('ok'):
             return 'failed', message_of(envelope)
         # The batch may answer ok with an entry that failed or never started.
@@ -718,6 +836,14 @@ def _draw(op: dict, call) -> tuple:
         if broken is not None or data.get('not_started_entries'):
             return 'failed', message_of(broken or {}) if broken else 'a line of the drawing was not drawn'
     return 'done', f'stopped after {MAX_DRAW_LINES} lines' if stopped else ''
+
+
+# "12 of 40 lines drawn": the lines of the batches that ended before the
+# Cancel (the killed batch may have drawn a few more).
+def _lines_drawn(finished: int, total: int) -> str:
+    if not finished:
+        return f'the drawing had just started ({total} lines planned)'
+    return f'{finished} of {total} lines drawn'
 
 
 def _perform_point(op: dict, call, bring_front=None) -> tuple:
@@ -825,12 +951,32 @@ def _unchecked_real_name(op: dict, control: dict) -> Optional[str]:
 
 # Runs one recorded step ({'op': 'ui', 'action', 'app', 'name', 'role', 'ref',
 # 'text', 'option', ...}). Returns (status, detail): 'done', 'skipped' (the
-# control isn't there, nothing was pressed) or 'failed'. A step that may have
+# control isn't there, nothing was pressed), 'failed' or 'cancelled' (you
+# stopped it while it ran). A step that may have
 # landed is never repeated: only a stale ref the program says it didn't use is
 # found again and tried once more. When `headed=True`, headless-only failures
 # automatically fall back to --headed physical delivery.
 def perform(op: dict, call, sleep: Callable[[float], None] = time.sleep, headed: bool = False,
             bring_front: Optional[Callable[[int], bool]] = None) -> tuple:
+    # A Cancel during the step (the program killed, or not started) ends it
+    # 'cancelled', not 'failed' or 'skipped': you stopped it, and it may have
+    # done part of its work (it counts as a change, never repeated).
+    cut = []
+
+    def watched(args):
+        envelope = call(args)
+        if is_stopped(envelope):
+            cut.append(True)
+        return envelope
+
+    status, detail = _perform(op, watched, sleep, headed, bring_front)
+    if cut and status != 'done':
+        return 'cancelled', detail if status == 'cancelled' else STOPPED_MSG
+    return status, detail
+
+
+def _perform(op: dict, call, sleep: Callable[[float], None], headed: bool,
+             bring_front: Optional[Callable[[int], bool]]) -> tuple:
     if op.get('pending_app'):
         # Opened by an earlier step: its running name, once it is there. The
         # op keeps it, so the history and Undo name the real app.
@@ -947,6 +1093,6 @@ def list_notifications(call: Callable[[List[str]], dict], app: str = '') -> List
     args = ['list-notifications'] + (['--app', app] if app else [])
     envelope = call(args)
     if not envelope.get('ok'):
-        raise DesktopError(message_of(envelope))
+        raise _error_for(envelope)
     data = envelope.get('data') or {}
     return list(data.get('notifications') or [])

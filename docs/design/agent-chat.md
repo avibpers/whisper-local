@@ -22,7 +22,8 @@ word.
 | The command hotkey and something the AI takes | The conversation opens too |
 | In the conversation, anything | No wake word: a fixed command if one matches, otherwise the AI |
 | Quiet for `wake_word.chat_silence_seconds` (20) | It closes. The time doesn't run while the AI works or waits for your answer |
-| × in the window, or saying only "stop", "cancel", "abort", "that's all" (or עצור, די, ביטול) | It closes, and an AI action still running stops. "Stop the music" is a command, not a stop |
+| × in the window, or saying only a stop phrase: "stop", "stop doing that", "wait", "hold on", "enough", "never mind", "that's all" (or עצור, תעצרי, די, מספיק, חכי, בטל) | It closes, and an AI action still running stops at once. "Stop the music" is a command, not a stop |
+| Esc (the Cancel hotkey) while the AI works | Her request stops at once, as the window's Cancel does; the conversation stays open |
 | Anything else while the AI works | Her request stops, and yours runs; joined with hers when she had changed nothing yet |
 
 ## Decisions
@@ -47,13 +48,17 @@ word.
   runs on a worker thread of its own, so the listener goes straight back to
   hearing you (same rules: your voice, no wake word while the window is open).
   What you say then:
-  - only "stop" (or another stop word): the request stops, and nothing you said
-    meanwhile starts;
+  - only a stop phrase (`STOP_PHRASES` in `agent/chat.py`: "stop", "stop doing
+    that", "wait", "hold on", "enough", "never mind", עצור, תעצרי, די, מספיק,
+    חכי, בטל…): the request stops at once, and nothing you said meanwhile
+    starts. The whole message must be the phrase, with only filler ("please",
+    "the task") and your wake word around it, so "stop the music" stays a
+    request. On 2026-12-17 "Viaset, stop doing that" was taken as a new request
+    and waited 113 s behind a drawing;
   - a fixed command ("music"): it runs, and she goes on with her request; a
     saved AI command (or "undo last action") stops her request and runs after
     it, alone, since it needs the agent she is using;
-  - anything else: the request is stopped (between its steps: a model call or a
-    step already started finishes first), then your message runs. When the
+  - anything else: the request is stopped, then your message runs. When the
     stopped request had changed nothing yet (bringing up a window or opening an
     address doesn't count), the two become one request, "open sketch in
     chrome. no, in edge", so you can correct or extend it. When it had already
@@ -63,7 +68,27 @@ word.
     stopped, whether it had done anything, and what runs next;
   - several messages before the next request starts are joined in order.
   Two requests never run at once: the next waits for the stopped one to end,
-  and after 5 s the window says "Still stopping the last request…".
+  and after 5 s the window says "Still stopping the last request…" (rare now,
+  see the next point).
+- **A stop lands at once** (2026-12-17). The Cancel no longer waits for what is
+  running:
+  - a model call (the writer, the reviewer, the quick-actions model, each round
+    in an app) runs on a thread of its own; at a Cancel it is left to finish in
+    the background, its answer unused (`runner.cancellable`);
+  - the agent-desktop program running a step is killed where it is, a drawing
+    mid-line too, and no call starts after it. A killed call that sent real
+    mouse input lets go of any mouse button still down
+    (`platform/*/keyboard.py release_mouse_buttons`), so your next move doesn't
+    draw. The step ends "cancelled" with what it managed ("8 of 40 lines
+    drawn"), counts as a change (never redone or joined), and the window says
+    "Stopped after: …";
+  - in a plan's real run, no step starts after the Cancel.
+- **Esc stops her** when there is no recording, bubble or waiting send for it
+  to cancel first. Her own key presses through agent-desktop are real keys to
+  the hotkey library, which reads the keyboard's state and can't tell who
+  pressed them: while she is pressing keys and 0.5 s after, Esc is taken for
+  hers and ignored (`desktop.keys_sent_recently`). Drawing and typing don't
+  count, so an Esc during a drawing always stops it.
 - **Her question or password comes first.** From the moment she asks until she
   has your answer, your password (between its tries too) or your click, the
   listener hears nothing for the conversation (`AgentRunner.waiting_for_you`):

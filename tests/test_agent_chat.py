@@ -136,8 +136,25 @@ class StopTests(unittest.TestCase):
 
     def test_a_command_with_stop_in_it_is_still_a_command(self):
         from koli.agent.chat import is_stop
-        for said in ('Stop the music', 'stop playing music', 'open downloads', 'thank you', 'close the browser tab'):
+        for said in ('Stop the music', 'stop playing music', 'open downloads', 'thank you', 'close the browser tab',
+                     'wait for the page to load', 'hold on to the file', 'cancel my meeting', 'stop the timer',
+                     'רגע אחד תפתחי את כרום', 'תעצרי את המוזיקה'):
             self.assertFalse(is_stop(said), said)
+
+    # "Viaset, stop doing that" waited behind a drawing for 113 s (2026-12-17).
+    def test_a_stop_phrase_in_any_words_stops(self):
+        from koli.agent.chat import is_stop
+        for said in ('stop doing that', 'Stop it.', 'stop that please', "stop what you're doing", 'hold on',
+                     'wait', 'Wait a second!', 'enough', "that's enough", 'never mind', 'forget it',
+                     'עצור', 'תעצרי', 'די', 'מספיק', 'חכי', 'בטל', 'די כבר'):
+            self.assertTrue(is_stop(said), said)
+
+    # The wake word left on the message (not stripped) doesn't hide the stop.
+    def test_the_wake_word_around_a_stop_is_ignored(self):
+        from koli.agent.chat import is_stop
+        self.assertFalse(is_stop('Viaset, stop doing that'))
+        self.assertTrue(is_stop('Viaset, stop doing that', ignore=['Viaset']))
+        self.assertFalse(is_stop('Viaset, stop the music', ignore=['Viaset']))
 
     def test_the_music_goes_down_while_it_is_open(self):
         changes = []
@@ -461,6 +478,74 @@ class TalkWhileSheWorksTests(unittest.TestCase):
         self.assertEqual(self.runner.started, ['open sketch in chrome'])
         self.assertEqual(self.runner.cancels, 1)
         self.assertFalse(sm.agent_chat.is_open())
+
+    # Any stop phrase, with the wake word on it, stops at once and drops what waits.
+    def test_stop_doing_that_stops_her_and_drops_what_waits(self):
+        sm = self._sm()
+        sm._wake_listener = mock.Mock()
+        sm._wake_listener.spellings.return_value = ['Viaset']
+        self.runner.may_stop.clear()
+        sm._handle_command_transcription('draw a house in sketch', source='personal')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        sm._handle_command_transcription('make it blue', source='personal')
+        self.assertTrue(sm._handle_command_transcription('Viaset, stop doing that', source='personal'))
+        self.runner.may_stop.set()
+        self.assertTrue(sm.agent_inbox.wait_idle(2))
+        self.assertEqual(self.runner.started, ['draw a house in sketch'], 'nothing waiting started')
+        self.assertFalse(sm.agent_chat.is_open())
+
+    # Esc (the Cancel hotkey) stops her while she works, as the bubble's Cancel does.
+    def test_esc_stops_her_while_she_works(self):
+        sm = self._sm()
+        self._esc_ready(sm)
+        sm._handle_command_transcription('draw a house in sketch', source='personal')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        with mock.patch('builtins.print'):
+            self.assertTrue(sm.cancel_recording_hotkey_pressed())
+        self.assertTrue(sm.agent_inbox.wait_idle(2))
+        self.assertEqual(self.runner.cancels, 1)
+
+    def test_esc_with_nothing_running_stops_nothing(self):
+        sm = self._sm()
+        self._esc_ready(sm)
+        self.assertFalse(sm.cancel_recording_hotkey_pressed())
+        self.assertEqual(self.runner.cancels, 0)
+
+    # Her own key press (agent-desktop's `press`, maybe of Esc) never stops her.
+    def test_her_own_esc_does_not_stop_her(self):
+        from koli.agent import desktop
+        sm = self._sm()
+        self._esc_ready(sm)
+        sm._handle_command_transcription('close the dialog in sketch', source='personal')
+        self.assertTrue(wait_for(lambda: self.runner.started))
+        desktop._keys_started()
+        try:
+            self.assertFalse(sm.cancel_recording_hotkey_pressed())
+        finally:
+            desktop._keys_ended()
+        self.assertTrue(desktop.keys_sent_recently(), 'still hers just after the press')
+        self.assertFalse(sm.cancel_recording_hotkey_pressed())
+        self.assertEqual(self.runner.cancels, 0)
+        with mock.patch.object(desktop, '_keys_ended_at', -1e9), mock.patch('builtins.print'):
+            self.assertTrue(sm.cancel_recording_hotkey_pressed(), 'an Esc after her keys is yours')
+        self.assertEqual(self.runner.cancels, 1)
+
+    # A saved AI command runs outside the inbox: Esc stops it through the agent.
+    def test_esc_stops_a_saved_ai_command(self):
+        sm = PipelineTests._sm(self)
+        self._esc_ready(sm)
+        sm.agent.busy = True
+        with mock.patch('builtins.print'):
+            self.assertTrue(sm.cancel_recording_hotkey_pressed())
+        sm.agent.cancel.assert_called_once()
+
+    # What Esc checks first (the bubble, a recording, a send waiting): all idle.
+    @staticmethod
+    def _esc_ready(sm):
+        sm.bubble_has_focus = lambda: False
+        sm.live = None
+        sm.get_current_state = lambda: 'idle'
+        sm._cancel_pending_send = lambda reason: False
 
     def test_a_fixed_command_runs_and_leaves_her_working(self):
         sm = self._sm()

@@ -8,9 +8,9 @@
 # writer goes first, with the open windows' titles; the step-by-step loop
 # (agent/app_steps.py) runs only when the writer hands an app over, a step in
 # an app didn't happen, or the plan's end check fails. Every
-# step tells the bubble what is happening (the 'agent' event). Runs in the
-# caller's thread: the wake word's worker or the command pipeline, which keeps
-# Koli from listening to anything else meanwhile.
+# step tells the bubble what is happening (the 'agent' event). Runs on the
+# agent inbox's thread (agent/inbox.py). A Cancel ends it at once: a model
+# call is abandoned (cancellable()) and agent-desktop is killed mid-step.
 
 import logging
 import os
@@ -80,6 +80,42 @@ def refers_back(sentence: str) -> bool:
 # Added to the plan's bubble when its end check failed and nothing more is tried.
 UNCONFIRMED_PLAN = "I couldn't confirm it worked"
 
+# A model call's error when you cancelled while it ran (cancellable() below),
+# and how often the wait for its answer looks at the Cancel, in seconds.
+STOPPED_BY_YOU = 'Stopped by you'
+MODEL_STOP_POLL_S = 0.1
+
+
+# A model call you can stop: it runs on a thread of its own while the caller
+# waits for its answer or your Cancel, whichever comes first. A model call
+# can take 30-40 s, and a stop must not wait for it: on a Cancel the call is
+# left to finish in the background (its answer is thrown away) and an error
+# Result comes back at once. An answer that is already there wins over a
+# Cancel set just after; an exception of the call is raised here.
+def cancellable(call: Callable[[], object], cancel: threading.Event, poll_s: float = MODEL_STOP_POLL_S):
+    from ..llm.types import Result
+    if cancel.is_set():
+        return Result(error=STOPPED_BY_YOU)
+    box: dict = {}
+    finished = threading.Event()
+
+    def work():
+        try:
+            box['result'] = call()
+        except BaseException as e:      # handed to the caller below
+            box['error'] = e
+        finally:
+            finished.set()
+
+    threading.Thread(target=work, daemon=True, name='agent-model-call').start()
+    while not finished.wait(poll_s):
+        if cancel.is_set():
+            logger.info("AI action: you cancelled during a model call; it ends in the background, its answer unused")
+            return Result(error=STOPPED_BY_YOU)
+    if 'error' in box:
+        raise box['error']
+    return box['result']
+
 # The phases that end a request: each carries the speed it ran at ('reflex',
 # 'plan' or 'explore') for the chat to show.
 FINAL_PHASES = ('done', 'failed', 'not_understood', 'nothing', 'undone', 'cancelled', 'needs_password', 'offer_save')
@@ -132,6 +168,8 @@ class AgentRunner:
         self.enabled = enabled
         self.web_search = web_search
         self._cancel = threading.Event()
+        # agent-desktop calls see the Cancel too: a drawing stops mid-line.
+        self.backend.stop_event = self._cancel
         self._click = threading.Event()
         self.busy = False
         self.watch = Stopwatch()
@@ -163,10 +201,16 @@ class AgentRunner:
         with self.watch.stage('ai'):
             if web:
                 try:
-                    return self.complete(feature, messages, json=json, web=True)
+                    return self._ask_model(feature, messages, json=json, web=True)
                 except TypeError:
                     pass
-            return self.complete(feature, messages, json=json)
+            return self._ask_model(feature, messages, json=json)
+
+    # Every model call of a request (the writer, the reviewer, the reflex, each
+    # round in an app) goes through here, so a Cancel never waits for one.
+    # `self.complete` is read at each call (tests swap it).
+    def _ask_model(self, *args, **kwargs):
+        return cancellable(lambda: self.complete(*args, **kwargs), self._cancel)
 
     # ── From the bubble ──
 
@@ -359,6 +403,8 @@ class AgentRunner:
             return None
         if self._replayed is None:
             return outcome          # refused or cancelled: nothing ran, the entry stays
+        if outcome == CANCELLED:
+            return outcome          # you stopped it: no sign it doesn't work any more
         check = stored.get('check') if isinstance(stored.get('check'), dict) else {}
         outcome = self._after_plan(sentence, {'check': check}, '', outcome, other_apps)
         if not self._keep(sentence, stored.get('script') or '', check):
@@ -391,8 +437,8 @@ class AgentRunner:
             return None
         try:
             with self.watch.stage('route'):
-                result = self.complete('reflex', reflex.messages(sentence, windows, lines), json=True,
-                                       fallbacks=False, options=reflex.OLLAMA_OPTIONS)
+                result = self._ask_model('reflex', reflex.messages(sentence, windows, lines), json=True,
+                                         fallbacks=False, options=reflex.OLLAMA_OPTIONS)
         except Exception as e:
             logger.info(f"AI action: the reflex model failed ({e}); the writer takes it")
             return None
@@ -447,7 +493,7 @@ class AgentRunner:
     # A replay that doesn't complete goes to the writer (None) only when it
     # changed nothing; after a change it ends here, never redone (Ruling 16).
     def _in_app_recipe(self, sentence: str, app: str, steps: List[dict]) -> Optional[str]:
-        loop = app_steps.AppSteps(self.complete, self.backend, self.memory, self._say, self._approved, self._cancel,
+        loop = app_steps.AppSteps(self._ask_model, self.backend, self.memory, self._say, self._approved, self._cancel,
                                   pictures=self.backend.pictures_enabled, watch=self.watch, skills=self.skills)
         self._did.append(loop)
         self.speed = 'reflex'
@@ -478,8 +524,8 @@ class AgentRunner:
     # opened it), a step in an app ended skipped or failed, or the end check
     # fails; else the plan's own bubble ends the request.
     def _after_plan(self, sentence: str, plan: dict, handed: str, outcome: str, other_apps: str) -> str:
-        if self._replayed is None:
-            return outcome          # nothing ran (refused, cancelled, only an answer): already said
+        if self._replayed is None or outcome == CANCELLED:
+            return outcome          # nothing ran (refused, cancelled, only an answer), or you stopped it: already said
         ops, results = self._replayed
         if handed:
             if outcome != RAN:
@@ -677,6 +723,10 @@ class AgentRunner:
                 return FAILED
             except actions.ActionError as e:
                 error = e
+            if self._cancel.is_set():
+                # Stopped while it looked into an app: nothing ran, and a stored
+                # script isn't forgotten for it.
+                return self._cancelled()
             stuck = error is not None or not recorder.ops
             if quiet:
                 return None if stuck else recorder
@@ -774,7 +824,7 @@ class AgentRunner:
         elif (review and (policy.changes_anything(reviewed) or unnamed_address)) or commands:
             self._say('checking', 'Checking…', lines=lines)
             with self.watch.stage('ai'):
-                answer = self.complete('commands', planner.reviewer_messages(
+                answer = self._ask_model('commands', planner.reviewer_messages(
                     sentence, lines, ops, previous=previous[0].get('sentence') or '' if follows else ''), json=True)
             if answer.ok:
                 matches, reason, ratings = planner.parse_review(answer.text)
@@ -822,9 +872,11 @@ class AgentRunner:
                 return CANCELLED
         self._say('working', 'Working…', lines=lines)
         with self.watch.stage('act'):
-            results = actions.replay(ops, self.backend, run_command=self.run_fixed)
+            results = actions.replay(ops, self.backend, run_command=self.run_fixed, cancel=self._cancel)
         self._replayed = (ops, results)
         self._did.append((ops, results))
+        if self._cancel.is_set():
+            return self._stopped_during_run(sentence, script, ops, results)
         done = sum(1 for r in results if r['status'] == 'done')
         skipped = [r['detail'] for r in results if r['status'] == 'skipped']
         failed = [r['detail'] for r in results if r['status'] == 'failed']
@@ -955,7 +1007,7 @@ class AgentRunner:
         if app is None:
             self._say('failed', f"{spoken} isn't open", heard=sentence)
             return FAILED
-        loop = app_steps.AppSteps(self.complete, self.backend, self.memory, self._say, self._approved, self._cancel,
+        loop = app_steps.AppSteps(self._ask_model, self.backend, self.memory, self._say, self._approved, self._cancel,
                                   pictures=self.backend.pictures_enabled, watch=self.watch, skills=self.skills)
         self._did.append(loop)
         self.speed = 'explore'
@@ -976,10 +1028,13 @@ class AgentRunner:
         ops, results = ended['ops'], ended['results']
         done = [op for op, r in zip(ops, results) if r['status'] == 'done']
         if outcome == app_steps.CANCELLED:
-            if done:
+            # A step cut short by the stop (a drawing half made) did part of its work.
+            cut = [f"{actions.ui_line(op)}: {r['detail']}" for op, r in zip(ops, results)
+                   if r['status'] == 'cancelled' and r.get('detail')]
+            if done or cut:
                 # Steps done before the stop stay in the history, so the next
                 # request (perhaps the message that stopped this one) knows them.
-                done_lines = actions.describe(done, limit=100, past=True)
+                done_lines = actions.describe(done, limit=100, past=True) + cut
                 self.journal.add({'sentence': sentence, 'summary': 'Stopped after: ' + '; '.join(done_lines),
                                   'lines': done_lines, 'app': app, 'ops': ops, 'results': results,
                                   'signature': '', 'outcome': 'partial'})
@@ -1037,6 +1092,10 @@ class AgentRunner:
     # ── Undo and saving ──
 
     def undo(self, run_id: Optional[str] = None) -> str:
+        if not self.busy:
+            # The bubble's Undo after a stopped request: the old Cancel would
+            # stop every step of the undo in other apps before it started.
+            self._cancel.clear()
         run = self.journal.get(run_id) if run_id else self.journal.last_undoable()
         if run is None or run.get('undone'):
             self._say('failed', 'Nothing to undo')
@@ -1082,6 +1141,22 @@ class AgentRunner:
 
     def _cancelled(self) -> str:
         self._say('cancelled', 'Cancelled. Nothing was done.')
+        return CANCELLED
+
+    # A plan's real run you stopped partway: what had happened stays in the
+    # history (the next request may build on it), and the bubble says it.
+    def _stopped_during_run(self, sentence: str, script: str, ops: list, results: list) -> str:
+        self._held = None
+        done_lines = actions.describe([op for op, r in zip(ops, results) if r['status'] == 'done'],
+                                      limit=100, past=True)
+        done_lines += [f"{actions.ui_line(op)}: {r['detail']}" for op, r in zip(ops, results)
+                       if op['op'] == 'ui' and r['status'] == 'cancelled' and r.get('detail')]
+        if not done_lines:
+            return self._cancelled()
+        self.journal.add({'sentence': sentence, 'script': script, 'summary': 'Stopped after: ' + '; '.join(done_lines),
+                          'lines': done_lines, 'ops': ops, 'results': results, 'signature': '',
+                          'outcome': 'partial'})
+        self._say('cancelled', f"Stopped after: {done_lines[-1]}", lines=done_lines)
         return CANCELLED
 
     def _say(self, phase: str, text: str, **extra):

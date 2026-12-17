@@ -5,6 +5,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and th
 ## [Unreleased]
 
 ### Added
+- **Stopping Koli's AI works at once.** Esc (the Cancel hotkey) now stops her while she
+  works, as the Cancel button does. Saying "stop doing that", "wait", "hold on",
+  "enough", "never mind", "תעצרי", "חכי" or "מספיק" (with or without your wake word)
+  stops her and drops anything waiting, like "stop"; "stop the music" is still a request.
+  A stop no longer waits for the AI model to answer or for a drawing to finish: the
+  model's answer is dropped, the drawing is cut mid-line with the mouse button let go,
+  and she says what she had done ("8 of 40 lines drawn").
 - **You can talk to Koli while she works.** What you say during an AI request is heard
   (your voice, no wake word while her window is open). A new message stops her request
   and runs next; when she had changed nothing yet, it joins the first, so "open sketch in

@@ -9,6 +9,7 @@ import time
 
 user32 = ctypes.windll.user32
 
+INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
@@ -184,3 +185,25 @@ _MODIFIER_VKS = (0x10, 0x11, 0x12, 0x5B, 0x5C)
 
 def modifiers_held() -> bool:
     return any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in _MODIFIER_VKS)
+
+
+# ── Mouse buttons ──
+# (virtual key read with GetAsyncKeyState, the SendInput flag that lets it go)
+_MOUSE_BUTTONS = ((0x01, 0x0004), (0x02, 0x0010), (0x04, 0x0040))   # left, right, middle
+
+
+# Lets go of every mouse button that is down. Used after the AI's drawing or
+# drag is killed mid-line (agent/desktop.py): the button it pressed would stay
+# held, and your next move would draw. Only a button that is down gets an up.
+# macOS mirror: same name in platform/macos/keyboard.py.
+def release_mouse_buttons() -> int:
+    inputs = []
+    for vk, up_flag in _MOUSE_BUTTONS:
+        if user32.GetAsyncKeyState(vk) & 0x8000:
+            inp = INPUT()
+            inp.type = INPUT_MOUSE
+            inp.mi.dwFlags = up_flag
+            inputs.append(inp)
+    if inputs:
+        _send(inputs)
+    return len(inputs)

@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -173,6 +174,9 @@ class Backend:
         self.headed_enabled = headed_enabled
         self.meeting_finder = meeting_finder
         self.world = World(self._list_windows, self._list_desktops, self._probe_focus)
+        # The runner's Cancel (AgentRunner sets it): an agent-desktop call
+        # running when you cancel is killed, and none starts after it.
+        self.stop_event: Optional[threading.Event] = None
 
     # What the live picture reads from the platform (imported when read).
     def _list_windows(self) -> List[dict]:
@@ -271,10 +275,10 @@ class Backend:
             logger.exception('Listing the windows of %s failed', exe)
             return []
 
-    # One agent-desktop command → its JSON envelope.
+    # One agent-desktop command → its JSON envelope; cut short by a Cancel.
     def desktop(self, args: List[str]) -> dict:
         from . import desktop
-        return desktop.run(args)
+        return desktop.run(args, cancel=self.stop_event)
 
     # ── Text: the selection, the clipboard, the AI ──
 
@@ -1569,9 +1573,12 @@ def _short(path: str) -> str:
 
 # Runs the operations in order. Each one checks its source again: a file that
 # vanished since the rehearsal is skipped, never replaced by another. Returns
-# [{'op', 'status': done|skipped|failed, 'detail', 'undo': {...} or None,
-# 'place': where the result is, for the bubble's Show}].
-def replay(ops: List[dict], backend: Backend, run_command: Callable[[str], bool] = lambda p: False) -> List[dict]:
+# [{'op', 'status': done|skipped|failed|cancelled, 'detail', 'undo': {...} or
+# None, 'place': where the result is, for the bubble's Show}]. `cancel`: once
+# it is set no further step starts (they are skipped, "stopped by you"); a
+# step in an app running then is cut short ('cancelled').
+def replay(ops: List[dict], backend: Backend, run_command: Callable[[str], bool] = lambda p: False,
+           cancel: Optional[threading.Event] = None) -> List[dict]:
     results = []
     # Steps in other apps build on each other (the menu, then its item): once
     # one didn't happen, the rest aren't pressed in a screen that isn't the
@@ -1585,6 +1592,10 @@ def replay(ops: List[dict], backend: Backend, run_command: Callable[[str], bool]
         entry = {'op': kind, 'status': 'done', 'detail': '', 'undo': None}
         if stopped:
             entry.update(status='skipped', detail="the step before it didn't happen")
+            results.append(entry)
+            continue
+        if cancel is not None and cancel.is_set():
+            entry.update(status='skipped', detail='stopped by you')
             results.append(entry)
             continue
         try:

@@ -157,6 +157,7 @@ class AppSteps:
         self.skills = list(skills)              # how each app works (agent/skills.py)
         self.opened_address = False             # an address was opened: the pinned window is not the one to look in
         self.whole_request = False              # this run does the whole request from the start (agent/app_memory.py)
+        self.cut_short = False                  # your Cancel cut a running step: the runner says how it ended
 
     # One request in `app` (its running name). `recent`: the conversation so far
     # ({'you', 'koli'} turns) so references like "dial this number" make sense.
@@ -450,7 +451,8 @@ class AppSteps:
         op['under'] = ' '.join(names)
 
     # One step for real, after the policy. Returns the status ('done',
-    # 'skipped', 'failed') or CANCELLED. `quiet`: the bubble isn't told
+    # 'skipped', 'failed') or CANCELLED (you said no to it, or your Cancel cut
+    # it short while it ran). `quiet`: the bubble isn't told
     # before it runs (a recipe's first step, which may not be there at all).
     def _do(self, op: dict, doing: str = '', quiet: bool = False) -> str:
         line = actions.ui_line(op)
@@ -473,6 +475,8 @@ class AppSteps:
         entry = {'op': 'ui', 'status': status, 'detail': detail, 'undo': None}
         if status == 'done':
             entry['undo'] = actions._ui_undo(op)
+        if status == CANCELLED:
+            self.cut_short = True
         # Text read off the clipboard is for the AI's next round only: off the
         # op before it is kept in the history.
         read = op.pop('read_text', None)
@@ -571,6 +575,8 @@ class AppSteps:
     # said it got stuck (`learned`); a network error, a timeout or a closed
     # window is no lesson about the app, and would replace a recipe that worked.
     def _end(self, outcome: str, text: str, told: bool = False, learned: bool = False) -> dict:
+        if outcome == CANCELLED and self.cut_short:
+            told = False        # nothing was said yet: the runner tells what was done before the stop
         done = [op for op, r in zip(self.ops, self.results) if r['status'] == 'done']
         # A recipe keeps a step's action, label, text and option, which is all
         # a replay by label can use. Steps at points of a picture, and steps

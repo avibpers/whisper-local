@@ -133,3 +133,10 @@ def modifiers_held() -> bool:
     mask = (kCGEventFlagMaskCommand | kCGEventFlagMaskControl
             | kCGEventFlagMaskShift | kCGEventFlagMaskAlternate)
     return bool(flags & mask)
+
+
+# Lets go of every mouse button that is down, after the AI's drawing is killed
+# mid-line. No-op here for now: the AI's real mouse input runs on Windows.
+# Windows mirror: same name in platform/windows/keyboard.py.
+def release_mouse_buttons() -> int:
+    return 0

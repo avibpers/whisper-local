@@ -13,9 +13,9 @@ from .runner import CANCELLED, FAILED, RAN
 
 logger = logging.getLogger(__name__)
 
-# After this long a stopped request that still runs (a model call or a step
-# can't be cut) is said to be stopping; the new message keeps waiting for it:
-# two requests never run at once.
+# After this long a stopped request that still runs is said to be stopping;
+# the new message keeps waiting for it: two requests never run at once. Rare
+# now: a model call and an agent-desktop call (a drawing too) end at a Cancel.
 STOP_WAIT_S = 5.0
 
 

@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -3211,6 +3212,109 @@ class AppStepsTests(AgentTestCase):
         self.assertEqual(named_app('restart docker', apps), 'Docker Desktop')
         self.assertIsNone(named_app('write a note to Dana', apps))
         self.assertIsNone(named_app('move the root folder', apps))
+
+
+
+class StopAtOnceTests(AgentTestCase):
+    """A Cancel never waits for a model call or a step in an app (2026-12-17:
+    a stop waited 113 s for a drawing, and up to 40 s for a model's answer)."""
+    runner, phases, stepper = RunnerTests.runner, RunnerTests.phases, AppStepsTests.stepper
+
+    def setUp(self):
+        AppStepsTests.setUp(self)
+
+    # A model call still running when you cancel is left behind: the caller
+    # gets an error at once, and the call's own answer is never used.
+    def test_a_model_call_is_abandoned_at_a_cancel(self):
+        from koli.agent.runner import STOPPED_BY_YOU, cancellable
+        cancel, never = threading.Event(), threading.Event()
+        threading.Timer(0.2, cancel.set).start()
+        started = time.monotonic()
+        result = cancellable(lambda: never.wait(10) or FakeResult('late'), cancel)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual((result.ok, result.error), (False, STOPPED_BY_YOU))
+        never.set()
+
+    # An answer already there wins; the call's own exception reaches the caller.
+    def test_a_finished_call_answers_and_its_errors_reach_the_caller(self):
+        from koli.agent.runner import cancellable
+        cancel = threading.Event()
+        self.assertEqual(cancellable(lambda: FakeResult('ok'), cancel).text, 'ok')
+        with self.assertRaises(TypeError):
+            cancellable(lambda: (_ for _ in ()).throw(TypeError('no web')), cancel)
+        cancel.set()
+        self.assertFalse(cancellable(lambda: FakeResult('ok'), cancel).ok, 'no call starts after a Cancel')
+
+    # The writer's model hangs: a Cancel ends the request at once.
+    def test_a_hanging_writer_does_not_hold_a_stop(self):
+        from koli.agent.runner import CANCELLED
+        runner = self.runner('')
+        never = threading.Event()
+        self.addCleanup(never.set)
+        runner.complete = lambda feature, messages, json=False, **kw: never.wait(10) or FakeResult('{}')
+        threading.Timer(0.3, runner.cancel).start()
+        started = time.monotonic()
+        self.assertEqual(runner.handle('make a folder called Invoices'), CANCELLED)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(self.events[-1]['phase'], 'cancelled')
+
+    # The same for a round in an app (the step-by-step loop's model call).
+    def test_a_hanging_round_in_an_app_does_not_hold_a_stop(self):
+        from koli.agent.runner import CANCELLED
+        runner = self.stepper([])
+        writer, never = runner.complete, threading.Event()
+        self.addCleanup(never.set)
+
+        def complete(feature, messages, json=False, **kw):
+            if messages[0]['content'].startswith('You do a task inside one app'):
+                threading.Timer(0.2, runner.cancel).start()
+                never.wait(10)
+            return writer(feature, messages, json=json)
+        runner.complete = complete
+        started = time.monotonic()
+        self.assertEqual(runner.handle('play daily mix 6 on spotify'), CANCELLED)
+        self.assertLess(time.monotonic() - started, 3.0)
+
+    # A step in an app cut short by the Cancel (the program killed): the
+    # request ends cancelled, the bubble says what happened, and it counts
+    # as a change (a new message never joins it to do it again).
+    def test_a_step_cut_short_ends_the_request_cancelled_and_says_so(self):
+        from koli.agent import desktop
+        from koli.agent.runner import CANCELLED
+        runner = self.stepper([{'steps': [('click', 'Play', {'risk': 'change'})]}])
+        run = self.apps.run
+
+        def killed_on_click(args):
+            if args[0] == 'click':
+                runner.cancel()
+                return desktop._failure(desktop.STOPPED, desktop.STOPPED_MSG)
+            return run(args)
+        self.apps.run = killed_on_click
+        self.assertEqual(runner.handle('press play in spotify'), CANCELLED)
+        last = self.events[-1]
+        self.assertEqual(last['phase'], 'cancelled')
+        self.assertIn('stopped by you', last['text'])
+        self.assertTrue(runner.changed_anything())
+        self.assertEqual(self.phases().count('cancelled'), 1, 'said once')
+
+    # A Cancel during the plan's real run: the steps after it never run, and
+    # the bubble says what was done before it.
+    def test_a_cancel_during_the_plan_stops_the_steps_after_it(self):
+        from koli.agent.runner import CANCELLED
+        self.open_windows()
+        self.backend.window = {'exe': 'soul.exe', 'pid': 9, 'hwnd': 501}
+        runner = self.runner('window("Soul")\nwrite("continue with the plan")\nsend()')
+        front = self.backend.bring_front
+
+        def bring_front_then_cancel(hwnd):
+            runner.cancel()
+            return front(hwnd)
+        self.backend.bring_front = bring_front_then_cancel
+        self.assertEqual(runner.handle('go to Soul and tell it continue with the plan'), CANCELLED)
+        self.assertEqual((getattr(self.backend, 'pasted', []), getattr(self.backend, 'entered', 0)), ([], 0))
+        self.assertEqual(self.events[-1]['phase'], 'cancelled')
+        self.assertIn('Stopped after', self.events[-1]['text'])
+        self.assertEqual(self.phases().count('cancelled'), 1)
 
 
 if __name__ == '__main__':

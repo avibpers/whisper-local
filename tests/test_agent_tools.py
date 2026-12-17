@@ -1513,6 +1513,109 @@ class RecipeSlotTests(unittest.TestCase):
                          'write {1} in notepad')
 
 
+class TestCancelInApps(unittest.TestCase):
+    """A Cancel reaches agent-desktop: the running program is killed (a drawing
+    mid-line), no call starts after it, and a held mouse button is let go
+    (2026-12-17: a 40-stroke drawing ran 113 s after "stop")."""
+
+    # A real child process that would run 30 s, stood in for agent-desktop.
+    # The mouse release is a fake: no real input in tests.
+    def run_sleeper(self, cancel, args=('--headed',)):
+        import sys
+        import time
+        with patch.object(desktop, '_program', sys.executable), \
+                patch.object(desktop, 'release_mouse') as release:
+            started = time.monotonic()
+            envelope = desktop.run(['-c', 'import time; time.sleep(30)', *args], cancel=cancel)
+            return envelope, time.monotonic() - started, release
+
+    def test_a_cancel_kills_the_running_program_and_lets_go_of_the_mouse(self):
+        cancel = threading.Event()
+        threading.Timer(0.3, cancel.set).start()
+        envelope, took, release = self.run_sleeper(cancel)
+        self.assertLess(took, 3.0, 'stopped within a second or so, not after 30 s')
+        self.assertTrue(desktop.is_stopped(envelope))
+        self.assertEqual(envelope['error']['disposition']['retry'], 'unsafe', 'it may have drawn: never repeated')
+        release.assert_called_once()
+
+    def test_no_mouse_release_after_a_kill_of_a_call_without_real_input(self):
+        cancel = threading.Event()
+        threading.Timer(0.2, cancel.set).start()
+        envelope, _, release = self.run_sleeper(cancel, args=())
+        self.assertTrue(desktop.is_stopped(envelope))
+        release.assert_not_called()
+
+    def test_nothing_starts_after_a_cancel(self):
+        cancel = threading.Event()
+        cancel.set()
+        envelope, took, release = self.run_sleeper(cancel)
+        self.assertTrue(desktop.is_stopped(envelope))
+        self.assertLess(took, 0.5)
+        release.assert_not_called()
+
+    def test_a_normal_call_still_answers(self):
+        import sys
+        with patch.object(desktop, '_program', sys.executable):
+            envelope = desktop.run(['-c', 'print(\'{"ok": true, "data": {"x": 1}}\')'], cancel=threading.Event())
+        self.assertEqual(envelope, {'ok': True, 'data': {'x': 1}})
+
+    # A drawing: the batch running when you cancel is cut (the program killed,
+    # here a call that blocks until the Cancel), none starts after it, and the
+    # step ends 'cancelled' saying how much was drawn.
+    def test_a_drawing_stops_mid_batch_and_says_how_much_was_drawn(self):
+        cancel = threading.Event()
+        batches = []
+
+        def call(args):
+            if args[0] == 'list-windows':
+                return {'ok': True, 'data': [{'id': 'w-1', 'bounds': dict(TestEveryControl.WINDOW)}]}
+            if cancel.is_set():
+                return desktop._failure(desktop.STOPPED, desktop.STOPPED_MSG)
+            if args[1:2] != ['batch']:
+                return {'ok': True, 'data': {}}
+            batches.append(args)
+            if len(batches) == 2:
+                threading.Timer(0.2, cancel.set).start()
+                cancel.wait(5)          # "killed" by the Cancel
+                return {'ok': False, 'error': {'code': desktop.STOPPED, 'message': desktop.STOPPED_MSG,
+                                               'disposition': {'delivery': 'unknown', 'retry': 'unsafe'}}}
+            return {'ok': True, 'data': {'results': [{'ok': True}], 'not_started_entries': 0}}
+
+        op = {'op': 'ui', 'action': 'draw', 'app': 'chrome', 'name': 'the canvas',
+              'strokes': [[[i, 0], [i, 10]] for i in range(40)], **TestEveryControl.PLACE}
+        status, detail = desktop.perform(op, call, headed=True)
+        self.assertEqual(status, 'cancelled')
+        self.assertIn('8 of 40 lines drawn', detail)
+        self.assertEqual(len(batches), 2, 'no batch started after the Cancel')
+
+    # Any step whose call was cut ends 'cancelled', never 'failed' or 'skipped'.
+    def test_a_step_cut_by_a_cancel_is_cancelled(self):
+        stopped = lambda args: desktop._failure(desktop.STOPPED, desktop.STOPPED_MSG)
+        op = {'op': 'ui', 'action': 'click', 'app': 'Spotify', 'name': 'Play', 'role': 'button', 'ref': '@s1:x'}
+        self.assertEqual(desktop.perform(op, stopped), ('cancelled', desktop.STOPPED_MSG))
+        self.assertEqual(desktop.perform({**op, 'pending_app': True}, stopped)[0], 'cancelled',
+                         "waiting for an app to open ends at once")
+
+    # Her own key presses: an Esc while one runs and just after is hers.
+    def test_her_key_presses_are_known_while_they_run_and_just_after(self):
+        with patch.object(desktop, '_keys_ended_at', -1e9):
+            self.assertFalse(desktop.keys_sent_recently())
+            desktop._keys_started()
+            self.assertTrue(desktop.keys_sent_recently())
+            desktop._keys_ended()
+            self.assertTrue(desktop.keys_sent_recently())
+            self.assertFalse(desktop.keys_sent_recently(seconds=0.0))
+
+    # A Cancel during the plan's real run: no step starts after it.
+    def test_replay_starts_no_step_after_a_cancel(self):
+        cancel = threading.Event()
+        cancel.set()
+        backend = _FakeBackend(tempfile.mkdtemp())
+        ops = [{'op': 'window', 'hwnd': 5, 'title': 'Soul'}, {'op': 'send', 'window': 5}]
+        results = actions.replay(ops, backend, cancel=cancel)
+        self.assertEqual([(r['status'], r['detail']) for r in results], [('skipped', 'stopped by you')] * 2)
+
+
 def app_steps_module():
     from src.koli.agent import app_steps
     return app_steps

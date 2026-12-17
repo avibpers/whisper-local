@@ -511,7 +511,8 @@ class StateManager:
         return True
 
     # Esc: cancels the recording, or, with none running, a send that is
-    # waiting to press Enter.
+    # waiting to press Enter, or else stops the AI while she works (as the
+    # bubble's Cancel does). True when it stopped something.
     def cancel_recording_hotkey_pressed(self) -> bool:
         # In the bubble, Esc is the bubble's own key (it discards there).
         if self.bubble_has_focus():
@@ -528,7 +529,27 @@ class StateManager:
                 self.live.cancel()
             self.cancel_active_recording()
             return True
-        return self._cancel_pending_send('Esc')
+        if self._cancel_pending_send('Esc'):
+            return True
+        return self._esc_stops_agent()
+
+    # Esc while the AI works (a request, or a saved AI command): she stops at
+    # once, even mid-drawing, and nothing you said meanwhile starts. Her own
+    # key presses through agent-desktop are real keys to the hotkey library
+    # (it reads the keyboard's state, so it can't tell who pressed them): an
+    # Esc while one runs, or just after, is taken for hers and ignored.
+    def _esc_stops_agent(self) -> bool:
+        agent = getattr(self, 'agent', None)
+        if not (self._agent_working() or (agent is not None and getattr(agent, 'busy', False) is True)):
+            return False
+        from .agent import desktop
+        if desktop.keys_sent_recently():
+            self.logger.info("Esc ignored: the AI was pressing keys just then (it may be hers)")
+            return False
+        self.logger.info("Esc: the AI's request stopped")
+        print("🛑 AI action stopped (Esc)")
+        self.cancel_agent()
+        return True
 
     # Whether this dictation ends with Enter, whether that Enter may wait, and
     # for how long: the rule's own auto_send_delay, or None for the main
@@ -1957,7 +1978,7 @@ class StateManager:
         chat = self.agent_chat if self.agent_chat.is_open() else None
         from .agent.chat import is_stop
         working = self._agent_working()
-        if (chat is not None or working) and is_stop(text):
+        if (chat is not None or working) and is_stop(text, ignore=self._wake_spellings()):
             if chat is not None:
                 chat.koli('Stopped.', 'cancelled')
             self.close_agent_chat('you said stop')
@@ -1987,6 +2008,15 @@ class StateManager:
                 chat.koli("No command matches that, and AI actions are off (Commands › AI actions)." if
                           not self._agent_enabled() else "No command matches that.", 'not_understood')
         return False
+
+    # Your wake word's spellings, so "Viaset, stop doing that" is a stop even
+    # when the wake word wasn't stripped off the command. [] without one.
+    def _wake_spellings(self) -> list:
+        listener = getattr(self, '_wake_listener', None)
+        try:
+            return list(listener.spellings()) if listener is not None else []
+        except Exception:
+            return []
 
     # ── AI actions (agent/) ──────────────────────────────────────────────────
 

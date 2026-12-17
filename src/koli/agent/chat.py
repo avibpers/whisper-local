@@ -16,25 +16,44 @@ logger = logging.getLogger(__name__)
 MAX_TURNS = 60
 DEFAULT_SILENCE_S = 20.0
 
-# Saying only these (and words like "the task") ends the conversation and stops the
-# AI. "Abort, abort, stop the task" went to the AI as a request (2026-11-08).
-STOP_WORDS = frozenset('stop cancel abort enough quit exit bye goodbye close nevermind '
-                       'עצור תעצור די ביטול בטל תבטל תפסיק הפסק סגור תסגור מספיק זהו'.split())
-STOP_PHRASES = ('thats all', 'thats it', 'never mind', 'that is all', 'זה הכל')
+# Saying only one of these (with words like "the task", "please" around it)
+# stops the AI at once and drops anything you said meanwhile, and ends the
+# conversation. The whole message is matched, after the wake word and filler:
+# "stop doing that" stops her, "stop the music" is a request. A one-word entry
+# may also repeat or join others ("abort, abort, stop the task"). "Abort,
+# abort, stop the task" went to the AI as a request (2026-11-08); "Viaset,
+# stop doing that" waited behind a drawing for 113 s (2026-12-17).
+STOP_PHRASES = (
+    'stop', 'cancel', 'abort', 'enough', 'quit', 'exit', 'bye', 'goodbye', 'close', 'nevermind', 'wait',
+    'stop it', 'stop that', 'stop this', 'stop doing that', 'stop doing it', 'stop doing this',
+    'stop what youre doing', 'stop right there', 'stop right now', 'stop everything',
+    'hold on', 'hang on', 'wait a second', 'wait a moment', 'wait a minute', 'never mind', 'forget it',
+    'thats enough', 'thats all', 'thats it', 'that is all',
+    'עצור', 'עצרי', 'תעצור', 'תעצרי', 'די', 'די כבר', 'מספיק', 'חכה', 'חכי', 'רגע', 'ביטול', 'בטל', 'בטלי',
+    'תבטל', 'תבטלי', 'תפסיק', 'תפסיקי', 'הפסק', 'הפסיקי', 'סגור', 'תסגור', 'זהו', 'זה הכל', 'עזוב', 'עזבי',
+)
+# The one-word entries: these may repeat or come together in one message.
+STOP_WORDS = frozenset(p for p in STOP_PHRASES if ' ' not in p)
 FILLER = frozenset('the a task it that this please now all everything koli chat conversation window thanks thank you '
-                   'את זה המשימה הכל בבקשה עכשיו תודה'.split())
+                   'ok okay hey just את זה המשימה הכל בבקשה עכשיו תודה'.split())
 
 
-# Whether what you said only asks to stop. "Stop the music" isn't: music isn't filler.
-def is_stop(text: str) -> bool:
-    import re
-    words = re.sub(r"[^\w\s]", '', (text or '').lower()).split()
+# Whether what you said only asks to stop: one of STOP_PHRASES with nothing
+# but filler around it, or only one-word stops and filler. `ignore`: more
+# words that may stand around it (your wake word, when it wasn't stripped).
+def is_stop(text: str, ignore=()) -> bool:
+    from ..utils import normalize_spoken
+    words = normalize_spoken(text).split()
     if not words:
         return False
-    joined = ' '.join(words)
-    if any(joined == p or joined.startswith(p + ' ') for p in STOP_PHRASES):
-        return all(w in FILLER or w in STOP_WORDS or w in ' '.join(STOP_PHRASES).split() for w in words)
-    return any(w in STOP_WORDS for w in words) and all(w in STOP_WORDS or w in FILLER for w in words)
+    around = FILLER | {w for word in ignore for w in normalize_spoken(word).split()}
+    for phrase in STOP_PHRASES:
+        wanted = phrase.split()
+        for start in range(len(words) - len(wanted) + 1):
+            if words[start:start + len(wanted)] == wanted and \
+                    all(w in around for w in words[:start] + words[start + len(wanted):]):
+                return True
+    return any(w in STOP_WORDS for w in words) and all(w in STOP_WORDS or w in around for w in words)
 
 # The agent's phases (agent/runner.py) as the conversation shows them.
 WORKING = ('thinking', 'checking', 'working')                    # a status line, the clock waits
